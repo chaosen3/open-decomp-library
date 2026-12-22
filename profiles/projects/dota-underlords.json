@@ -1,0 +1,116 @@
+{
+  "id": "dota-underlords",
+  "title": "Dota Underlords (PC Build 552 Win64) Shelf",
+  "subtitle": "The Open Decompilation Library — MSVC 2019 (cl 19.29.30148 x64) · Source 2 (host.dll / server.dll / client.dll)",
+  "mode": "project",
+  "public_read": true,
+  "default_isa": "x64-msvc",
+  "isa_packs": [
+    "x64-msvc"
+  ],
+  "inherits_sections": [
+    "x64/msvc",
+    "x64/msvc-17.00",
+    "mw/dinkumware"
+  ],
+  "oracles": [
+    "byte-match",
+    "asm-contrast"
+  ],
+  "upstream_repo": "",
+  "sections": [
+    {
+      "slug": "x64/msvc-19.29",
+      "kind": "toolchain",
+      "title": "Win64 x64 MSVC 2019 (cl 19.29.30148 / VS 16.11)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.29.30148",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc"
+    },
+    {
+      "slug": "x64/msvc-19.00",
+      "kind": "toolchain",
+      "title": "Win64 x64 MSVC 2015 (cl 19.00.24247 — prebuilt static libs)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.00.24247",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc"
+    },
+    {
+      "slug": "mw/source2",
+      "kind": "middleware",
+      "title": "Source 2 Engine (Tier0 / Tier1 / Entity2 / SchemaSystem / Panorama)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/protobuf-3.5",
+      "kind": "middleware",
+      "title": "Google Protocol Buffers 3.5.1 (C++ Runtime & Generated Messages)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "proj/dota-underlords",
+      "kind": "project",
+      "title": "Dota Underlords (PC Build 552 Win64)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.29.30148",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc-19.29"
+    }
+  ],
+  "flag_variants": {
+    "default": "/O2 /Ob3 /MT /Gy /Gd /GR /GS- /EHs-c- /DNDEBUG /Zc:wchar_t /Zc:forScope /fp:fast",
+    "accepted": [
+      "/O2 /Ob3 /MT /Gy /Gd /GR /GS- /EHs-c- /DNDEBUG /Zc:wchar_t /Zc:forScope /fp:fast",
+      "/O2 /MT /Gy /Gd /GR /GS- /EHs-c- /DNDEBUG /Zc:wchar_t /Zc:forScope /fp:fast",
+      "/O2 /MT /Gy /Gd /GR /GS- /EHs-c- /DNDEBUG /Zc:wchar_t /Zc:forScope",
+      "/O2 /Ob3 /MT /Gy /Gd /GR /GS- /EHs-c- /DNDEBUG /Zc:wchar_t /Zc:forScope",
+      "/O2 /Ob3 /GL /MT /Gy /Gd /GR /GS- /EHs-c- /DNDEBUG /Zc:wchar_t /Zc:forScope /fp:fast"
+    ],
+    "unit_toolchains": {
+      "game": "x64/msvc-19.29",
+      "protobuf": "x64/msvc-19.00",
+      "etc2comp": "x64/msvc-19.00"
+    },
+    "disallowed": [
+      "/O1",
+      "/Os",
+      "/Od"
+    ]
+  },
+  "policy": {
+    "forbidden_note": "Never post retail binary bytes, disassembly listings, RVAs, copyrighted game source, or API keys. Share clean-room synthetic MSVC 19.29 x64 probes and compiler-quirk findings only."
+  },
+  "rubric": {
+    "version": "dota-underlords-v1",
+    "summary": "Clean-room authentic C++ matching standards for Dota Underlords (Win64 MSVC 19.29.30148).",
+    "checks": [
+      {
+        "id": "DU-1",
+        "severity": "blocker",
+        "title": "Clean-room probes only",
+        "rule": "Zero retail binary bytes, disassembly listings, or proprietary game code in shared claims or probes."
+      },
+      {
+        "id": "DU-2",
+        "severity": "blocker",
+        "title": "No fake matches or codegen steering",
+        "rule": "Refuse inline asm, naked functions, #pragma optimize, barrier intrinsics, filler byte arrays, stand-in classes, or raw decompiler identifiers; descriptive inferred names must carry provenance comments."
+      },
+      {
+        "id": "DU-3",
+        "severity": "blocker",
+        "title": "Canonical area recipe & strict reference verification",
+        "rule": "Compile with canonical area flags only (no per-function flag hunting) and verify with strict relocation target checks."
+      }
+    ]
+  }
+}
