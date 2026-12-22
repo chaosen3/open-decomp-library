@@ -2,6 +2,23 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.5] — 2026-12-22
+
+Safety, diff-ranking, and telemetry fixes from live `f4decomp` field use (`ODL_GAPS.md`).
+
+### Local-First CLI Safety Default (`odl prove`, `odl bisect`, `odl fingerprint`)
+- `odl prove`, `odl bisect`, and `odl fingerprint` now default to **local-first**: when the requested compiler (or all suite compilers) is installed locally, they compile strictly offline without sending any source over the network.
+- Added explicit `--remote` flag (and `--local` alias alongside `--offline` on `bisect`/`fingerprint`) so callers can strictly forbid remote compiles (`--local`) or explicitly target the Pi farm (`--remote`). Whenever a command compiles remotely, it now prints a clear notice on `stderr`.
+- Added `guard.check_content` seatbelt on `odl fingerprint` source before any remote compile.
+
+### Commutative SSE/SIMD Operand-Order Pattern & Ranking
+- Added the **`sse-operand-swap`** pattern to `x64-msvc` and `x86-msvc` ISA packs, implemented matching detectors in both `odl/diff.py` and the browser analyzer (`odl/static/search.js`), and extended `_COMMUTATIVE` to cover `minps`/`maxps`/`pmul*`.
+- Pure operand-order diffs (where every register-shaped differing pair is a commutative swap) now emit `operand-order` without redundant `register-swap`, and tagged the VC++ 2012 SSE operand-order probes (`L0253`, `L0255`–`L0258`) with `sse-operand-swap` so they rank cleanly above unrelated `movzx` / return-value claims.
+- `importers.seed_synthetic_probes` now additively backfills new `patterns` onto already-seeded claims on startup (idempotent, zero duplicates).
+
+### Fixes
+- Fixed `brief_many` telemetry hit counting in `odl/server.py` (reads `items` instead of `briefs`).
+
 ## [0.5.4] — 2026-12-22
 
 Dota Underlords project profile (PR #2) and smarter PDB symbol/type lookups driven by live MCP telemetry.

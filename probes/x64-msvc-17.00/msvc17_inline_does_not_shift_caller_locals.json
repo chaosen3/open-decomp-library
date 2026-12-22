@@ -12,7 +12,9 @@
     "operand-order",
     "inlining"
   ],
-  "patterns": [],
+  "patterns": [
+    "sse-operand-swap"
+  ],
   "tags": [
     "msvc",
     "x64",

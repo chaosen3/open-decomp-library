@@ -16,9 +16,10 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import sys
 from typing import Any
 
-from . import fingerprint as fpm, guard as guardm, playground as pgm, probe as probem
+from . import fingerprint as fpm, guard as guardm, playground as pgm, probe as probem, toolchains as tcm
 
 # Curated mutually-exclusive switch groups per compiler family
 BISECT_PROFILES: dict[str, dict[str, Any]] = {
@@ -215,21 +216,42 @@ def run_bisect(
     minimize: bool = True,
     url: str = "https://odl.hashemlabs.com",
     api_key: str = "",
-    offline: bool = False,
+    offline: bool | None = None,
+    remote: bool = False,
     toolchains_path: str | None = None,
     opener=None,
 ) -> dict[str, Any]:
     """Run zero-leak coordinate-descent compiler flag bisection for one toolchain.
 
-    ZERO target assembly bytes ever leave this machine: only the clean-room `source`
-    and candidate flag strings are sent to the compiler farm (or compiled offline).
+    ZERO target assembly bytes ever leave this machine. Defaults to local-first when `offline is None`
+    and `remote is False`: if `toolchain` is discovered locally, compiles strictly offline.
     """
+    if offline is True and remote:
+        raise ValueError("cannot specify both --local/--offline and --remote")
     tc = (toolchain or "").strip()
     if not tc:
         raise ValueError("toolchain is required (e.g. x64/msvc-17.00, x86/msvc-2003, ppc/mwcc-2.4.7)")
 
-    # Enforce clean-room guard on source before any remote compile
+    # Enforce clean-room guard on source before any compile
     guardm.check_content(source, "source")
+
+    if offline is True:
+        use_offline = True
+    elif remote or offline is False or opener is not None:
+        use_offline = False
+    else:
+        reg = tcm.discover_toolchains(config_path=toolchains_path)
+        use_offline = tcm.resolve_toolchain(tc, reg) is not None
+
+    if not use_offline and opener is None:
+        if remote:
+            print(f"[odl bisect] compiling clean-room snippet on remote farm {url} (target ASM stays local)", file=sys.stderr)
+        else:
+            print(
+                f"[odl bisect] toolchain {tc!r} not found locally; compiling clean-room snippet on remote farm {url} "
+                "(target ASM stays local; pass --local/--offline to forbid remote compiles)",
+                file=sys.stderr,
+            )
 
     prof = resolve_bisect_profile(tc, isa_override=isa_id)
     isa = prof["isa"]
@@ -282,7 +304,7 @@ def run_bisect(
 
         if to_run:
             total_compiles += len(to_run)
-            if offline:
+            if use_offline:
                 compiled = fpm._compile_cells_offline(
                     source, symbol, lang_eff, to_run, toolchains_path=toolchains_path
                 )
@@ -450,7 +472,7 @@ def run_bisect(
     return {
         "toolchain": tc,
         "isa": isa,
-        "mode": "offline" if offline else "remote",
+        "mode": "offline" if use_offline else "remote",
         "zero_leak": True,
         "target_insn_count": len(target_insns),
         "total_compiles": total_compiles,

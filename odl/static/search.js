@@ -227,8 +227,9 @@
     return row.replace(pack.asm.registers, "R");
   }
 
-  // Keep in step with _COMMUTATIVE / _operand_swap in odl/diff.py
-  var RE_COMMUTATIVE = /^(?:lea|imul|test|xchg|(?:add|and|or|xor|mul)[bwlq]?|v?(?:add|mul|and|or|xor)[ps][sd]|v?p(?:add[bwdq]|and|or|xor)|v?u?comis[sd]|addu|multu?|(?:add|mul)\.[sd]|orr|eor|f(?:add|mul)s?|mullw)\b\.?/i;
+  // Keep in step with _COMMUTATIVE / _SSE_COMM / _operand_swap in odl/diff.py
+  var RE_COMMUTATIVE = /^(?:lea|imul|test|xchg|(?:add|and|or|xor|mul)[bwlq]?|v?(?:add|mul|and|or|xor|min|max)[ps][sd]|v?p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor)|v?u?comis[sd]|addu|multu?|(?:add|mul)\.[sd]|orr|eor|f(?:add|mul)s?|mullw)\b\.?/i;
+  var RE_SSE_COMM = /^v?(?:(?:add|mul|and|or|xor|min|max)[ps][sd]|p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor))\b/i;
 
   function operandSwap(l, r) {
     if (l === r || l.split(" ")[0] !== r.split(" ")[0]) return false;
@@ -526,14 +527,14 @@
       }
     }
 
-    // 2. Register swap
+    // 2. Register swap & commutative operand order
     var rswaps = pairs.filter(function (pr) {
       return pr[0] !== pr[1] && pr[0].split(" ")[0] === pr[1].split(" ")[0] && normRegs(pr[0], pack) === normRegs(pr[1], pack);
     }).length;
-    if (rswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * rswaps);
-
     var oswaps = pairs.filter(function (pr) { return operandSwap(pr[0], pr[1]); }).length;
     if (oswaps) addSym("operand-order", "same instruction and operands, but the operands are in a different order", 2 * oswaps + 1);
+    if (rswaps > oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * (rswaps - oswaps));
+    else if (rswaps && !oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * rswaps);
 
     // 3. Store & load order
     var mv = (orig.length && new_.length && orig.length + new_.length <= 50) ? movedRows(orig, new_, pack) : [];
@@ -718,6 +719,11 @@
       var go = orig.filter(function (r) { return RE_SIMD.test(r); }).map(function (r) { return r.split(" ")[0]; });
       var gn = new_.filter(function (r) { return RE_SIMD.test(r); }).map(function (r) { return r.split(" ")[0]; });
       if (go.join(",") !== gn.join(",")) addPat("simd-move", Math.abs(go.length - gn.length) + 1, "different SSE move instructions used");
+      var sseSw = pairs.filter(function (pr) {
+        return pr[0] !== pr[1] && RE_SSE_COMM.test(pr[0]) && pr[0].split(" ")[0] === pr[1].split(" ")[0] &&
+          (operandSwap(pr[0], pr[1]) || normRegs(pr[0], pack) === normRegs(pr[1], pack));
+      }).length;
+      addPat("sse-operand-swap", sseSw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or permuted operands");
       var lo = cnt(orig, function (r) { return r.startsWith("lea "); }), ln = cnt(new_, function (r) { return r.startsWith("lea "); });
       var aro = cnt(orig, function (r) { return RE_ARITH.test(r); }), arn = cnt(new_, function (r) { return RE_ARITH.test(r); });
       if ((lo < ln && aro > arn) || (ln < lo && arn > aro)) addPat("lea-arith", Math.abs(lo - ln), "lea vs add/sub/shl/imul");

@@ -383,8 +383,12 @@ def _norm_regs(row: str, pack: isam.IsaPack) -> str:
 
 
 _COMMUTATIVE = re.compile(
-    r"^(?:lea|imul|test|xchg|(?:add|and|or|xor|mul)[bwlq]?|v?(?:add|mul|and|or|xor)[ps][sd]|v?p(?:add[bwdq]|and|or|xor)"
+    r"^(?:lea|imul|test|xchg|(?:add|and|or|xor|mul)[bwlq]?|v?(?:add|mul|and|or|xor|min|max)[ps][sd]|v?p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor)"
     r"|v?u?comis[sd]|addu|multu?|(?:add|mul)\.[sd]|orr|eor|f(?:add|mul)s?|mullw)\b\.?",
+    re.I,
+)
+_SSE_COMM = re.compile(
+    r"^v?(?:(?:add|mul|and|or|xor|min|max)[ps][sd]|p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor))\b",
     re.I,
 )
 
@@ -687,6 +691,12 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     gn = [r.split(" ", 1)[0] for r in new if _SIMD_X.match(r)]
     kinds = set(go) ^ set(gn)
     add_pat("simd-move", sum(go.count(k) + gn.count(k) for k in kinds), "different SSE move instructions are used")
+    sse_sw = sum(
+        1 for l, r in pairs
+        if l != r and _SSE_COMM.match(l) and l.split(" ")[0] == r.split(" ")[0]
+        and (_operand_swap(l, r) or _norm_regs(l, pack) == _norm_regs(r, pack))
+    )
+    add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or permuted operands")
     lo, ln = cnt(orig, lambda r: r.startswith("lea ")), cnt(new, lambda r: r.startswith("lea "))
     ao, an = cnt(orig, _ARITH_X.match), cnt(new, _ARITH_X.match)
     if (lo < ln and ao > an) or (ln < lo and an > ao):
@@ -994,17 +1004,18 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
             add_sym("stack-layout", "a stack slot is placed at a different offset", 1)
             break
 
-    # 2. Universal register swap
+    # 2. Universal register swap & commutative operand order
     rswaps = sum(
         1 for l, r in pairs
         if l != r and l.split(" ")[0] == r.split(" ")[0] and _norm_regs(l, pack) == _norm_regs(r, pack)
     )
-    if rswaps:
-        add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * rswaps)
-
     oswaps = sum(1 for l, r in pairs if _operand_swap(l, r))
     if oswaps:
         add_sym("operand-order", "same instruction and operands, but the operands are in a different order", 2 * oswaps + 1)
+    if rswaps > oswaps:
+        add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * (rswaps - oswaps))
+    elif rswaps and not oswaps:
+        add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * rswaps)
 
     # 3. Universal store-order & load-order
     mv = _moved(orig, new, pack) if orig and new and len(orig) + len(new) <= 50 else []

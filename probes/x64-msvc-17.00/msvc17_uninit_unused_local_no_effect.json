@@ -11,7 +11,9 @@
   "symptoms": [
     "operand-order"
   ],
-  "patterns": [],
+  "patterns": [
+    "sse-operand-swap"
+  ],
   "tags": [
     "msvc",
     "x64",

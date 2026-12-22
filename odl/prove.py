@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -342,7 +343,8 @@ def prove_probe(
     notes: str = "",
     probe_id: str = "",
     sections: list[str] | None = None,
-    local: bool = False,
+    local: bool | None = None,
+    remote: bool = False,
     toolchains_config: str | None = None,
     url: str = DEFAULT_ODL_URL,
     timeout: float = 60.0,
@@ -352,7 +354,13 @@ def prove_probe(
     model: str = "",
     opener=None,
 ) -> dict[str, Any]:
-    """End-to-end clean-room probe authoring pipeline: validate -> compile A/B -> synthesize -> write/submit."""
+    """End-to-end clean-room probe authoring pipeline: validate -> compile A/B -> synthesize -> write/submit.
+
+    Defaults to local-first when `local is None` and `remote is False`: if the requested toolchain is
+    discovered locally, compiles offline without sending source over the network.
+    """
+    if local is True and remote:
+        raise ValueError("cannot specify both --local and --remote")
     src_a_txt = _read_source_arg(source_a)
     src_b_txt = _read_source_arg(source_b) if source_b else ""
     pg_req = pgm.validate_playground_request({
@@ -366,10 +374,27 @@ def prove_probe(
         "isa": isa,
     })
 
-    if local:
+    if local is True:
+        use_local = True
+    elif remote or local is False or opener is not None:
+        use_local = False
+    else:
+        reg = tcm.discover_toolchains(config_path=toolchains_config)
+        use_local = tcm.resolve_toolchain(pg_req["toolchain"], reg) is not None
+
+    if use_local:
         compile_res = compile_ab_local(pg_req, toolchains_config=toolchains_config)
         mode = "local"
     else:
+        if opener is None:
+            if remote:
+                print(f"[odl prove] compiling clean-room snippet on remote farm {url}", file=sys.stderr)
+            else:
+                print(
+                    f"[odl prove] toolchain {pg_req['toolchain']!r} not found locally; "
+                    f"compiling clean-room snippet on remote farm {url} (pass --local to forbid remote compiles)",
+                    file=sys.stderr,
+                )
         compile_res = compile_ab_remote(url, pg_req, timeout=timeout, opener=opener)
         mode = "remote"
 

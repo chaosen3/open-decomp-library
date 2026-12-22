@@ -730,7 +730,7 @@ class LibraryApp:
         elif tool == "brief_many":
             tgts = d.get("targets") or d.get("addresses") or []
             qsig = f"{len(tgts)} targets" if isinstance(tgts, list) else ""
-            hits = len(o.get("briefs") or []) if ok else 0
+            hits = len(o.get("items") or o.get("briefs") or []) if ok else 0
         elif tool == "get_claim":
             qsig = str(d.get("id") or "").strip()
             hits = 1 if ok else 0

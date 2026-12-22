@@ -42,6 +42,14 @@ def seed_synthetic_probes(
             "SELECT claim_id FROM claim_labels WHERE team = 'seed' AND label = ?", (lbl,)
         ).fetchone()
         if existing:
+            doc_pats = [str(x).strip() for x in (doc.get("patterns") or []) if str(x).strip()]
+            if doc_pats:
+                cur_row = conn.execute("SELECT patterns FROM claims WHERE id = ?", (existing["claim_id"],)).fetchone()
+                if cur_row:
+                    cur_pats = json.loads(cur_row["patterns"] or "[]")
+                    merged = list(dict.fromkeys([*cur_pats, *doc_pats]))
+                    if merged != cur_pats:
+                        conn.execute("UPDATE claims SET patterns = ? WHERE id = ?", (json.dumps(merged), existing["claim_id"]))
             skipped += 1
             continue
         pr = dict(doc["probe"])

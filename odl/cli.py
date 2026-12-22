@@ -260,7 +260,8 @@ def _cmd_fingerprint(args: argparse.Namespace) -> int:
         suite_id=args.suite,
         isa_id=args.isa,
         url=args.url,
-        offline=args.offline,
+        offline=(True if args.offline else (False if args.remote else None)),
+        remote=args.remote,
         toolchains_path=args.toolchains,
     )
     if args.json:
@@ -290,7 +291,8 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
             max_rounds=args.max_rounds,
             minimize=not args.no_minimize,
             url=args.url,
-            offline=args.offline,
+            offline=(True if args.offline else (False if args.remote else None)),
+            remote=args.remote,
             toolchains_path=args.toolchains,
         )
     except Exception as e:
@@ -552,7 +554,8 @@ def _cmd_prove(args: argparse.Namespace) -> int:
             notes=args.notes or "",
             probe_id=args.id or "",
             sections=sections or None,
-            local=args.local,
+            local=(True if args.local else (False if args.remote else None)),
+            remote=args.remote,
             toolchains_config=args.toolchains or None,
             url=url,
             timeout=args.timeout,
@@ -939,8 +942,9 @@ def main(argv: list[str] | None = None) -> int:
     p_fp.add_argument("--lang", default="", choices=["", "c", "cpp"])
     p_fp.add_argument("--isa", default="", help="Optional ISA pack override")
     p_fp.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
-    p_fp.add_argument("--offline", action="store_true", help="Compile strictly offline using local toolchains")
-    p_fp.add_argument("--toolchains", default=None, help="Optional toolchains.json for --offline mode")
+    p_fp.add_argument("--offline", "--local", dest="offline", action="store_true", help="Compile strictly offline using local toolchains only (forbid remote compiles)")
+    p_fp.add_argument("--remote", action="store_true", help="Force remote compilation on the ODL farm (default is local-first when all suite compilers are installed)")
+    p_fp.add_argument("--toolchains", default=None, help="Optional toolchains.json for local compilation")
     p_fp.add_argument("--top", type=int, default=10, help="Max ranked candidates to show")
     p_fp.add_argument("--show-diff", action="store_true", help="Show aligned diff for best candidate")
     p_fp.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -957,8 +961,9 @@ def main(argv: list[str] | None = None) -> int:
     p_bi.add_argument("--lang", default="", choices=["", "c", "cpp"])
     p_bi.add_argument("--isa", default="", help="Optional ISA pack override")
     p_bi.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
-    p_bi.add_argument("--offline", action="store_true", help="Compile strictly offline using local toolchains")
-    p_bi.add_argument("--toolchains", default=None, help="Optional toolchains.json for --offline mode")
+    p_bi.add_argument("--offline", "--local", dest="offline", action="store_true", help="Compile strictly offline using local toolchains only (forbid remote compiles)")
+    p_bi.add_argument("--remote", action="store_true", help="Force remote compilation on the ODL farm (default is local-first when toolchain is installed)")
+    p_bi.add_argument("--toolchains", default=None, help="Optional toolchains.json for local compilation")
     p_bi.add_argument("--show-diff", action="store_true", help="Show aligned local diff for winning flags")
     p_bi.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -1009,8 +1014,9 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("--notes", default="", help="Clean-room prose explanation")
     p_prv.add_argument("--sections", default="", help="Comma-separated section slugs (defaults to toolchain)")
     p_prv.add_argument("--url", default="", help="ODL base URL for remote air-gapped compilation & submission")
-    p_prv.add_argument("--local", action="store_true", help="Compile locally offline instead of using the remote ODL farm")
-    p_prv.add_argument("--toolchains", default="", help="Optional local toolchains.json path for --local")
+    p_prv.add_argument("--local", "--offline", dest="local", action="store_true", help="Compile strictly locally offline (forbid remote compiles)")
+    p_prv.add_argument("--remote", action="store_true", help="Force remote compilation on the ODL farm (default is local-first when toolchain is installed)")
+    p_prv.add_argument("--toolchains", default="", help="Optional local toolchains.json path for local compilation")
     p_prv.add_argument("--timeout", type=float, default=60.0, help="Remote compile timeout in seconds")
     p_prv.add_argument("--out", default="", help="Write validated odl.probe.v1 JSON to this path")
     p_prv.add_argument("--submit", action="store_true", help="Submit the proven probe directly to /api/v1/post_claim (requires ODL_API_KEY)")

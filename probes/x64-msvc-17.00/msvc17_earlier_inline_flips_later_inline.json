@@ -13,7 +13,8 @@
     "inlining"
   ],
   "patterns": [
-    "simd-move"
+    "simd-move",
+    "sse-operand-swap"
   ],
   "tags": [
     "msvc",

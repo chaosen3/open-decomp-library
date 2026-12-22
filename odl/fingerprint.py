@@ -16,12 +16,13 @@ import difflib
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
-from . import diff as diffm, isa as isam, playground as pgm, probe as probem, toolchains as tcm
+from . import diff as diffm, guard as guardm, isa as isam, playground as pgm, probe as probem, toolchains as tcm
 
 # Curated multi-compiler & flag sweep suites for automated compiler fingerprinting
 FINGERPRINT_SUITES: dict[str, dict[str, Any]] = {
@@ -344,11 +345,18 @@ def run_fingerprint(
     isa_id: str = "",
     url: str = "",
     api_key: str = "",
-    offline: bool = False,
+    offline: bool | None = None,
+    remote: bool = False,
     toolchains_path: str | None = None,
     opener=None,
 ) -> dict[str, Any]:
-    """Compile clean-room snippet across candidate compilers/flags and score strictly locally."""
+    """Compile clean-room snippet across candidate compilers/flags and score strictly locally.
+
+    Defaults to local-first when `offline is None` and `remote is False`: if every cell's toolchain is
+    installed locally, compiles strictly offline without sending source over the network.
+    """
+    if offline is True and remote:
+        raise ValueError("cannot specify both --local/--offline and --remote")
     if cells is None:
         if suite_id not in FINGERPRINT_SUITES:
             raise ValueError(f"unknown fingerprint suite {suite_id!r} (available: {', '.join(sorted(FINGERPRINT_SUITES))})")
@@ -362,10 +370,31 @@ def run_fingerprint(
     if not target_insns:
         raise ValueError("target assembly contained zero parseable instructions")
 
-    if offline:
+    missing_local: list[str] = []
+    if offline is True:
+        use_offline = True
+    elif remote or offline is False or opener is not None:
+        use_offline = False
+    else:
+        reg = tcm.discover_toolchains(config_path=toolchains_path)
+        missing_local = sorted({c["toolchain"] for c in cells if not tcm.resolve_toolchain(c["toolchain"], reg)})
+        use_offline = len(missing_local) == 0
+
+    if use_offline:
         compiled = _compile_cells_offline(source, symbol, lang, cells, toolchains_path=toolchains_path)
     else:
+        guardm.check_content(source, "source")
         base = (url or os.environ.get("ODL_URL") or "https://odl.hashemlabs.com").rstrip("/")
+        if opener is None:
+            if remote:
+                print(f"[odl fingerprint] compiling clean-room snippet on remote farm {base} (target ASM stays local)", file=sys.stderr)
+            else:
+                miss_s = ", ".join(missing_local) if missing_local else "suite compilers"
+                print(
+                    f"[odl fingerprint] missing local toolchain(s) ({miss_s}); compiling clean-room snippet on remote farm {base} "
+                    "(target ASM stays local; pass --local/--offline to forbid remote compiles)",
+                    file=sys.stderr,
+                )
         key = api_key or os.environ.get("ODL_API_KEY", "").strip()
         compiled = _compile_cells_remote(source, symbol, lang, cells, base, api_key=key, opener=opener)
 
@@ -409,7 +438,7 @@ def run_fingerprint(
         "symbol": symbol,
         "target_insn_count": len(target_insns),
         "target_instructions": target_insns,
-        "mode": "offline" if offline else "remote-zero-leak",
+        "mode": "offline" if use_offline else "remote-zero-leak",
         "zero_leak": True,
         "candidates": ranked,
         "best": ranked[0] if ranked and ranked[0]["status"] == "done" else None,

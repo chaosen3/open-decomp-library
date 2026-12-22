@@ -82,6 +82,12 @@
       "body_keywords": ["\\bmovaps\\b", "\\bmovups\\b", "\\bmovdqa\\b", "\\bmovdqu\\b"]
     },
     {
+      "id": "sse-operand-swap",
+      "help": "commutative SSE/XMM instruction (addps / mulps / andps / orps / xorps / addss / mulss / padd* / pand) has swapped or permuted operands",
+      "title_keywords": ["\\b(?:v?(?:add|mul|and|or|xor|min|max)[ps][sd]|v?p(?:add[bwdq]|mul\\w*|and|or|xor))\\b", "sse[\\s_.-]*(?:registers?|operands?|swap)", "xmm[\\s_.-]*(?:registers?|operands?|swap)"],
+      "body_keywords": ["\\b(?:v?(?:add|mul|and|or|xor|min|max)[ps][sd]|v?p(?:add[bwdq]|mul\\w*|and|or|xor))\\b", "commutative[\\s_.-]*(?:sse|xmm|simd|packed|float)"]
+    },
+    {
       "id": "lea-arith",
       "help": "lea versus add / sub / shl / imul",
       "title_keywords": ["\\blea\\b", "address[\\s_.-]*arith\\w*"],
