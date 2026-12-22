@@ -274,9 +274,16 @@ def _parse_project_meta(pr: profm.ProjectProfile) -> tuple[str, str, str]:
         "mw/havok": "Havok", "mw/gamebryo": "Gamebryo", "mw/scaleform": "Scaleform",
         "mw/umbra": "Umbra", "mw/renderware": "RenderWare 4", "mw/eastl": "EASTL",
         "mw/aurora": "Aurora/Electron", "mw/granny2": "Granny 3D", "mw/miles": "Miles",
-        "mw/bink": "Bink", "mw/c2-backend": "MSVC c2.dll",
+        "mw/bink": "Bink", "mw/c2-backend": "MSVC c2.dll", "mw/source2": "Source 2",
+        "mw/protobuf-3.5": "Protobuf 3.5", "mw/unreal": "Unreal Engine", "mw/wwise": "Wwise",
+        "mw/speedtree": "SpeedTree", "mw/facegen": "FaceGen", "mw/idtech3": "id Tech 3",
+        "mw/rage": "RAGE", "mw/bullet": "Bullet", "mw/euphoria": "Euphoria",
     }
-    mws = [mw_labels[s] for s in pr.inherits_sections if s in mw_labels]
+    mws: list[str] = []
+    for s in list(pr.inherits_sections) + [sec.get("slug", "") for sec in pr.sections if sec.get("kind") == "middleware"]:
+        lbl = mw_labels.get(s)
+        if lbl and lbl not in mws:
+            mws.append(lbl)
     stack_summary = " · ".join(mws) if mws else f"{pr.default_isa} target"
     return name, ver, stack_summary
 
@@ -605,7 +612,15 @@ class LibraryApp:
         if tool == "facts_unit":
             return factsm.lookup_unit(self.facts_path, str(data.get("unit") or ""), project=str(data.get("project") or ""))
         if tool == "facts_search":
-            return {"hits": factsm.search_facts(self.facts_path, str(data.get("text") or ""), int(data.get("limit") or 25), project=str(data.get("project") or ""))}
+            return {
+                "hits": factsm.search_facts(
+                    self.facts_path,
+                    str(data.get("text") or ""),
+                    int(data.get("limit") or 25),
+                    project=str(data.get("project") or ""),
+                    kind=str(data.get("kind") or ""),
+                )
+            }
         if tool == "facts_twins":
             return factsm.find_twins(
                 self.facts_path,
@@ -3228,9 +3243,19 @@ class LibraryApp:
                 for h in hints
             )
             avail_note = ", ".join(f"{p['title']} ({p['types']:,} types)" for p in avail_projs) or "none yet"
+            ns_scope = (res or {}).get("namespace_scope") or ""
+            ns_cnt = int((res or {}).get("namespace_function_count") or 0)
+            ns_html = ""
+            if ns_scope and ns_cnt > 0:
+                ns_html = (
+                    f'<p class="small">Found <strong>{ns_cnt}</strong> functions under namespace/scope '
+                    f'<code class="mono">{ui.esc(ns_scope)}</code> (not a PDB struct) — '
+                    f'<a href="/facts?q={ui.esc(urllib.parse.quote(ns_scope))}">search functions &rarr;</a></p>'
+                )
             diff_html = (
                 f'<div class="notice warn">No PDB type layout found for <code class="mono">{ui.esc(name_q)}</code>. '
                 f'<span class="small muted">Mounted type databases: {ui.esc(avail_note)}.</span>'
+                + ns_html
                 + (f'<div class="rev-strip">{hlinks}</div>' if hlinks else "")
                 + '</div>'
             )
@@ -4001,7 +4026,7 @@ def make_handler(app: LibraryApp):
                     out_td = factsm.diff_type_layouts(app.facts_path, nm_t, flatten=fl_t)
                     return self._send_json(200, {"ok": True, **out_td})
                 except store.StoreError as e:
-                    return self._send_json(e.status, {"ok": False, "error": e.message})
+                    return self._send_json(e.status, {"ok": False, "error": e.message, **e.extra})
             if path == "/api/v1/facts/header":
                 nm_h = (query.get("name") or query.get("q") or [""])[0].strip()
                 pr_h = (query.get("project") or [""])[0].strip()
@@ -4013,7 +4038,7 @@ def make_handler(app: LibraryApp):
                         return self._send(200, out_h["header_cpp"].encode("utf-8"), "text/plain; charset=utf-8")
                     return self._send_json(200, {"ok": True, **out_h})
                 except store.StoreError as e:
-                    return self._send_json(e.status, {"ok": False, "error": e.message})
+                    return self._send_json(e.status, {"ok": False, "error": e.message, **e.extra})
             if path == "/api/v1/facts/twins":
                 q_t = (query.get("q") or query.get("query") or [""])[0].strip()
                 try:

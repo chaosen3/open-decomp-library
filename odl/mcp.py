@@ -73,7 +73,7 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
     "facts_function": ("Read-only symbol facts for one function target with explicit provenance and cite tag.", {
         "type": "object", "properties": {"target": {"type": "string"}, "project": {"type": "string"}}, "required": ["target"],
     }),
-    "facts_type": ("Read-only class/struct layout lookup (forgiving class/struct/namespace prefixes).", {
+    "facts_type": ("Read-only class/struct layout lookup (forgiving class/struct/namespace prefixes, unambiguous ::Name suffix fallback, and namespace-scope hints).", {
         "type": "object", "properties": {"name": {"type": "string"}, "project": {"type": "string"}}, "required": ["name"],
     }),
     "facts_type_diff": ("Compare a C++ class/struct/union/enum layout (size, inheritance bases, member fields, and byte-offset shifts) side-by-side across all mounted PDB/symbol databases. Pass flatten=true to recursively flatten inherited base classes.", {
@@ -84,7 +84,7 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
         },
         "required": ["name"],
     }),
-    "facts_header": ("Generate a clean-room C++ skeleton header (with recursive base flattening, explicit padding gaps, enum tables, and static_assert sizeof/offsetof checks) from read-only PDB TPI metadata.", {
+    "facts_header": ("Generate a clean-room C++ skeleton header (with recursive base flattening, unambiguous ::Name suffix fallback, explicit padding gaps, enum tables, and static_assert sizeof/offsetof checks) from read-only PDB TPI metadata.", {
         "type": "object",
         "properties": {
             "name": {"type": "string", "description": "Class, struct, union, or enum name (e.g. NiNode, TESForm, hkReferencedObject)"},
@@ -96,8 +96,15 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
     "facts_unit": ("Read-only translation unit/object file metadata and function list.", {
         "type": "object", "properties": {"unit": {"type": "string"}, "project": {"type": "string"}}, "required": ["unit"],
     }),
-    "facts_search": ("Full-text search across symbol, type, unit, and global names in read-only facts DBs.", {
-        "type": "object", "properties": {"text": {"type": "string"}, "project": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["text"],
+    "facts_search": ("Full-text search across symbol, type, unit, and global names in read-only facts DBs (prioritises matching type definitions ahead of template method noise; optional kind filter).", {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "project": {"type": "string"},
+            "kind": {"type": "string", "enum": ["type", "function", "unit", "global"], "description": "Optional kind filter"},
+            "limit": {"type": "integer"},
+        },
+        "required": ["text"],
     }),
     "facts_twins": ("Match shared middleware/engine symbols (Gamebryo, Havok, Scaleform, Creation, STL) side-by-side across all mounted project symbol databases.", {
         "type": "object",

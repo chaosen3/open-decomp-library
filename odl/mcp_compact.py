@@ -161,8 +161,14 @@ def _type_diff(o: dict[str, Any]) -> dict[str, Any]:
     }
     if o.get("size_delta"):
         out["size_delta"] = o["size_delta"]
+    if o.get("resolved_from"):
+        out["resolved_from"] = o["resolved_from"]
     if o.get("did_you_mean"):
         out["did_you_mean"] = o["did_you_mean"]
+    if o.get("namespace_scope"):
+        out["namespace_scope"] = o["namespace_scope"]
+        out["namespace_function_count"] = o.get("namespace_function_count", 0)
+        out["namespace_functions"] = o.get("namespace_functions") or []
     if not projs and o.get("available_type_projects"):
         out["available_type_projects"] = [p["project"] for p in o["available_type_projects"]]
     if total_rows > len(crows):

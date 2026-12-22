@@ -2,6 +2,19 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.4] — 2026-12-22
+
+Dota Underlords project profile (PR #2) and smarter PDB symbol/type lookups driven by live MCP telemetry.
+
+### Community Project Profile & Toolchains
+- Added **Dota Underlords (PC Build 552 Win64)** project profile (`profiles/projects/dota-underlords.json`, PR #2 by `@APeachyPurplePlatypus`) covering Win64 MSVC 2019 (`x64/msvc-19.29`, `cl 19.29.30148`), MSVC 2015 static libs (`x64/msvc-19.00`), `mw/source2`, `mw/protobuf-3.5`, and rubric `DU-1..DU-3`.
+- Added `x64/msvc-19.29`, `x64/msvc-19.00`, `mw/source2`, and `mw/protobuf-3.5` sections to `profiles/projects/commons.json`, added VS 2015 / VS 2019 / VS 2022 aliases to `odl/matching.py`, and surfaced Source 2 / Protobuf / Unreal / Wwise / RAGE / id Tech 3 middleware labels in project shelf summaries.
+
+### Smarter `facts_header`, `facts_type`, `facts_type_diff` & `facts_search`
+- **Unqualified `::Name` suffix fallback:** Exact matches still win across all mounted DBs; when an exact match misses, `lookup_type`, `flatten_type_layout`, `generate_cpp_header`, and `diff_type_layouts` now resolve unambiguous `%::Name` suffixes (e.g. `cSPUIStringConfig` → `SP::cSPUIStringConfig`) with `resolved_from`, and return `did_you_mean` candidates if ambiguous.
+- **Namespace-scope detection:** Missing types that match a C++ namespace or method-only scope in `facts_functions` / `facts_fts` (e.g. `SP::CitizenTree`) now report `namespace_scope`, `namespace_function_count`, sample `namespace_functions`, and qualified `did_you_mean` hints across MCP, HTTP GET `/api/v1/facts/header`, `/api/v1/facts/type_diff`, and `/facts/types/diff`.
+- **Type-first `facts_search` + `kind` filter:** Mixed `facts_search` now reserves top slots for ranked `type` rows (`exact > ::Suffix > non-template > template`) so class definitions are never drowned out by template method noise, and accepts an optional `kind` filter (`type`, `function`, `unit`, `global`).
+
 ## [0.5.3] — 2026-12-22
 
 Agent/MCP query telemetry, compact `facts_*` MCP replies, and 7 new VC++ 2012 x64 stack-slot & register-allocation probes (`258 → 265`).

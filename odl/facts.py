@@ -389,7 +389,7 @@ def _lookup_function_single(db_path: str, proj: str, tref: str) -> tuple[dict[st
                 unit["defines"] = json.loads(unit["defines"] or "[]")
         cls = None
         if fn["class_name"]:
-            crow = conn.execute("SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE LIMIT 1", (fn["class_name"],)).fetchone()
+            crow, _ = _find_type_row_in_conn(conn, _clean_type_query(fn["class_name"]), allow_suffix=True)
             if crow:
                 cls = dict(crow)
                 cls["bases"] = json.loads(cls["bases"] or "[]")
@@ -437,39 +437,279 @@ def lookup_function(path: str | pathlib.Path, target: str, *, project: str = "")
     raise store.StoreError(404, f"no symbol facts found for {tref}")
 
 
-def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> dict[str, Any]:
-    dbs = _select_dbs(path, project)
-    if not dbs:
-        raise store.StoreError(404, NOT_LOADED)
-    raw = (name or "").strip()
-    cleaned = re.sub(r"^(?:class|struct|union|enum)\s+", "", raw, flags=re.I)
+def _clean_type_query(raw: str) -> str:
+    cleaned = re.sub(r"^(?:class|struct|union|enum)\s+", "", (raw or "").strip(), flags=re.I)
     cleaned = re.sub(r"^::", "", cleaned)
     cleaned = re.sub(r"^(?:RE|Spore)::", "", cleaned)
-    all_hints: list[str] = []
+    return cleaned.strip()
+
+
+def _like_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _row_richness(row: sqlite3.Row | dict[str, Any]) -> tuple[int, int]:
+    fields_raw = row["fields"] if row["fields"] is not None else "[]"
+    has_fields = 1 if (fields_raw and fields_raw != "[]") else 0
+    sz = row["size"] if isinstance(row["size"], int) else 0
+    return (has_fields, sz)
+
+
+def _find_type_row_in_conn(
+    conn: sqlite3.Connection,
+    cleaned: str,
+    *,
+    allow_suffix: bool = True,
+) -> tuple[sqlite3.Row | None, list[str]]:
+    """Resolve a type row by exact name first, then unambiguous `::Name` suffix match.
+
+    Returns `(row, ambiguous_names)`. When `row` is None and `ambiguous_names` is non-empty,
+    multiple distinct qualified types share that suffix.
+    """
+    if not cleaned:
+        return None, []
+    row = conn.execute(
+        "SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE "
+        "ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC LIMIT 1",
+        (cleaned,),
+    ).fetchone()
+    if row is not None:
+        return row, []
+    if not allow_suffix:
+        return None, []
+    esc = _like_escape(cleaned)
+    srows = conn.execute(
+        "SELECT * FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+        "ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC, length(name), name LIMIT 40",
+        ("%::" + esc,),
+    ).fetchall()
+    if not srows:
+        return None, []
+    by_low: dict[str, sqlite3.Row] = {}
+    for r in srows:
+        k = str(r["name"]).lower()
+        if k not in by_low:
+            by_low[k] = r
+    if len(by_low) == 1:
+        return next(iter(by_low.values())), []
+    names = sorted((str(r["name"]) for r in by_low.values()), key=lambda s: (len(s), s.lower()))
+    return None, names[:10]
+
+
+def _collect_type_hints_in_conn(
+    conn: sqlite3.Connection,
+    cleaned: str,
+    hints: list[str],
+    *,
+    limit: int = 10,
+) -> None:
+    if not cleaned or len(hints) >= limit:
+        return
+    esc = _like_escape(cleaned)
+    pats = [esc + "<%", esc + "%", "%::" + esc + "%"]
+    if len(cleaned) >= 4:
+        pats.append("%" + esc + "%")
+    seen_low = {h.lower() for h in hints}
+    for idx, pat in enumerate(pats):
+        if len(hints) >= limit or (idx == 3 and len(hints) >= 6):
+            break
+        for r in conn.execute(
+            "SELECT DISTINCT name FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "ORDER BY (CASE WHEN instr(name, '<') = 0 THEN 0 ELSE 1 END), length(name), name LIMIT ?",
+            (pat, limit),
+        ).fetchall():
+            nm = str(r[0])
+            if nm.lower() not in seen_low and len(hints) < limit:
+                seen_low.add(nm.lower())
+                hints.append(nm)
+
+
+def _detect_namespace_scope(dbs: list[dict[str, Any]], cleaned: str) -> dict[str, Any] | None:
+    """Detect whether a missing type name actually matches a namespace/method-only scope in `facts_functions`."""
+    if not cleaned:
+        return None
+    words = [w for w in re.findall(r"[A-Za-z0-9_]+", cleaned) if w]
+    if not words or not any(len(w) >= 2 for w in words):
+        return None
+    fts_q = " AND ".join(f'"{w}"' for w in words)
+    low_pref = cleaned.lower() + "::"
+    mid_pref = "::" + low_pref
+    total_cnt = 0
+    approx = False
+    scope_name = ""
+    samples: list[str] = []
+    seen_samples: set[str] = set()
+    first_proj = ""
+
     for d_info in dbs:
         conn = open_readonly(d_info["path"])
         if conn is None:
             continue
         try:
-            row = conn.execute("SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE LIMIT 1", (cleaned,)).fetchone()
-            if row:
+            # 1. Fast indexed check on exact class_name (ff_class index)
+            exact_cnt = int(conn.execute(
+                "SELECT COUNT(*) FROM facts_functions WHERE class_name = ?",
+                (cleaned,),
+            ).fetchone()[0])
+            if exact_cnt > 0:
+                total_cnt += exact_cnt
+                if not scope_name:
+                    scope_name = cleaned
+                    first_proj = d_info["project"]
+                if len(samples) < 5:
+                    for r in conn.execute(
+                        "SELECT DISTINCT name FROM facts_functions WHERE class_name = ? ORDER BY name LIMIT 5",
+                        (cleaned,),
+                    ).fetchall():
+                        nm = str(r[0])
+                        if nm not in seen_samples and len(samples) < 5:
+                            seen_samples.add(nm)
+                            samples.append(nm)
+                continue
+            # 2. Fast FTS5 fallback for namespaces, nested scopes, unqualified names, or case diffs
+            try:
+                frows = conn.execute(
+                    "SELECT name FROM facts_fts WHERE kind = 'function' AND facts_fts MATCH ? LIMIT 250",
+                    (fts_q,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                frows = []
+            matched_here = 0
+            for r in frows:
+                nm = str(r[0])
+                nlow = nm.lower()
+                idx_pos = -1
+                if nlow.startswith(low_pref):
+                    idx_pos = len(cleaned)
+                else:
+                    mp = nlow.find(mid_pref)
+                    if mp >= 0:
+                        idx_pos = mp + 2 + len(cleaned)
+                if idx_pos < 0:
+                    continue
+                matched_here += 1
+                if not scope_name:
+                    scope_name = nm[:idx_pos]
+                    first_proj = d_info["project"]
+                if nm not in seen_samples and len(samples) < 5:
+                    seen_samples.add(nm)
+                    samples.append(nm)
+            if matched_here > 0:
+                total_cnt += matched_here
+                if len(frows) >= 250:
+                    approx = True
+        finally:
+            conn.close()
+
+    if total_cnt <= 0:
+        return None
+    return {
+        "scope": scope_name or cleaned,
+        "count": total_cnt,
+        "approx": approx,
+        "samples": samples,
+        "project": first_proj,
+    }
+
+
+def _type_not_found_error(
+    raw: str,
+    hints: list[str],
+    ns: dict[str, Any] | None,
+) -> store.StoreError:
+    extra: dict[str, Any] = {"did_you_mean": hints}
+    if ns:
+        cnt_lbl = f"{ns['count']}+" if ns.get("approx") else str(ns["count"])
+        extra["namespace_scope"] = ns["scope"]
+        extra["namespace_function_count"] = ns["count"]
+        extra["namespace_functions"] = ns["samples"]
+        msg = (
+            f"type {raw!r} not found (found {cnt_lbl} functions under namespace/scope {ns['scope']!r} "
+            f"— appears to be a namespace or method-only class, not a PDB struct; use facts_search or facts_twins)"
+        )
+    else:
+        msg = f"type {raw!r} not found"
+    return store.StoreError(404, msg, extra)
+
+
+def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> dict[str, Any]:
+    dbs = _select_dbs(path, project)
+    if not dbs:
+        raise store.StoreError(404, NOT_LOADED)
+    raw = (name or "").strip()
+    cleaned = _clean_type_query(raw)
+    if not cleaned:
+        raise store.StoreError(400, "type name is required")
+
+    # Pass 1: exact match across all selected DBs (never let a suffix match shadow an exact match)
+    for d_info in dbs:
+        conn = open_readonly(d_info["path"])
+        if conn is None:
+            continue
+        try:
+            row, _ = _find_type_row_in_conn(conn, cleaned, allow_suffix=False)
+            if row is not None:
                 d = dict(row)
                 d["bases"] = json.loads(d["bases"] or "[]")
                 d["fields"] = json.loads(d["fields"] or "[]")
                 if d["name"] != raw:
                     d["resolved_from"] = raw
                 return {"type": d, "project": d_info["project"]}
-            esc = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            for pat in (esc + "<%", esc + "%"):
-                for r in conn.execute(
-                    "SELECT DISTINCT name FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 10",
-                    (pat,),
-                ).fetchall():
-                    if r[0] not in all_hints and len(all_hints) < 10:
-                        all_hints.append(r[0])
         finally:
             conn.close()
-    raise store.StoreError(404, f"type {raw!r} not found", {"did_you_mean": all_hints})
+
+    # Pass 2: unambiguous `::Name` suffix fallback across selected DBs
+    suffix_by_low: dict[str, tuple[str, dict[str, Any]]] = {}
+    ambiguous_names: list[str] = []
+    seen_ambig: set[str] = set()
+    esc = _like_escape(cleaned)
+    for d_info in dbs:
+        conn = open_readonly(d_info["path"])
+        if conn is None:
+            continue
+        try:
+            srows = conn.execute(
+                "SELECT * FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC, length(name), name LIMIT 40",
+                ("%::" + esc,),
+            ).fetchall()
+            for r in srows:
+                rd = dict(r)
+                k = str(rd["name"]).lower()
+                if k not in suffix_by_low or _row_richness(rd) > _row_richness(suffix_by_low[k][1]):
+                    suffix_by_low[k] = (d_info["project"], rd)
+                if k not in seen_ambig:
+                    seen_ambig.add(k)
+                    ambiguous_names.append(str(rd["name"]))
+        finally:
+            conn.close()
+
+    if len(suffix_by_low) == 1:
+        proj, d = next(iter(suffix_by_low.values()))
+        d["bases"] = json.loads(d["bases"] or "[]")
+        d["fields"] = json.loads(d["fields"] or "[]")
+        d["resolved_from"] = raw
+        return {"type": d, "project": proj}
+    if len(suffix_by_low) > 1:
+        ambiguous_names.sort(key=lambda s: (len(s), s.lower()))
+        raise store.StoreError(
+            404,
+            f"type {raw!r} is ambiguous ({len(suffix_by_low)} qualified matches); specify full name",
+            {"did_you_mean": ambiguous_names[:10]},
+        )
+
+    # Pass 3: collect near-miss hints and detect namespace/method-only scopes
+    all_hints: list[str] = []
+    for d_info in dbs:
+        conn = open_readonly(d_info["path"])
+        if conn is None:
+            continue
+        try:
+            _collect_type_hints_in_conn(conn, cleaned, all_hints, limit=10)
+        finally:
+            conn.close()
+    ns = _detect_namespace_scope(dbs, cleaned)
+    raise _type_not_found_error(raw, all_hints, ns)
 
 
 def lookup_unit(path: str | pathlib.Path, unit: str, limit: int = 500, *, project: str = "") -> dict[str, Any]:
@@ -497,33 +737,172 @@ def lookup_unit(path: str | pathlib.Path, unit: str, limit: int = 500, *, projec
     raise store.StoreError(404, f"unit {u!r} not found")
 
 
-def search_facts(path: str | pathlib.Path, text: str, limit: int = 25, *, project: str = "") -> list[dict[str, Any]]:
+_VALID_SEARCH_KINDS = {
+    "": "",
+    "type": "type", "types": "type",
+    "function": "function", "functions": "function", "fn": "function",
+    "unit": "unit", "units": "unit",
+    "global": "global", "globals": "global",
+}
+
+
+def _rank_type_hit(name: str, cleaned_low: str) -> tuple[int, int, str]:
+    nlow = name.lower()
+    if cleaned_low and nlow == cleaned_low:
+        tier = 0
+    elif cleaned_low and nlow.endswith("::" + cleaned_low):
+        tier = 1
+    elif "<" not in name:
+        tier = 2
+    else:
+        tier = 3
+    return (tier, len(name), nlow)
+
+
+def _search_types_in_conn(
+    conn: sqlite3.Connection,
+    cleaned: str,
+    fts_q: str,
+    project: str,
+    limit: int,
+    *,
+    allow_suffix_scan: bool = False,
+) -> list[dict[str, Any]]:
+    """Find matching `type` entries ranked cleanly: exact > `::Suffix` > non-template > template."""
+    cleaned_low = cleaned.lower()
+    cands: dict[str, dict[str, Any]] = {}
+
+    def _add(nm: str, src: str, tier: str = "high") -> None:
+        k = nm.lower()
+        if k not in cands:
+            cands[k] = {"name": nm, "kind": "type", "ref": nm, "tier": tier or "high", "source": src or "", "project": project}
+
+    if cleaned and " " not in cleaned:
+        for r in conn.execute(
+            "SELECT name, source FROM facts_types WHERE name = ? COLLATE NOCASE LIMIT 4",
+            (cleaned,),
+        ).fetchall():
+            _add(str(r[0]), str(r[1] or ""))
+    try:
+        for r in conn.execute(
+            "SELECT name, kind, ref, tier, source FROM facts_fts WHERE kind = 'type' AND facts_fts MATCH ? LIMIT 250",
+            (fts_q,),
+        ).fetchall():
+            _add(str(r["name"]), str(r["source"] or ""), str(r["tier"] or "high"))
+    except sqlite3.OperationalError:
+        pass
+    # If single-project search still hasn't found an exact/suffix hit, fall back to indexed suffix scan
+    has_direct = any(
+        k == cleaned_low or (cleaned_low and k.endswith("::" + cleaned_low))
+        for k in cands
+    )
+    if allow_suffix_scan and cleaned and " " not in cleaned and not has_direct:
+        esc = _like_escape(cleaned)
+        for r in conn.execute(
+            "SELECT name, source FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 10",
+            ("%::" + esc,),
+        ).fetchall():
+            _add(str(r[0]), str(r[1] or ""))
+
+    ranked = sorted(cands.values(), key=lambda it: _rank_type_hit(it["name"], cleaned_low))
+    return ranked[:limit]
+
+
+def search_facts(
+    path: str | pathlib.Path,
+    text: str,
+    limit: int = 25,
+    *,
+    project: str = "",
+    kind: str = "",
+) -> list[dict[str, Any]]:
     dbs = _select_dbs(path, project)
     if not dbs:
         raise store.StoreError(404, NOT_LOADED)
+    raw_kind = (kind or "").strip().lower()
+    if raw_kind not in _VALID_SEARCH_KINDS:
+        raise store.StoreError(400, f"invalid facts search kind {kind!r} (expected type, function, unit, or global)")
+    want_kind = _VALID_SEARCH_KINDS[raw_kind]
     words = re.findall(r"[A-Za-z0-9_]{2,}", text or "")
     if not words:
         raise store.StoreError(400, "facts search requires at least one searchable word")
     fts_q = " AND ".join(f'"{w}"*' if i == len(words) - 1 else f'"{w}"' for i, w in enumerate(words))
+    cleaned = _clean_type_query(text)
     cap = min(60, max(1, int(limit or 25)))
     per_db = max(10, (cap + len(dbs) - 1) // len(dbs)) if len(dbs) > 1 else cap
-    out: list[dict[str, Any]] = []
+
+    if want_kind == "type":
+        type_out: list[dict[str, Any]] = []
+        for d_info in dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                type_out.extend(_search_types_in_conn(
+                    conn, cleaned, fts_q, d_info["project"], per_db, allow_suffix_scan=(len(dbs) == 1),
+                ))
+            finally:
+                conn.close()
+        type_out.sort(key=lambda it: _rank_type_hit(it["name"], cleaned.lower()))
+        return type_out[:cap]
+
+    if want_kind:
+        out_k: list[dict[str, Any]] = []
+        for d_info in dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                rows = conn.execute(
+                    "SELECT name, kind, ref, tier, source FROM facts_fts WHERE kind = ? AND facts_fts MATCH ? LIMIT ?",
+                    (want_kind, fts_q, per_db),
+                ).fetchall()
+                for r in rows:
+                    item = dict(r)
+                    item["project"] = d_info["project"]
+                    out_k.append(item)
+            finally:
+                conn.close()
+        return out_k[:cap]
+
+    # Mixed search: reserve top slots for matching `type` definitions so template methods never drown them out.
+    type_quota_db = max(3, min(8, per_db // 3))
+    type_quota_all = max(3, min(10, cap // 3))
+    type_hits: list[dict[str, Any]] = []
+    other_hits: list[dict[str, Any]] = []
     for d_info in dbs:
         conn = open_readonly(d_info["path"])
         if conn is None:
             continue
         try:
+            thits = _search_types_in_conn(
+                conn, cleaned, fts_q, d_info["project"], type_quota_db, allow_suffix_scan=(len(dbs) == 1),
+            )
+            type_hits.extend(thits)
+            seen_local = {(h["kind"], h["name"].lower()) for h in thits}
+            rem = max(1, per_db - len(thits))
             rows = conn.execute(
                 "SELECT name, kind, ref, tier, source FROM facts_fts WHERE facts_fts MATCH ? LIMIT ?",
-                (fts_q, per_db),
+                (fts_q, rem + len(thits)),
             ).fetchall()
+            added_here = 0
             for r in rows:
+                if added_here >= rem:
+                    break
+                key = (str(r["kind"]), str(r["name"]).lower())
+                if key in seen_local:
+                    continue
+                seen_local.add(key)
                 item = dict(r)
                 item["project"] = d_info["project"]
-                out.append(item)
+                other_hits.append(item)
+                added_here += 1
         finally:
             conn.close()
-    return out[:cap]
+
+    type_hits.sort(key=lambda it: _rank_type_hit(it["name"], cleaned.lower()))
+    picked_types = type_hits[:type_quota_all]
+    return (picked_types + other_hits)[:cap]
 
 
 def summary(path: str | pathlib.Path, unit_limit: int = 100, *, project: str = "") -> dict[str, Any] | None:
@@ -1190,15 +1569,11 @@ def _flatten_type_in_conn(
     project: str,
     ptr_size: int,
     max_depth: int = 12,
+    allow_suffix: bool = True,
 ) -> dict[str, Any] | None:
     """Recursively flatten a type's inheritance tree inside one open read-only facts DB."""
-    cleaned = re.sub(r"^(?:class|struct|union|enum)\s+", "", (name or "").strip(), flags=re.I)
-    cleaned = re.sub(r"^::", "", cleaned)
-    cleaned = re.sub(r"^(?:RE|Spore)::", "", cleaned)
-    row = conn.execute(
-        "SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC LIMIT 1",
-        (cleaned,),
-    ).fetchone()
+    cleaned = _clean_type_query(name)
+    row, _ = _find_type_row_in_conn(conn, cleaned, allow_suffix=allow_suffix)
     if not row:
         return None
     root = dict(row)
@@ -1238,10 +1613,7 @@ def _flatten_type_in_conn(
         if depth > max_depth or key in visited:
             return
         visited.add(key)
-        trow = conn.execute(
-            "SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC LIMIT 1",
-            (tname,),
-        ).fetchone()
+        trow, _ = _find_type_row_in_conn(conn, _clean_type_query(tname), allow_suffix=True)
         if not trow:
             chain.append({
                 "name": tname,
@@ -1325,35 +1697,85 @@ def flatten_type_layout(
     if not dbs:
         raise store.StoreError(404, NOT_LOADED)
     raw = (name or "").strip()
-    if not raw:
+    cleaned = _clean_type_query(raw)
+    if not cleaned:
         raise store.StoreError(400, "type name is required")
 
-    best: dict[str, Any] | None = None
-    siblings: list[dict[str, Any]] = []
-    for d_info in dbs:
-        conn = open_readonly(d_info["path"])
-        if conn is None:
-            continue
-        try:
-            meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
-            psz = _infer_ptr_size(d_info["project"], meta)
-            res = _flatten_type_in_conn(conn, raw, project=d_info["project"], ptr_size=psz)
-            if res is not None:
-                entry = {"project": d_info["project"], "title": d_info["title"], **res}
-                siblings.append({
-                    "project": d_info["project"],
-                    "title": d_info["title"],
-                    "size": res["size"],
-                    "size_hex": res["size_hex"],
-                    "fields": len(res["fields"]),
-                })
-                if best is None or (len(res["fields"]) > len(best["fields"])):
-                    best = entry
-        finally:
-            conn.close()
+    def _collect_exact(target_name: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        best_r: dict[str, Any] | None = None
+        sibs_r: list[dict[str, Any]] = []
+        for d_info in dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
+                psz = _infer_ptr_size(d_info["project"], meta)
+                res = _flatten_type_in_conn(conn, target_name, project=d_info["project"], ptr_size=psz, allow_suffix=False)
+                if res is not None:
+                    entry = {"project": d_info["project"], "title": d_info["title"], **res}
+                    sibs_r.append({
+                        "project": d_info["project"],
+                        "title": d_info["title"],
+                        "size": res["size"],
+                        "size_hex": res["size_hex"],
+                        "fields": len(res["fields"]),
+                    })
+                    if best_r is None or (len(res["fields"]) > len(best_r["fields"])):
+                        best_r = entry
+            finally:
+                conn.close()
+        return best_r, sibs_r
+
+    best, siblings = _collect_exact(cleaned)
+    resolved_from = raw if (best is not None and best["name"] != raw) else ""
+
+    # Pass 2: unambiguous `::Name` suffix fallback across selected DBs
     if best is None:
-        raise store.StoreError(404, f"type {raw!r} not found in mounted facts databases")
+        esc = _like_escape(cleaned)
+        suffix_names: dict[str, str] = {}
+        for d_info in dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                for r in conn.execute(
+                    "SELECT DISTINCT name FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 25",
+                    ("%::" + esc,),
+                ).fetchall():
+                    nm = str(r[0])
+                    suffix_names.setdefault(nm.lower(), nm)
+            finally:
+                conn.close()
+        if len(suffix_names) == 1:
+            canon = next(iter(suffix_names.values()))
+            best, siblings = _collect_exact(canon)
+            if best is not None:
+                resolved_from = raw
+        elif len(suffix_names) > 1:
+            ambig = sorted(suffix_names.values(), key=lambda s: (len(s), s.lower()))[:10]
+            raise store.StoreError(
+                404,
+                f"type {raw!r} is ambiguous ({len(suffix_names)} qualified matches); specify full name",
+                {"did_you_mean": ambig},
+            )
+
+    if best is None:
+        all_hints: list[str] = []
+        for d_info in dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                _collect_type_hints_in_conn(conn, cleaned, all_hints, limit=10)
+            finally:
+                conn.close()
+        ns = _detect_namespace_scope(dbs, cleaned)
+        raise _type_not_found_error(raw, all_hints, ns)
+
     best["siblings"] = siblings
+    if resolved_from:
+        best["resolved_from"] = resolved_from
     return best
 
 
@@ -1428,7 +1850,7 @@ def generate_cpp_header(
         lines.append("};")
         if isinstance(sz, int) and sz > 0:
             lines.append(f'static_assert(sizeof({safe_ident}) == 0x{sz:X}, "{safe_ident} size mismatch");')
-        return {
+        out_enum: dict[str, Any] = {
             "project": proj,
             "title": title,
             "name": tname,
@@ -1441,6 +1863,9 @@ def generate_cpp_header(
             "siblings": sibs,
             "header_cpp": "\n".join(lines) + "\n",
         }
+        if flat.get("resolved_from"):
+            out_enum["resolved_from"] = flat["resolved_from"]
+        return out_enum
 
     # Choose flattened vs direct fields
     all_fields = flat.get("fields") or []
@@ -1512,7 +1937,7 @@ def generate_cpp_header(
     for aname, aoff in asserts:
         lines.append(f'static_assert(offsetof({safe_ident}, {aname}) == 0x{aoff:X}, "{safe_ident}::{aname} offset mismatch");')
 
-    return {
+    out_hdr: dict[str, Any] = {
         "project": proj,
         "title": title,
         "name": tname,
@@ -1525,6 +1950,9 @@ def generate_cpp_header(
         "siblings": sibs,
         "header_cpp": "\n".join(lines) + "\n",
     }
+    if flat.get("resolved_from"):
+        out_hdr["resolved_from"] = flat["resolved_from"]
+    return out_hdr
 
 
 def diff_type_layouts(
@@ -1540,14 +1968,57 @@ def diff_type_layouts(
     raw = (name or "").strip()
     if not raw:
         raise store.StoreError(400, "type name is required (e.g. NiNode, TESForm, hkReferencedObject)")
-    cleaned = re.sub(r"^(?:class|struct|union|enum)\s+", "", raw, flags=re.I)
-    cleaned = re.sub(r"^::", "", cleaned)
-    cleaned = re.sub(r"^(?:RE|Spore)::", "", cleaned)
+    cleaned = _clean_type_query(raw)
+    if not cleaned:
+        raise store.StoreError(400, "type name is required (e.g. NiNode, TESForm, hkReferencedObject)")
 
     matched_projects: list[dict[str, Any]] = []
     type_projects: list[dict[str, Any]] = []
     all_hints: list[str] = []
+    resolved_name = cleaned
+    resolved_from = ""
 
+    def _append_matched(conn: sqlite3.Connection, d_info: dict[str, Any], row: sqlite3.Row) -> None:
+        d = dict(row)
+        bases = json.loads(d.get("bases") or "[]")
+        raw_fields = json.loads(d.get("fields") or "[]")
+        if flatten and (d.get("kind") or "struct") != "enum":
+            meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
+            psz = _infer_ptr_size(d_info["project"], meta)
+            fl_res = _flatten_type_in_conn(conn, d["name"], project=d_info["project"], ptr_size=psz, allow_suffix=False)
+            norm_fields = fl_res["fields"] if fl_res else []
+            chain = fl_res["inheritance_chain"] if fl_res else []
+        else:
+            chain = []
+            norm_fields = []
+            for fl in raw_fields:
+                if not isinstance(fl, dict):
+                    continue
+                oi = _parse_offset_int(fl.get("offset"))
+                norm_fields.append({
+                    "offset": str(fl.get("offset")) if (d.get("kind") == "enum") else f"0x{oi:x}",
+                    "offset_int": oi,
+                    "type": _norm_type_str(str(fl.get("type") or "")),
+                    "name": str(fl.get("name") or "").strip(),
+                    "owner": d["name"],
+                })
+        matched_projects.append({
+            "project": d_info["project"],
+            "title": d_info["title"],
+            "name": d["name"],
+            "kind": d.get("kind") or "struct",
+            "size": d.get("size"),
+            "size_hex": f"0x{int(d['size']):x}" if isinstance(d.get("size"), int) else "?",
+            "bases": [str(b) for b in bases],
+            "inheritance_chain": chain,
+            "fields": norm_fields,
+            "field_count": len(norm_fields),
+            "method_count": d.get("method_count"),
+            "header": d.get("header") or "",
+            "source": d.get("source") or d_info["source"],
+        })
+
+    type_dbs: list[dict[str, Any]] = []
     for d_info in dbs:
         conn = open_readonly(d_info["path"])
         if conn is None:
@@ -1560,64 +2031,59 @@ def diff_type_layouts(
                     "title": d_info["title"],
                     "types": ty_cnt,
                 })
+                type_dbs.append(d_info)
             else:
                 continue
-            row = conn.execute(
-                "SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC LIMIT 1",
-                (cleaned,),
-            ).fetchone()
-            if row:
-                d = dict(row)
-                bases = json.loads(d.get("bases") or "[]")
-                raw_fields = json.loads(d.get("fields") or "[]")
-                if flatten and (d.get("kind") or "struct") != "enum":
-                    meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
-                    psz = _infer_ptr_size(d_info["project"], meta)
-                    fl_res = _flatten_type_in_conn(conn, d["name"], project=d_info["project"], ptr_size=psz)
-                    norm_fields = fl_res["fields"] if fl_res else []
-                    chain = fl_res["inheritance_chain"] if fl_res else []
-                else:
-                    chain = []
-                    norm_fields = []
-                    for fl in raw_fields:
-                        if not isinstance(fl, dict):
-                            continue
-                        oi = _parse_offset_int(fl.get("offset"))
-                        norm_fields.append({
-                            "offset": str(fl.get("offset")) if (d.get("kind") == "enum") else f"0x{oi:x}",
-                            "offset_int": oi,
-                            "type": _norm_type_str(str(fl.get("type") or "")),
-                            "name": str(fl.get("name") or "").strip(),
-                            "owner": d["name"],
-                        })
-                matched_projects.append({
-                    "project": d_info["project"],
-                    "title": d_info["title"],
-                    "name": d["name"],
-                    "kind": d.get("kind") or "struct",
-                    "size": d.get("size"),
-                    "size_hex": f"0x{int(d['size']):x}" if isinstance(d.get("size"), int) else "?",
-                    "bases": [str(b) for b in bases],
-                    "inheritance_chain": chain,
-                    "fields": norm_fields,
-                    "field_count": len(norm_fields),
-                    "method_count": d.get("method_count"),
-                    "header": d.get("header") or "",
-                    "source": d.get("source") or d_info["source"],
-                })
-            else:
-                esc = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                for pat in (esc + "%", "%" + esc + "%"):
-                    for r in conn.execute(
-                        "SELECT DISTINCT name FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 8",
-                        (pat,),
-                    ).fetchall():
-                        if r[0] not in all_hints and len(all_hints) < 12:
-                            all_hints.append(r[0])
-                    if len(all_hints) >= 8:
-                        break
+            row, _ = _find_type_row_in_conn(conn, cleaned, allow_suffix=False)
+            if row is not None:
+                _append_matched(conn, d_info, row)
         finally:
             conn.close()
+
+    # Pass 2: if exact match missed everywhere, try unambiguous `::Name` suffix match
+    if not matched_projects and type_dbs:
+        esc = _like_escape(cleaned)
+        suffix_names: dict[str, str] = {}
+        for d_info in type_dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                for r in conn.execute(
+                    "SELECT DISTINCT name FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 25",
+                    ("%::" + esc,),
+                ).fetchall():
+                    nm = str(r[0])
+                    suffix_names.setdefault(nm.lower(), nm)
+            finally:
+                conn.close()
+        if len(suffix_names) == 1:
+            resolved_name = next(iter(suffix_names.values()))
+            resolved_from = raw
+            for d_info in type_dbs:
+                conn = open_readonly(d_info["path"])
+                if conn is None:
+                    continue
+                try:
+                    row, _ = _find_type_row_in_conn(conn, resolved_name, allow_suffix=False)
+                    if row is not None:
+                        _append_matched(conn, d_info, row)
+                finally:
+                    conn.close()
+        elif len(suffix_names) > 1:
+            all_hints.extend(sorted(suffix_names.values(), key=lambda s: (len(s), s.lower()))[:10])
+
+    ns_info: dict[str, Any] | None = None
+    if not matched_projects:
+        for d_info in type_dbs:
+            conn = open_readonly(d_info["path"])
+            if conn is None:
+                continue
+            try:
+                _collect_type_hints_in_conn(conn, cleaned, all_hints, limit=12)
+            finally:
+                conn.close()
+        ns_info = _detect_namespace_scope(dbs, cleaned)
 
     # Align member fields across matched projects by field name (preserving offset order)
     buckets: dict[str, dict[str, Any]] = {}
@@ -1706,9 +2172,9 @@ def diff_type_layouts(
         r.pop("_sort", None)
 
     sizes = [int(mp["size"]) for mp in matched_projects if isinstance(mp.get("size"), int)]
-    return {
+    out_diff: dict[str, Any] = {
         "query": raw,
-        "resolved_name": cleaned,
+        "resolved_name": resolved_name,
         "flatten": flatten,
         "matched_count": n_matched,
         "projects": [
@@ -1735,3 +2201,10 @@ def diff_type_layouts(
         "field_rows": aligned_rows,
         "did_you_mean": all_hints if not matched_projects else [],
     }
+    if resolved_from:
+        out_diff["resolved_from"] = resolved_from
+    if ns_info and not matched_projects:
+        out_diff["namespace_scope"] = ns_info["scope"]
+        out_diff["namespace_function_count"] = ns_info["count"]
+        out_diff["namespace_functions"] = ns_info["samples"]
+    return out_diff
