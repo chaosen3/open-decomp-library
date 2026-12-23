@@ -191,6 +191,7 @@
     t = t.replace(/\[[^\]]*\]/g, function (m) { return m.replace(/\s*([+\-*])\s*/g, "$1"); });
     t = t.replace(/,\s*/g, ", ").replace(/\s+/g, " ").trim();
     if (pack.arch === "x64" || pack.arch === "x86") {
+      t = t.replace(/\?(\w+)@@3[\w@]*/g, "$1"); // a global's decorated name, as _GLOBAL_NAME in odl/diff.py
       var m = /^(call|jmp) (.+)$/.exec(t);
       if (m) {
         var op = m[2];
@@ -339,6 +340,77 @@
       return (x.match(/\[[^\]]*\]/g) || []).map(function (m) { return m.slice(1, -1).split("+").sort().join("+"); }).join("|");
     }
     return (outside(l) === outside(r) && inside(l) === inside(r)) || RE_COMMUTATIVE.test(l);
+  }
+
+  // Keep in step with _saved_reg_test / _width_changes / _unaligned_reg_trades in odl/diff.py
+  var RE_SAVED_REG = /^mov (?:(?:qword ptr )?\[rsp(?:\+\w+)?\], (?:rbx|rbp|rsi|rdi|r1[2-5])|(?:rbx|rbp|rsi|rdi|r1[2-5]), (?:qword ptr )?\[rsp(?:\+\w+)?\])$/;
+  var RE_WIDE_MEM = /\b(byte|word|dword|qword) ptr ((?:[^\s,\[]*\[[^\]]+\])|[^\s,]+)/;
+
+  var RE_ALIAS_SAVE = /^mov (?:(?:qword ptr )?\[(rax|r11)(?:-\w+|\+(?:0x)?(?:8|10|16|18|24|20|32))\], (?:rbx|rbp|rsi|rdi|r1[2-5])|(?:rbx|rbp|rsi|rdi|r1[2-5]), (?:qword ptr )?\[(r11)[+-]\w+\])$/;
+
+  function savedRegTest(pack, text) {
+    if (pack.asm.extraDetectors.indexOf("home-slot") === -1) return function () { return false; };
+    var copies = new Set(), re = /\b(?:mov (rax|r11), ?rsp\b|lea (r11), ?(?:qword ptr )?\[rsp)/g, m;
+    var t = text.replace(/[ \t]+/g, " ");
+    while ((m = re.exec(t)) !== null) copies.add(m[1] || m[2]);
+    return function (row) {
+      if (RE_SAVED_REG.test(row)) return true;
+      var a = copies.size ? RE_ALIAS_SAVE.exec(row) : null;
+      return Boolean(a) && copies.has(a[1] || a[2]);
+    };
+  }
+
+  function widthChanges(orig, new_, pack) {
+    function widths(rows) {
+      var out = new Map();
+      rows.forEach(function (r) {
+        var m = RE_WIDE_MEM.exec(r);
+        if (!m || /^\[[re][sb]p\b/.test(m[2])) return; // a bare stack slot may hold different variables
+        var k = normRegs(m[2], pack);
+        if (!out.has(k)) out.set(k, new Set());
+        out.get(k).add(m[1]);
+      });
+      return out;
+    }
+    function lacks(a, b) { return Array.from(a).some(function (x) { return !b.has(x); }); }
+    var wo = widths(orig), wn = widths(new_), n = 0;
+    wo.forEach(function (ws, k) { if (wn.has(k) && lacks(ws, wn.get(k)) && lacks(wn.get(k), ws)) n++; });
+    return n;
+  }
+
+  function regFamily(reg) {
+    var m = /^[re]?([abcd])[xlh]$/.exec(reg);
+    if (m) return "r" + m[1] + "x";
+    m = /^[re]?(si|di|bp|sp)l?$/.exec(reg);
+    if (m) return "r" + m[1];
+    m = /^(r\d+)[dwb]$/.exec(reg);
+    return m ? m[1] : reg;
+  }
+
+  function unalignedRegTrades(orig, new_, pack) {
+    if (!orig.length || !new_.length || orig.length > 200 || new_.length > 200) return 0;
+    var ko = orig.map(function (r) { return normRegs(r, pack); }), kn = new_.map(function (r) { return normRegs(r, pack); });
+    var best = [], i, j;
+    for (i = 0; i <= ko.length; i++) best.push(new Array(kn.length + 1).fill(0));
+    for (i = ko.length - 1; i >= 0; i--) {
+      for (j = kn.length - 1; j >= 0; j--) {
+        best[i][j] = ko[i] === kn[j] ? best[i + 1][j + 1] + 1 : Math.max(best[i + 1][j], best[i][j + 1]);
+      }
+    }
+    if (5 * best[0][0] < 4 * Math.min(ko.length, kn.length)) return 0;
+    var fams = function (r) { return (r.match(pack.asm.registers) || []).map(function (x) { return regFamily(x.toLowerCase()); }); };
+    var renames = [], seen = new Set();
+    i = 0; j = 0;
+    while (i < ko.length && j < kn.length) {
+      if (ko[i] === kn[j]) {
+        var fo = fams(orig[i]), fn = fams(new_[j]), row = [];
+        fo.forEach(function (a, k) { if (k < fn.length && a !== fn[k]) { row.push([a, fn[k]]); seen.add(a + ">" + fn[k]); } });
+        renames.push(row);
+        i++; j++;
+      } else if (best[i + 1][j] >= best[i][j + 1]) i++;
+      else j++;
+    }
+    return renames.filter(function (row) { return row.some(function (p) { return seen.has(p[1] + ">" + p[0]); }); }).length;
   }
 
   function parseIntAuto(s) {
@@ -550,25 +622,87 @@
     return out;
   }
 
+  // Rows of each side outside the matching blocks, as Python's difflib.SequenceMatcher(autojunk=False) finds them.
+  function unmatched(ka, kb) {
+    var inA = new Array(ka.length).fill(false), inB = new Array(kb.length).fill(false);
+    var todo = [[0, ka.length, 0, kb.length]];
+    while (todo.length) {
+      var q = todo.pop(), bi = q[0], bj = q[2], size = 0, prev = new Map();
+      for (var i = q[0]; i < q[1]; i++) {
+        var cur = new Map();
+        for (var j = q[2]; j < q[3]; j++) {
+          if (ka[i] !== kb[j]) continue;
+          var n = (prev.get(j - 1) || 0) + 1;
+          cur.set(j, n);
+          if (n > size) { size = n; bi = i - n + 1; bj = j - n + 1; }
+        }
+        prev = cur;
+      }
+      if (!size) continue;
+      for (var x = 0; x < size; x++) { inA[bi + x] = true; inB[bj + x] = true; }
+      todo.push([q[0], bi, q[2], bj], [bi + size, q[1], bj + size, q[3]]);
+    }
+    return [inA, inB];
+  }
+
   function movedRows(a, b, pack) {
     var keys = [function (r) { return r; }, function (r) { return normRegs(r, pack); }];
     for (var k = 0; k < keys.length; k++) {
-      var fn = keys[k];
-      var ka = a.map(fn), kb = b.map(fn);
-      var out = [], used = new Set();
-      for (var i = 0; i < a.length; i++) {
-        if (i < b.length && ka[i] === kb[i]) continue;
-        for (var j = 0; j < b.length; j++) {
-          if (!used.has(j) && i !== j && ka[i] === kb[j]) {
-            used.add(j);
-            out.push(a[i]);
-            break;
-          }
-        }
-      }
+      var ka = a.map(keys[k]), kb = b.map(keys[k]);
+      var hit = unmatched(ka, kb);
+      var left = kb.filter(function (_, j) { return !hit[1][j]; });
+      var out = a.filter(function (_, i) {
+        if (hit[0][i]) return false;
+        var at = left.indexOf(ka[i]);
+        if (at === -1) return false;
+        left.splice(at, 1);
+        return true;
+      });
       if (out.length) return out;
     }
     return [];
+  }
+
+  // Keep in step with _analyse_branches in odl/diff.py: aligned x86/x64 rows, read with their jump targets.
+  function analyseBranchRows(rows, pack, addSym) {
+    var offs = new Map();
+    rows.forEach(function (rw, k) { if (rw[0] != null && !offs.has(rw[0])) offs.set(rw[0], k); });
+    var sorted = Array.from(offs.keys()).sort(function (a, b) { return a - b; });
+    var same = rows.map(function (rw) { return rw[1] != null && rw[2] != null && cmpKey(rw[1], pack) === cmpKey(rw[2], pack); });
+    var oneSided = rows.map(function (rw) { return (rw[1] == null) !== (rw[2] == null); });
+    var target = function (m) { return parseInt(m[3], 16) * (m[2] === "-" ? -1 : 1); };
+    var anchor = 0, layout = false, rot = false;
+    rows.forEach(function (rw, k) {
+      if (rw[0] != null) anchor = rw[0];
+      var cl = canon(rw[1], pack), cr = canon(rw[2], pack);
+      if (cl && cr) {
+        var ml = RE_REL_X86.exec(cl), mr = RE_REL_X86.exec(cr);
+        var jl = ml ? ml[1] === "jmp" : null, jr = mr ? mr[1] === "jmp" : null; // null: not a jump
+        if (jl !== jr && cl !== cr) {
+          layout = true;
+          if ((ml || mr)[1] === "jmp" && target(ml || mr) <= anchor) rot = true;
+          return;
+        }
+        if (!ml || !mr) return;
+        var tl = target(ml), tr = target(mr);
+        if (ml[1] !== mr[1]) { layout = true; return; }
+        if (tl === tr || rw[0] == null) return;
+        var key = sorted.find(function (x) { return x >= tl; });
+        if (key !== undefined) {
+          var t = offs.get(key), lo = Math.min(k, t), hi = Math.max(k, t);
+          if (same.slice(lo, hi + 1).every(Boolean) && !oneSided.slice(0, hi + 1).some(Boolean)) layout = true;
+        }
+        if ((tl < anchor) !== (tr < anchor) && Math.abs(tl - tr) > 8) { layout = true; rot = true; }
+      } else if (Boolean(cl) !== Boolean(cr)) {
+        var m = RE_REL_X86.exec(cl || cr);
+        if (m) {
+          layout = true;
+          if (m[1] === "jmp" && target(m) <= anchor) rot = true;
+        }
+      }
+    });
+    if (layout) addSym("branch-layout", "conditional jumps differ in order or direction", 1);
+    if (rot) addSym("loop-rotation", "a loop is entered or closed with a different jump", 1);
   }
 
   function analyseDiff(text, pack) {
@@ -611,8 +745,9 @@
         if (!isNaN(dl) && !isNaN(dr)) frameDelta = dr - dl;
       }
     });
-    if ((fo.length || fn.length) && fo.join("|") !== fn.join("|")) {
-      addSym("frame-size", "stack frame allocation amounts differ", Math.max(fo.length, fn.length));
+    var frames = new Set(fo.concat(fn));
+    if (frames.size !== new Set(fo).size || frames.size !== new Set(fn).size) {
+      addSym("frame-size", "stack frame allocation amounts differ", frames.size);
     } else if (rows.length) {
       var fpo = orig.some(function (r) { return pack.asm.fpSetup.test(r); });
       var fpn = new_.some(function (r) { return pack.asm.fpSetup.test(r); });
@@ -647,9 +782,28 @@
     copySwaps = copySwaps.concat(traded);
     if (rswaps > oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * (rswaps - oswaps));
     else if (rswaps && !oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * rswaps);
+    else if (!rows.length && orig.length !== new_.length) {
+      var trades = unalignedRegTrades(orig, new_, pack);
+      if (trades) addSym("register-swap", "two registers trade places in rows that are otherwise the same", 2 * trades);
+    }
 
     // 3. Store & load order
     var mv = (orig.length && new_.length && orig.length + new_.length <= 50) ? movedRows(orig, new_, pack) : [];
+    if (rows.length && orig.length + new_.length <= 50) {
+      var onlyL = rows.filter(function (rw) { return rw[1] != null && rw[2] == null; }).map(function (rw) { return canon(rw[1], pack); });
+      var onlyR = rows.filter(function (rw) { return rw[1] == null && rw[2] != null; }).map(function (rw) { return canon(rw[2], pack); });
+      if (onlyL.length && onlyR.length) {
+        var rest = onlyR.slice();
+        var crossed = onlyL.filter(function (r) {
+          var at = rest.indexOf(r);
+          if (at !== -1) rest.splice(at, 1);
+          return at !== -1;
+        });
+        mv = mv.concat(crossed.length ? crossed : movedRows(onlyL, onlyR, pack));
+      }
+    }
+    var saved = savedRegTest(pack, raw);
+    mv = mv.filter(function (r) { return !saved(r); });
     var stMv = mv.filter(function (r) { return pack.asm.storeOps.test(r); });
     var ldMv = mv.filter(function (r) { return pack.asm.loadOps.test(r) && !pack.asm.storeOps.test(r); });
     if (stMv.length) addSym("store-order", "same memory stores appear in a different order", stMv.length);
@@ -672,7 +826,7 @@
       var leg = (pack.asm.branchUncond.test(orig[orig.length - 1]) && hcn && hrn) || (pack.asm.branchUncond.test(new_[new_.length - 1]) && hco && hro);
       if (leg || (jo.length !== jn.length && ((jo.length && hcn) || (jn.length && hco)))) {
         tail = true;
-        addSym("tail-call", "one side tail-calls (jump) while the other emits call + return", 2);
+        addSym("tail-call", (jo.length && jn.length && !leg) ? "the number of tail jumps differs" : "one side tail-calls (jump) while the other emits call + return", 2);
       }
     }
 
@@ -688,18 +842,23 @@
     var bcn = new_.filter(function (r) { return pack.asm.branchCond.test(r); }).map(function (r) { return r.split(" ")[0]; });
     var buo = orig.filter(function (r) { return pack.asm.branchUncond.test(r); });
     var bun = new_.filter(function (r) { return pack.asm.branchUncond.test(r); });
-    if ((bco.length || bcn.length) && bco.join(",") !== bcn.join(",")) {
+    if (rows.length && (pack.arch === "x64" || pack.arch === "x86")) {
+      analyseBranchRows(rows, pack, addSym);
+    } else if ((bco.length || bcn.length) && bco.join(",") !== bcn.join(",")) {
       addSym("branch-layout", "conditional branches differ in order or direction", 1);
       if (orig.length && new_.length && (pack.asm.branchUncond.test(orig[0]) !== pack.asm.branchUncond.test(new_[0]))) {
-        addSym("loop-rotation", "one side enters loop with a jump while the other rotates the test", 1);
+        var tailSide = pack.asm.branchUncond.test(orig[0]) ? new_ : orig;
+        if (pack.asm.branchCond.test(tailSide[tailSide.length - 1])) {
+          addSym("loop-rotation", "one side jumps into the loop test while the other ends in a conditional branch", 1);
+        }
       }
     } else if ((bco.length || bcn.length) && buo.length !== bun.length) {
       addSym("branch-layout", "unconditional and conditional branch layout differs", 1);
     }
 
     // 8. Dead store, inlining, flags
-    var soAll = orig.filter(function (r) { return pack.asm.storeOps.test(r); });
-    var snAll = new_.filter(function (r) { return pack.asm.storeOps.test(r); });
+    var soAll = orig.filter(function (r) { return pack.asm.storeOps.test(r) && !saved(r); });
+    var snAll = new_.filter(function (r) { return pack.asm.storeOps.test(r) && !saved(r); });
     if ((orig.length && new_.length || rows.length) && soAll.length !== snAll.length && !tail) {
       addSym("dead-store", "one side has memory stores the other lacks", Math.abs(soAll.length - snAll.length));
     }
@@ -719,13 +878,18 @@
     if (dets.has("home-slot")) {
       function isHome(r) {
         var s = parseSlot(r, pack);
-        if (!s || s[0] !== "rsp" || s[1] < 8 || s[1] > 0x20 || !pack.asm.storeOps.test(r) || r.indexOf("xmm") !== -1) return false;
+        if (!s || s[0] !== "rsp" || s[1] < 8 || s[1] > 0x20 || !pack.asm.storeOps.test(r) || r.indexOf("xmm") !== -1 || /\S\[/.test(r)) return false;
         return pack.asm.regEnd.test(r.split(",").pop().trim());
       }
       var ho = orig.filter(isHome).map(function (r) { return parseSlot(r, pack)[1] + ":" + r.split(",").pop().trim(); }).sort();
       var hn = new_.filter(isHome).map(function (r) { return parseSlot(r, pack)[1] + ":" + r.split(",").pop().trim(); }).sort();
       if ((ho.length || hn.length) && ho.join("|") !== hn.join("|")) {
         addSym("home-slot", "Win64 prologue saves to [rsp+8..0x20] differ", Math.max(ho.length, hn.length));
+      } else if (rows.length && pairs.some(function (pr) {
+        var a = parseSlot(pr[0], pack), b = parseSlot(pr[1], pack);
+        return a && b && a[0] === "rsp" && b[0] === "rsp" && b[1] - a[1] !== frameDelta && b[1] !== a[1];
+      })) {
+        addSym("home-slot", "a Win64 rsp stack slot is at a different offset", 1);
       }
     }
     if (dets.has("eh-frame-x64")) {
@@ -805,32 +969,56 @@
       }
     }
     if (dets.has("vtable-store-x64") || dets.has("vtable-store-x86")) {
-      if (raw.indexOf("??_7") !== -1 || raw.indexOf("vftable") !== -1) addPat("vtable-store", 1, "vtable pointer load/store differs");
+      var vt = (raw.indexOf("??_7") !== -1 || raw.indexOf("vftable") !== -1) ? 1 : 0;
+      if (dets.has("vtable-store-x64")) {
+        [orig, new_].forEach(function (side) {
+          var regs = new Set();
+          side.forEach(function (r) { var m = /^lea ([a-z0-9]+), \[rip\]$/.exec(r); if (m) regs.add(m[1]); });
+          side.forEach(function (r) { var m = /^mov (?:qword ptr )?\[[^\]]+\], ([a-z0-9]+)$/.exec(r); if (m && regs.has(m[1])) vt++; });
+        });
+      } else {
+        vt += both.filter(function (r) { return /^mov dword ptr \[[^\]]+\], (?:offset )?(?:\?\?_7|0x[0-9a-f]+)/.test(r); }).length;
+      }
+      addPat("vtable-store", vt, "a vtable pointer store differs, or an address from lea [rip] is stored to memory");
     }
     if (dets.has("x86-common-patterns")) {
       var cnt = function (rs, fn) { return rs.filter(fn).length; };
       addPat("byte-store", cnt(orig, function (r) { return RE_BSTORE.test(r); }) + cnt(new_, function (r) { return RE_BSTORE.test(r); }), "byte-sized stores differ");
+      var starts = function (p) { return function (r) { return r.startsWith(p); }; };
+      var retJmp = pairs.filter(function (pr) {
+        return (pr[0].startsWith("ret") && pr[1].startsWith("jmp")) || (pr[1].startsWith("ret") && pr[0].startsWith("jmp"));
+      }).length;
+      addPat("return-shape", Math.abs(cnt(orig, starts("ret")) - cnt(new_, starts("ret"))) + retJmp, "return count or ret versus jump-to-shared-epilogue differs");
+      var direct = function (r) { return r === "call"; };
+      addPat("call-target", Math.abs(cnt(orig, direct) - cnt(new_, direct)) + Math.abs(cnt(orig, starts("call ")) - cnt(new_, starts("call "))), "the number or kind (direct, indirect) of calls differs");
+      var testD = cnt(orig, starts("test ")) - cnt(new_, starts("test ")), cmpD = cnt(orig, starts("cmp ")) - cnt(new_, starts("cmp "));
+      var cmpSwap = pairs.filter(function (pr) {
+        var l = pr[0], r = pr[1];
+        return /^(?:cmp|test) /.test(l) && l.split(" ")[0] === r.split(" ")[0] && l !== r && l.indexOf(", ") !== -1 &&
+          l.slice(l.indexOf(" ") + 1).split(", ").reverse().join(", ") === r.slice(r.indexOf(" ") + 1);
+      }).length;
+      addPat("compare-form", cmpSwap + (testD * cmpD < 0 ? Math.min(Math.abs(testD), Math.abs(cmpD)) : 0), "test versus cmp, or compare operands swapped");
       addPat("lock-prefix", cnt(both, function (r) { return RE_LOCKED.test(r); }) + (/interlocked|spinlock/.test(raw) ? 1 : 0), "locked/atomic instructions differ");
-      var mwOf = function (rs) {
-        var s = new Set();
-        rs.forEach(function (r) { var m = /\b(byte|word|dword|qword)\s+ptr\b/.exec(r); if (m) s.add(m[1]); });
-        return Array.from(s).sort().join(",");
+      addPat("width-extend", Math.abs(cnt(orig, function (r) { return RE_EXT.test(r); }) - cnt(new_, function (r) { return RE_EXT.test(r); })) + widthChanges(orig, new_, pack), "movzx/movsx differs, or one address is used at a different width (byte/word/dword/qword ptr)");
+      var callsBeforeLoads = function (rs) {
+        var out = [], calls = 0;
+        rs.forEach(function (r) {
+          if (pack.asm.callOps.test(r)) calls++;
+          else if (pack.asm.loadOps.test(r) && !saved(r)) out.push(calls);
+        });
+        return out;
       };
-      var mwDiff = (mwOf(orig) && mwOf(new_) && mwOf(orig) !== mwOf(new_)) ? 1 : 0;
-      addPat("width-extend", Math.abs(cnt(orig, function (r) { return RE_EXT.test(r); }) - cnt(new_, function (r) { return RE_EXT.test(r); })) + mwDiff, "movzx/movsx or memory operand width (byte/word/dword ptr) differs");
-      var ldO = cnt(orig, function (r) { return pack.asm.loadOps.test(r); });
-      var ldN = cnt(new_, function (r) { return pack.asm.loadOps.test(r); });
-      var lcO = orig.filter(function (r) { return pack.asm.loadOps.test(r) || pack.asm.callOps.test(r); }).map(function (r) { return pack.asm.loadOps.test(r) ? "L" : "C"; }).join("");
-      var lcN = new_.filter(function (r) { return pack.asm.loadOps.test(r) || pack.asm.callOps.test(r); }).map(function (r) { return pack.asm.loadOps.test(r) ? "L" : "C"; }).join("");
-      if ((ldO !== ldN || lcO !== lcN) && (callO || callN)) {
-        addSym("load-order", "memory load count or load-vs-call placement differs across calls (aliasing/reload)", Math.max(1, Math.abs(ldO - ldN)));
+      var lpO = callsBeforeLoads(orig), lpN = callsBeforeLoads(new_);
+      if (lpO.join(",") !== lpN.join(",") && (callO || callN)) {
+        addSym("load-order", "memory load count or load-vs-call placement differs across calls (aliasing/reload)", Math.max(1, Math.abs(lpO.length - lpN.length)));
       }
       addPat("cmov-vs-branch", Math.abs(cnt(orig, function (r) { return r.startsWith("cmov"); }) - cnt(new_, function (r) { return r.startsWith("cmov"); })), "cmov vs conditional branch differs");
       var zer = pairs.filter(function (pr) { return (RE_XORZ.test(pr[0]) && RE_MOVZ.test(pr[1])) || (RE_XORZ.test(pr[1]) && RE_MOVZ.test(pr[0])); }).length;
       addPat("zero-idiom", zer, "xor reg, reg vs mov reg, 0");
       var go = orig.filter(function (r) { return RE_SIMD.test(r); }).map(function (r) { return r.split(" ")[0]; });
       var gn = new_.filter(function (r) { return RE_SIMD.test(r); }).map(function (r) { return r.split(" ")[0]; });
-      if (go.join(",") !== gn.join(",")) addPat("simd-move", Math.abs(go.length - gn.length) + 1, "different SSE move instructions used");
+      var simdOdd = go.filter(function (x) { return gn.indexOf(x) === -1; }).length + gn.filter(function (x) { return go.indexOf(x) === -1; }).length;
+      addPat("simd-move", simdOdd, "different SSE move instructions are used");
       var sseSw = pairs.filter(function (pr) { return sseRowSwap(pr[0], pr[1], pack); }).length;
       var isMemOp = function (r) { return r.indexOf("[") !== -1 || r.indexOf(" ptr ") !== -1; };
       var sseMemO = new Set(orig.filter(function (r) { return RE_SSE_COMM.test(r) && isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));
@@ -863,16 +1051,23 @@
       var imm = 0;
       pairs.forEach(function (pr) {
         var a = pr[0].split(" "), b = pr[1].split(" ");
-        if (a.length > 1 && b.length > 1 && a[0] === b[0] && a[0] !== "call" && !a[0].startsWith("j") && !pack.asm.frameOps.test(pr[0])) {
-          var xa = pr[0].slice(a[0].length + 1).split(","), xb = pr[1].slice(b[0].length + 1).split(",");
-          if (xa.length >= 2 && xb.length >= 2 && xa[0] === xb[0]) {
-            var va = xa[xa.length - 1].trim(), vb = xb[xb.length - 1].trim();
-            if (RE_IMM.test(va) && RE_IMM.test(vb) && va !== vb) imm++;
-          }
+        if (a.length > 1 && b.length > 1 && a[0] === b[0] && a[0][0] !== "j" && a[0] !== "call" && !pack.asm.frameOps.test(pr[0])) {
+          var ca = pr[0].lastIndexOf(","), cb = pr[1].lastIndexOf(",");
+          if (ca === -1 || cb === -1 || pr[0].slice(0, ca) !== pr[1].slice(0, cb)) return;
+          var va = pr[0].slice(ca + 1).trim(), vb = pr[1].slice(cb + 1).trim();
+          if (RE_IMM.test(va) && RE_IMM.test(vb) && va !== vb && Number(va.replace("-", "")) !== 0 && Number(vb.replace("-", "")) !== 0) imm++;
         }
       });
       addPat("imm-diff", imm, "same instruction with different immediate");
     }
+    // The number of calls / returns on the packs whose Python detector also compares it
+    var CALLS = { "ppc-mwcc-patterns": "bl", "mips-ido-patterns": "jal", "arm-gcc-patterns": "bl" };
+    Object.keys(CALLS).forEach(function (det) {
+      if (!dets.has(det)) return;
+      var n = function (rs, p) { return rs.filter(function (r) { return r.startsWith(p); }).length; };
+      addPat("call-target", Math.abs(n(orig, CALLS[det]) - n(new_, CALLS[det])), "the number of calls differs");
+      if (det === "ppc-mwcc-patterns") addPat("return-shape", Math.abs(n(orig, "blr") - n(new_, "blr")), "the number of blr returns differs");
+    });
     if (dets.has("ppc-mwcc-patterns")) {
       var cr = both.filter(function (r) { return /\b(?:cr[0-7]|cror|crxor|crand|mfcr)\b/.test(r); }).length;
       if (cr) addSym("cr-ops", "PowerPC condition register operations differ", cr);
@@ -942,6 +1137,10 @@
       if (wx6) addPat("width-extend", wx6, "M68k extw/extl sign extension differs");
       var sm6 = both.filter(function (r) { return /^(?:[al]s[rl][bwl]?|mul[su][wl]?)\b/.test(r); }).length;
       if (sm6) addPat("shift-mul", sm6, "M68k shift vs multiply choice differs");
+    }
+
+    if (!Object.keys(symWhy).length && Math.abs(orig.length - new_.length) >= 8) {
+      addSym("flags", "instruction counts differ widely with no other pattern: check compiler flags", 1);
     }
 
     var orderedSyms = Object.keys(symWhy).sort(function (a, b) { return (symSup[b] - symSup[a]) || a.localeCompare(b); });

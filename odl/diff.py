@@ -84,6 +84,10 @@ def _clean_instr(text: str | None) -> str | None:
     return t
 
 
+# A global's decorated name in a compiler listing (`?total@@3HA`); a file-static one is listed as plain `total`.
+_GLOBAL_NAME = re.compile(r"\?(\w+)@@3[\w@]*")
+
+
 def canon(row: str | None, pack: isam.IsaPack) -> str | None:
     """Strip display-only noise (spacing, symbol rendering on direct calls/jumps, rip annotation)."""
     if row is None:
@@ -94,6 +98,7 @@ def canon(row: str | None, pack: isam.IsaPack) -> str | None:
     t = re.sub(r"\s+", " ", t).strip()
     # Canonicalize direct call / jump targets (preserving register/memory indirects and relative offsets)
     if pack.arch in ("x64", "x86"):
+        t = _GLOBAL_NAME.sub(r"\1", t)
         m = re.match(r"^(call|jmp) (.+)$", t)
         if m:
             op = m.group(2)
@@ -559,6 +564,101 @@ def _moved(a: list[str], b: list[str], pack: isam.IsaPack) -> list[str]:
     return []
 
 
+_SAVED_REG_ROW = re.compile(
+    r"^mov (?:(?:qword ptr )?\[rsp(?:\+\w+)?\], (?:rbx|rbp|rsi|rdi|r1[2-5])"
+    r"|(?:rbx|rbp|rsi|rdi|r1[2-5]), (?:qword ptr )?\[rsp(?:\+\w+)?\])$"
+)
+_WIDE_MEM = re.compile(r"\b(byte|word|dword|qword) ptr ((?:[^\s,\[]*\[[^\]]+\])|[^\s,]+)")
+
+
+_FRAME_COPY = re.compile(r"\b(?:mov (rax|r11), ?rsp\b|lea (r11), ?(?:qword ptr )?\[rsp)")
+_ALIAS_SAVE = re.compile(
+    r"^mov (?:(?:qword ptr )?\[(rax|r11)(?:-\w+|\+(?:0x)?(?:8|10|16|18|24|20|32))\], (?:rbx|rbp|rsi|rdi|r1[2-5])"
+    r"|(?:rbx|rbp|rsi|rdi|r1[2-5]), (?:qword ptr )?\[(r11)[+-]\w+\])$"
+)
+
+
+def _saved_reg_test(pack: isam.IsaPack, text: str):
+    """Return a test for rows that save or restore a Win64 callee-saved register on the stack.
+
+    Those rows are not stores or loads of the source. The compiler also writes them through a copy of rsp
+    (`mov rax, rsp; mov [rax+8], rbx`, `lea r11, [rsp+60h]; mov rbx, [r11+10h]`); that form counts only when
+    the listing makes such a copy.
+    """
+    if "home-slot" not in pack.asm.extra_detectors:
+        return lambda row: False
+    copies = {g for m in _FRAME_COPY.finditer(re.sub(r"[ \t]+", " ", text)) for g in m.groups() if g}
+
+    def saved(row: str) -> bool:
+        if _SAVED_REG_ROW.match(row):
+            return True
+        m = _ALIAS_SAVE.match(row) if copies else None
+        return m is not None and (m.group(1) or m.group(2)) in copies
+
+    return saved
+
+
+def _width_changes(orig: list[str], new: list[str], pack: isam.IsaPack) -> int:
+    """Count addresses (registers normalised) that each side uses at a width the other does not.
+
+    A bare stack slot (`[rbp-0x41]`) is left out: the two sides may keep different variables there.
+    """
+    def widths(rows: list[str]) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        for r in rows:
+            m = _WIDE_MEM.search(r)
+            if m and not re.match(r"\[[re][sb]p\b", m.group(2)):
+                out.setdefault(_norm_regs(m.group(2), pack), set()).add(m.group(1))
+        return out
+
+    wo, wn = widths(orig), widths(new)
+    return sum(1 for k in wo if k in wn and wo[k] - wn[k] and wn[k] - wo[k])
+
+
+def _reg_family(reg: str) -> str:
+    """`ebx`, `bl` -> `rbx`; `r8d` -> `r8`; anything else unchanged."""
+    m = re.match(r"^[re]?([abcd])[xlh]$", reg)
+    if m:
+        return f"r{m.group(1)}x"
+    m = re.match(r"^[re]?(si|di|bp|sp)l?$", reg)
+    if m:
+        return f"r{m.group(1)}"
+    m = re.match(r"^(r\d+)[dwb]$", reg)
+    return m.group(1) if m else reg
+
+
+def _unaligned_reg_trades(orig: list[str], new: list[str], pack: isam.IsaPack) -> int:
+    """Rows in which two registers trade places (x -> y and y -> x), for two listings of different length.
+
+    Rows are lined up on their text with registers normalised (longest common subsequence), and at least four in
+    five rows of the shorter side must line up. A one-way rename is not counted: with rows added or removed it says
+    nothing on its own.
+    """
+    if not orig or not new or len(orig) > 200 or len(new) > 200:
+        return 0
+    ko, kn = [_norm_regs(r, pack) for r in orig], [_norm_regs(r, pack) for r in new]
+    best = [[0] * (len(kn) + 1) for _ in range(len(ko) + 1)]
+    for i in range(len(ko) - 1, -1, -1):
+        for j in range(len(kn) - 1, -1, -1):
+            best[i][j] = best[i + 1][j + 1] + 1 if ko[i] == kn[j] else max(best[i + 1][j], best[i][j + 1])
+    if 5 * best[0][0] < 4 * min(len(ko), len(kn)):
+        return 0
+    renames: list[set[tuple[str, str]]] = []
+    i = j = 0
+    while i < len(ko) and j < len(kn):
+        if ko[i] == kn[j]:
+            fo = [_reg_family(m.group(0).lower()) for m in pack.asm.registers.finditer(orig[i])]
+            fn = [_reg_family(m.group(0).lower()) for m in pack.asm.registers.finditer(new[j])]
+            renames.append({(a, b) for a, b in zip(fo, fn) if a != b})
+            i, j = i + 1, j + 1
+        elif best[i + 1][j] >= best[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    seen = set().union(*renames) if renames else set()
+    return sum(1 for row in renames if any((b, a) in seen for a, b in row))
+
+
 def _parse_slot(row: str, pack: isam.IsaPack) -> tuple[str, int] | None:
     m = pack.asm.stack_slot.search(row)
     if not m:
@@ -674,7 +774,8 @@ def _det_home_slot(ctx: dict[str, Any]) -> None:
 
     def is_home(r: str) -> bool:
         s = _parse_slot(r, pack)
-        if not s or s[0] != "rsp" or not (8 <= s[1] <= 0x20) or not pack.asm.store_ops.match(r) or "xmm" in r:
+        # `t$[rsp+8]` / `$t1[rsp+8]` is an offset into the local `t`, not a home slot.
+        if not s or s[0] != "rsp" or not (8 <= s[1] <= 0x20) or not pack.asm.store_ops.match(r) or "xmm" in r or re.search(r"\S\[", r):
             return False
         return reg_full.search(r.rsplit(",", 1)[-1].strip()) is not None
 
@@ -782,16 +883,21 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     add_pat("return-shape", abs(ro - rn) + pair_rj, "return count or ret versus jump-to-shared-epilogue differs")
     add_pat("lock-prefix", cnt(orig, _LOCKED_X.match) + cnt(new, _LOCKED_X.match) + (1 if re.search(r"interlocked|spinlock", raw) else 0),
             "locked or atomic instructions are among the differing rows")
-    _mw = lambda rs: {m.group(1) for r in rs for m in [re.search(r"\b(byte|word|dword|qword)\s+ptr\b", r)] if m}
-    mw_diff = 1 if (_mw(orig) and _mw(new) and _mw(orig) != _mw(new)) else 0
-    add_pat("width-extend", abs(cnt(orig, _EXT_X.match) - cnt(new, _EXT_X.match)) + mw_diff,
-            "movzx / movsx or narrow/wide memory operand width (byte/word/dword ptr) differs")
-    lo_n = cnt(orig, pack.asm.load_ops.match)
-    ln_n = cnt(new, pack.asm.load_ops.match)
-    lc_o = ["L" if pack.asm.load_ops.match(r) else "C" for r in orig if pack.asm.load_ops.match(r) or pack.asm.call_ops.match(r)]
-    lc_n = ["L" if pack.asm.load_ops.match(r) else "C" for r in new if pack.asm.load_ops.match(r) or pack.asm.call_ops.match(r)]
-    if (lo_n != ln_n or lc_o != lc_n) and ("C" in lc_o or "C" in lc_n):
-        ctx["add_sym"]("load-order", "memory load count or load-vs-call placement differs across calls (aliasing/reload)", max(1, abs(lo_n - ln_n)))
+    add_pat("width-extend", abs(cnt(orig, _EXT_X.match) - cnt(new, _EXT_X.match)) + _width_changes(orig, new, pack),
+            "movzx / movsx differs, or one address is used at a different width (byte/word/dword/qword ptr)")
+
+    def _calls_before_loads(rs: list[str]) -> list[int]:
+        out, calls = [], 0
+        for r in rs:
+            if pack.asm.call_ops.match(r):
+                calls += 1
+            elif pack.asm.load_ops.match(r) and not ctx["saved"](r):
+                out.append(calls)
+        return out
+
+    lp_o, lp_n = _calls_before_loads(orig), _calls_before_loads(new)
+    if lp_o != lp_n and any(pack.asm.call_ops.match(r) for r in orig + new):
+        ctx["add_sym"]("load-order", "memory load count or load-vs-call placement differs across calls (aliasing/reload)", max(1, abs(len(lp_o) - len(lp_n))))
     add_pat("cmov-vs-branch", abs(cnt(orig, lambda r: r.startswith("cmov")) - cnt(new, lambda r: r.startswith("cmov"))),
             "cmov is used on one side more than the other")
     zer = sum(1 for l, r in pairs if (_XORZ.match(l) and _MOVZ.match(r)) or (_XORZ.match(r) and _MOVZ.match(l)))
@@ -1194,6 +1300,10 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * (rswaps - oswaps))
     elif rswaps and not oswaps:
         add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * rswaps)
+    elif not rows and len(orig) != len(new):
+        trades = _unaligned_reg_trades(orig, new, pack)
+        if trades:
+            add_sym("register-swap", "two registers trade places in rows that are otherwise the same", 2 * trades)
 
     # 3. Universal store-order & load-order
     mv = _moved(orig, new, pack) if orig and new and len(orig) + len(new) <= 50 else []
@@ -1201,7 +1311,12 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         lo = [canon(l, pack) for _o, l, r in rows if l is not None and r is None]
         ro = [canon(r, pack) for _o, l, r in rows if l is None and r is not None]
         if lo and ro:
-            mv += _moved(lo, ro, pack)
+            # A row only on the left here and only on the right elsewhere has moved past the rows between.
+            left = list(ro)
+            crossed = [r for r in lo if r in left and (left.remove(r) or True)]
+            mv += crossed or _moved(lo, ro, pack)
+    saved = _saved_reg_test(pack, raw)
+    mv = [r for r in mv if not saved(r)]
     st_mv = [r for r in mv if pack.asm.store_ops.match(r)]
     ld_mv = [r for r in mv if pack.asm.load_ops.match(r) and not pack.asm.store_ops.match(r)]
     if st_mv:
@@ -1229,7 +1344,8 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         )
         if legacy or (len(jo) != len(jn) and ((jo and has_cn) or (jn and has_co))):
             tail = True
-            add_sym("tail-call", "one side tail-calls (jump) while the other emits call + return", 2)
+            add_sym("tail-call", "the number of tail jumps differs" if jo and jn and not legacy
+                    else "one side tail-calls (jump) while the other emits call + return", 2)
 
     # 6. Extent & unresolved symbol / relocation mismatch
     if "extent differs" in low:
@@ -1244,8 +1360,8 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
     _analyse_branches(parsed, pack, add_sym)
 
     # 8. Dead store & inlining
-    so_all = [r for r in orig if pack.asm.store_ops.match(r)]
-    sn_all = [r for r in new if pack.asm.store_ops.match(r)]
+    so_all = [r for r in orig if pack.asm.store_ops.match(r) and not saved(r)]
+    sn_all = [r for r in new if pack.asm.store_ops.match(r) and not saved(r)]
     if (orig and new or rows) and len(so_all) != len(sn_all) and not tail:
         add_sym("dead-store", "one side has memory stores the other lacks", abs(len(so_all) - len(sn_all)))
 
@@ -1271,6 +1387,7 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         "raw": raw,
         "frame_delta": frame_delta,
         "copy_comm_swaps": copy_swaps,
+        "saved": saved,
         "add_sym": add_sym,
         "add_pat": add_pat,
     }

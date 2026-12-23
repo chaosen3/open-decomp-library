@@ -568,6 +568,8 @@ def _cmd_prove(args: argparse.Namespace) -> int:
             submit=args.submit,
             api_key=api_key,
             model=args.model or "",
+            add_tags=(args.add_tags or "").split(","),
+            drop_tags=(args.drop_tags or "").split(","),
         )
     except Exception as e:
         print(f"prove error: {e}", file=sys.stderr)
@@ -1018,6 +1020,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("--fix", default="", help="Actionable fix prescription")
     p_prv.add_argument("--notes", default="", help="Clean-room prose explanation")
     p_prv.add_argument("--sections", default="", help="Comma-separated section slugs (defaults to toolchain)")
+    p_prv.add_argument("--add-tags", default="", help="Comma-separated symptom/pattern ids to add to the detected ones (see `odl isa show <pack>`)")
+    p_prv.add_argument("--drop-tags", default="", help="Comma-separated detected symptom/pattern ids to leave out")
     p_prv.add_argument("--url", default="", help="ODL base URL for remote air-gapped compilation & submission")
     p_prv.add_argument("--local", "--offline", dest="local", action="store_true", help="Compile strictly locally offline (forbid remote compiles)")
     p_prv.add_argument("--remote", action="store_true", help="Opt in to remote compilation on the ODL farm (required when toolchain is not installed locally)")

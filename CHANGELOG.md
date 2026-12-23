@@ -2,6 +2,26 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [Unreleased]
+
+Symptom tags that name what differs, and a way to correct them when submitting.
+
+### Diff & Probe Analysis
+- Globals and named stack slots in MSVC listings (`mov dword ptr ?total@@3HA, edx`, `mov dword ptr $t1[rsp], 0`) now count as stores and loads, so `store-order`, `load-order` and `dead-store` see them. A global's decorated and plain names compare equal. Before, only `[...]` operands counted, and a probe whose stores went to a global got no tag.
+- A callee-saved register saved to or restored from the stack (Win64) no longer counts as a program store or load, also when written through a copy of `rsp` (`mov rax, rsp; mov [rax+8], rbx`). It still counts for `home-slot`.
+- `load-order` needs a load on one side, and compares how many calls come before each load. It used to fire when only the number of calls differed.
+- `width-extend` needs one address used at two widths, bare stack slots left out. It used to compare every width used anywhere in the two listings.
+- `register-swap` is now found when the two sides differ in length, if two registers trade places and at least four in five rows line up.
+- `store-order` / `load-order` see a single row that moved in an aligned diff (only on the left in one place, only on the right in another).
+- `tail-call` gives the right reason when both sides tail-call but a different number of times.
+- The browser analyser (`search.js`) now gives the same tags as `odl diff`. It never reported `return-shape`, `call-target` or `compare-form`, ignored jump targets (`branch-layout`, `loop-rotation`), one-sided moved rows and `lea [rip]` vtable stores, and judged `simd-move`, `imm-diff` and `frame-size` by different rules.
+
+### CLI
+- `odl prove --add-tags` / `--drop-tags` correct the detected symptom and pattern ids before writing or submitting. Unknown ids are refused with the list of known ones, and the report shows both the detected tags and the tags used.
+
+### Tests
+- `tests/test_tag_precision.py`: fifteen invented listings, Python and browser `search.js` compared set for set, ten more for the browser analyser, and the tag options of `odl prove`.
+
 ## [0.5.8] — 2026-12-23
 
 `sse-operand-swap` precision: an operand swap, not a register rename.

@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import guard, passes as passm, playground as pgm, probe as probem, toolchains as tcm
+from . import guard, isa as isam, passes as passm, playground as pgm, probe as probem, toolchains as tcm
 
 DEFAULT_ODL_URL = "https://odl.hashemlabs.com"
 
@@ -162,6 +162,31 @@ def synthesize_expect(
     return expect
 
 
+def adjust_tags(
+    isa_id: str, symptoms: list[str], patterns: list[str], add: list[str], drop: list[str],
+) -> tuple[list[str], list[str]]:
+    """Apply the author's `--add-tags` / `--drop-tags` to the detected symptom and pattern ids."""
+    pack = isam.load_pack(isa_id)
+    add = [t.strip().lower() for t in add if t.strip()]
+    drop = [t.strip().lower() for t in drop if t.strip()]
+    known = [*pack.symptom_ids, *pack.pattern_ids]
+    unknown = [t for t in [*add, *drop] if t not in known]
+    if unknown:
+        raise ValueError(f"unknown tag(s) for {isa_id}: {', '.join(unknown)}. Known tags: {', '.join(known)}")
+    both = sorted(set(add) & set(drop))
+    if both:
+        raise ValueError(f"tag(s) both added and dropped: {', '.join(both)}")
+    missing = [t for t in drop if t not in (*symptoms, *patterns)]
+    if missing:
+        raise ValueError(f"cannot drop tag(s) that were not detected: {', '.join(missing)}")
+
+    def apply(found: list[str], ids: tuple[str, ...]) -> list[str]:
+        kept = [t for t in found if t not in drop]
+        return kept + [t for t in dict.fromkeys(add) if t in ids and t not in kept]
+
+    return apply(symptoms, pack.symptom_ids), apply(patterns, pack.pattern_ids)
+
+
 def build_probe_document(
     *,
     pg_req: dict[str, Any],
@@ -173,6 +198,8 @@ def build_probe_document(
     sections: list[str] | None = None,
     expect_override: dict[str, Any] | None = None,
     mode: str = "",
+    add_tags: list[str] | None = None,
+    drop_tags: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build and strictly validate an `odl.probe.v1` JSON document from a compiled A/B result."""
     if not compile_res.get("ok"):
@@ -213,6 +240,7 @@ def build_probe_document(
         a_insns, b_insns, flags_a=flags_a, flags_b=flags_b,
     )
     ana = pgm.analyze_playground_asm(isa_id, a_insns, b_insns)
+    symptoms, patterns = adjust_tags(isa_id, ana["symptoms"], ana["patterns"], add_tags or [], drop_tags or [])
     diff_info = pgm.align_asm_diff(a_insns, b_insns)
 
     # Verify synthesized assertions actually pass on the compiled instructions
@@ -277,8 +305,8 @@ def build_probe_document(
         "title": auto_title,
         "isa": isa_id,
         "sections": sec_list,
-        "symptoms": list(ana["symptoms"]),
-        "patterns": list(ana["patterns"]),
+        "symptoms": symptoms,
+        "patterns": patterns,
         "fix": auto_fix,
         "notes": notes.strip() or f"Clean-room synthetic probe verified with {compile_res.get('compiler_version') or tc}.",
         "probe": probe_obj,
@@ -308,6 +336,8 @@ def build_probe_document(
         "diff": diff_info,
         "checks": checks,
         "passes": matched_passes,
+        "detected_symptoms": list(ana["symptoms"]),
+        "detected_patterns": list(ana["patterns"]),
     }
     return doc, meta
 
@@ -386,6 +416,8 @@ def prove_probe(
     api_key: str = "",
     model: str = "",
     opener=None,
+    add_tags: list[str] | None = None,
+    drop_tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """End-to-end clean-room probe authoring pipeline: validate -> compile A/B -> synthesize -> write/submit.
 
@@ -439,6 +471,8 @@ def prove_probe(
         probe_id=probe_id,
         sections=sections,
         mode=mode,
+        add_tags=add_tags,
+        drop_tags=drop_tags,
     )
 
     written_path = ""
@@ -478,8 +512,10 @@ def format_prove_report(result: dict[str, Any]) -> str:
             f"WARNING:   Listing truncated to {meta.get('a_shown', meta['a_count'])}/{meta.get('b_shown', meta['b_count'])} "
             f"of {meta['a_count']}/{meta['b_count']} instructions; shorten the probe to verify the full function."
         )
-    if doc["symptoms"] or doc["patterns"]:
-        lines.append(f"Detected:  symptoms={doc['symptoms']} patterns={doc['patterns']}")
+    if meta["detected_symptoms"] or meta["detected_patterns"]:
+        lines.append(f"Detected:  symptoms={meta['detected_symptoms']} patterns={meta['detected_patterns']}")
+    if [*doc["symptoms"], *doc["patterns"]] != [*meta["detected_symptoms"], *meta["detected_patterns"]]:
+        lines.append(f"Tags used: symptoms={doc['symptoms']} patterns={doc['patterns']} (changed by --add-tags / --drop-tags)")
     if meta.get("passes"):
         ps = ", ".join(f"{p['title']} ({p['family_short']})" for p in meta["passes"])
         lines.append(f"Passes:    {ps}")

@@ -84,6 +84,7 @@ odl prove --toolchain ppc/mwcc-2.4.7 \
     --source-a "float probe_fn(float a, float b, float c) { return a * b + c; }" \
     --flags "-O4,p -fp hard -fp_contract on" --flags-b "-O4,p -fp hard -fp_contract off" \
     --out my_probe.json
+# Detected tags not right? Correct them: --add-tags store-order --drop-tags dead-store (ids: odl isa show x64-msvc)
 
 # 3. Zero-leak local diff analysis (objdiff JSON, decomp.me JSON, f4check, or unified ASM)
 odl diff --isa x86-msvc path/to/objdiff.json --explain --query --url https://odl.hashemlabs.com
