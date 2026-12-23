@@ -2,9 +2,19 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.9] — 2026-12-23
 
-Symptom tags that name what differs, and a way to correct them when submitting.
+PDB reader & C++ header generator upgrades (clean-room stdlib Python ports of MIT algorithms from `camden-smallwood/pdb-decompiler`), plus symptom-tag precision, browser/CLI parity, and `odl prove --add-tags`/`--drop-tags`.
+
+### PDB Reader & Importer (`odl/pdb_reader.py`, `odl/importers.py`)
+- **Pre-IPI safety (`has_ipi_stream`):** checks PDB Info Stream (Stream 1) feature signatures (`20091201` / `20140508`) before touching Stream 4 as IPI, preventing bogus reads on legacy VC 7.x / Xbox 360 XDK PDBs where Stream 4 can hold `/names`.
+- **Per-unit compiler versions, build flags, defines & source paths:** parses `S_COMPILE2`, `S_COMPILE2_ST`, `S_COMPILE3`, `S_ENVBLOCK`, and validated IPI `S_BUILDINFO` (`LF_BUILDINFO` / `LF_STRING_ID` / `LF_SUBSTR_LIST`) records plus DBI File Info (`src_info_sz`) fallback to populate `facts_units.toolchain`, `flags` (preserving Xbox/MSVC switches verbatim while omitting local filesystem paths), `defines`, and `source_file`.
+- **DBI Section Contributions (`SC_VER60` 28B & `SC_VER2` 32B):** attributes global-stream `S_GDATA32`/`S_LDATA32`/`S_PUB32` symbols to their true owning `.obj` unit instead of generic `.data`/`public`, preserves DBI link order on units, and resolves COMDAT/ICF-folded functions (`kept_by`) so the owning object always wins.
+- **Inline anonymous TPI aggregates:** detects `<unnamed-tag>` / `<unnamed-type-*>` only on the final `::` component (`is_anonymous_type_name`, avoiding false matches inside templates like `hkArray<<unnamed-tag>>`) and attaches inline layout metadata for valid C++ header rendering.
+
+### C++ Header Generator (`odl/facts.py` — `facts_header` / `odl header`)
+- **Bitfield-aware anonymous union & nested struct recovery:** detects overlapping field byte ranges inside structs (and multi-field branches inside top-level unions) and emits valid `union { ... };` and nested `struct { ... };` blocks — working immediately across all existing mounted PDB databases without rebuilding.
+- **Bitfield gap preservation & inline aggregate emission:** keeps non-overlapping bitfield sequences flat (never wrapping them in spurious unions), emits anonymous bitfield padding for bit gaps (`unsigned int : N;`), renders named/unnamed inline anonymous aggregates (`union { ... } data;`), and keeps generated `static_assert(sizeof/offsetof)` valid under MSVC/Clang/GCC.
 
 ### Diff & Probe Analysis
 - Globals and named stack slots in MSVC listings (`mov dword ptr ?total@@3HA, edx`, `mov dword ptr $t1[rsp], 0`) now count as stores and loads, so `store-order`, `load-order` and `dead-store` see them. A global's decorated and plain names compare equal. Before, only `[...]` operands counted, and a probe whose stores went to a global got no tag.
@@ -20,6 +30,7 @@ Symptom tags that name what differs, and a way to correct them when submitting.
 - `odl prove --add-tags` / `--drop-tags` correct the detected symptom and pattern ids before writing or submitting. Unknown ids are refused with the list of known ones, and the report shows both the detected tags and the tags used.
 
 ### Tests
+- `tests/test_pdb_v059.py`: synthetic MSF 7.0 pre-IPI/XDK & IPI/x64 PDB tests, DBI section contributions & ICF ownership, TPI inline anonymous aggregates, and anonymous union/nested struct/bitfield header tests (compile-verified under MSVC 2012 x64).
 - `tests/test_tag_precision.py`: fifteen invented listings, Python and browser `search.js` compared set for set, ten more for the browser analyser, and the tag options of `odl prove`.
 
 ## [0.5.8] — 2026-12-23

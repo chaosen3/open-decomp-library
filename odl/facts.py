@@ -1651,19 +1651,26 @@ def _flatten_type_in_conn(
             rel_oi = _parse_offset_int(fl.get("offset"))
             abs_oi = base_off + rel_oi
             tstr = _norm_type_str(str(fl.get("type") or ""))
-            fsz = _estimate_type_size(tstr, ptr_size, conn, size_memo)
+            inline_raw = fl.get("inline") if isinstance(fl.get("inline"), dict) else None
+            explicit_sz = fl.get("size") if isinstance(fl.get("size"), int) and fl.get("size") > 0 else 0
+            if inline_raw and not explicit_sz and isinstance(inline_raw.get("size"), int):
+                explicit_sz = int(inline_raw["size"])
+            fsz = explicit_sz or _estimate_type_size(tstr, ptr_size, conn, size_memo)
+            entry_fl: dict[str, Any] = {
+                "offset": f"0x{abs_oi:x}",
+                "offset_int": abs_oi,
+                "type": tstr,
+                "name": str(fl.get("name") or "").strip(),
+                "owner": td["name"],
+                "size": fsz,
+            }
+            if inline_raw:
+                entry_fl["inline"] = _normalize_inline_aggregate(inline_raw, ptr_size, conn, size_memo)
             flat_fields.append((
                 abs_oi,
                 -depth,  # deeper base class comes before derived if tied at same offset
                 order,
-                {
-                    "offset": f"0x{abs_oi:x}",
-                    "offset_int": abs_oi,
-                    "type": tstr,
-                    "name": str(fl.get("name") or "").strip(),
-                    "owner": td["name"],
-                    "size": fsz,
-                },
+                entry_fl,
             ))
             order += 1
 
@@ -1779,6 +1786,226 @@ def flatten_type_layout(
     return best
 
 
+_BITFIELD_RE = re.compile(r"^(.+?):(\d+)\s*@(\d+)$")
+
+
+def _parse_bitfield_info(type_str: str, ptr_size: int) -> tuple[str, int, int, int] | None:
+    """Parse `'unsigned int:3 @1'` -> `(base_type, bit_len, bit_pos, backing_bytes)` or `None`."""
+    m = _BITFIELD_RE.match(_norm_type_str(type_str))
+    if not m:
+        return None
+    base_t = m.group(1).strip()
+    blen = int(m.group(2))
+    bpos = int(m.group(3))
+    bbytes = _estimate_type_size(base_t, ptr_size) or 4
+    return base_t, blen, bpos, bbytes
+
+
+def _normalize_inline_aggregate(
+    inline_raw: dict[str, Any],
+    ptr_size: int,
+    conn: sqlite3.Connection | None,
+    size_memo: dict[str, int] | None,
+    depth: int = 0,
+) -> dict[str, Any]:
+    """Recursively attach integer offsets and estimated byte sizes to an inline anonymous aggregate."""
+    kind = "union" if str(inline_raw.get("kind") or "").lower() == "union" else "struct"
+    sz = int(inline_raw.get("size") or 0)
+    norm_fields: list[dict[str, Any]] = []
+    if depth < 5:
+        for fl in (inline_raw.get("fields") or []):
+            if not isinstance(fl, dict):
+                continue
+            oi = _parse_offset_int(fl.get("offset"))
+            tstr = _norm_type_str(str(fl.get("type") or ""))
+            sub_in = fl.get("inline") if isinstance(fl.get("inline"), dict) else None
+            ex_sz = fl.get("size") if isinstance(fl.get("size"), int) and fl.get("size") > 0 else 0
+            if sub_in and not ex_sz and isinstance(sub_in.get("size"), int):
+                ex_sz = int(sub_in["size"])
+            fsz = ex_sz or _estimate_type_size(tstr, ptr_size, conn, size_memo)
+            item: dict[str, Any] = {
+                "offset": f"0x{oi:x}",
+                "offset_int": oi,
+                "type": tstr,
+                "name": str(fl.get("name") or "").strip(),
+                "size": fsz,
+            }
+            if sub_in:
+                item["inline"] = _normalize_inline_aggregate(sub_in, ptr_size, conn, size_memo, depth + 1)
+            norm_fields.append(item)
+    return {"kind": kind, "size": sz, "fields": norm_fields}
+
+
+def _annotate_field_span(fl: dict[str, Any], ptr_size: int) -> dict[str, Any]:
+    """Attach byte interval `[start, end)` and optional bitfield metadata for overlap analysis."""
+    oi = int(fl.get("offset_int", _parse_offset_int(fl.get("offset"))))
+    tstr = _norm_type_str(str(fl.get("type") or ""))
+    bf = _parse_bitfield_info(tstr, ptr_size)
+    if bf is not None:
+        base_t, blen, bpos, bbytes = bf
+        known_sz = bbytes
+        eff_end = oi + bbytes
+        bit_info: tuple[str, int, int, int] | None = (base_t, blen, bpos, bbytes)
+    else:
+        known_sz = int(fl.get("size") or 0)
+        if known_sz <= 0 and isinstance(fl.get("inline"), dict):
+            known_sz = int(fl["inline"].get("size") or 0)
+        eff_end = oi + (known_sz if known_sz > 0 else 1)
+        bit_info = None
+    return {
+        "field": fl,
+        "off": oi,
+        "known_sz": known_sz,
+        "eff_end": eff_end,
+        "bit_info": bit_info,
+    }
+
+
+def _partition_union_branches(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Partition an overlapping cluster of fields into non-overlapping union branches.
+
+    Works identically on both declaration-ordered and offset-sorted PDB field lists (such as
+    existing `facts_types` rows), handling bitfield runs inside union variants (e.g.
+    `union { uint32_t raw; struct { uint32_t a:1; uint32_t b:3; }; };`) and multi-field
+    anonymous structs (`union { struct { float x, y, z, w; }; float v[4]; };`).
+
+    Concept adapted from MIT `camden-smallwood/pdb-decompiler` (`src/cpp/class.rs`).
+    """
+    ordered = sorted(
+        enumerate(items),
+        key=lambda p: (
+            p[1]["off"],
+            -1 if p[1]["bit_info"] is None else p[1]["bit_info"][2],
+            p[0],
+        ),
+    )
+    # Each branch state: [items_list, byte_end, in_bf_tuple_or_None]
+    # where in_bf = (bf_off, bf_bbytes, bf_bit_end)
+    branches: list[list[Any]] = []
+
+    for _orig_idx, it in ordered:
+        off = it["off"]
+        bf = it["bit_info"]
+        best_idx = -1
+        best_prio = 99
+
+        for b_idx, st in enumerate(branches):
+            b_end: int = st[1]
+            in_bf = st[2]
+            if bf is not None:
+                _bt, blen, bpos, bbytes = bf
+                if in_bf is not None and in_bf[0] == off and in_bf[1] == bbytes and bpos >= in_bf[2]:
+                    prio = 0  # exact bitfield storage-unit continuation
+                elif off >= b_end:
+                    prio = 1 if off == b_end else 2
+                else:
+                    continue
+            else:
+                if off >= b_end:
+                    prio = 1 if off == b_end else 2
+                else:
+                    continue
+            if prio < best_prio:
+                best_prio = prio
+                best_idx = b_idx
+                if prio == 0:
+                    break
+
+        if best_idx < 0:
+            new_bf = (off, bf[3], bf[2] + bf[1]) if bf is not None else None
+            branches.append([[it], it["eff_end"], new_bf])
+        else:
+            st = branches[best_idx]
+            st[0].append(it)
+            if bf is not None:
+                _bt, blen, bpos, bbytes = bf
+                in_bf = st[2]
+                if in_bf is not None and in_bf[0] == off and in_bf[1] == bbytes and bpos >= in_bf[2]:
+                    st[2] = (off, bbytes, bpos + blen)
+                    st[1] = max(st[1], off + bbytes)
+                else:
+                    st[2] = (off, bbytes, bpos + blen)
+                    st[1] = max(st[1], off + bbytes)
+            else:
+                st[2] = None
+                st[1] = max(st[1], it["eff_end"])
+
+    return [st[0] for st in branches]
+
+
+def _cluster_struct_items(fields: list[dict[str, Any]], ptr_size: int) -> list[dict[str, Any]]:
+    """Group a struct's fields into sequential clusters, turning true overlapping spans into
+    anonymous `union` nodes while keeping non-overlapping bitfield sequences flat."""
+    if not fields:
+        return []
+    annotated = [_annotate_field_span(fl, ptr_size) for fl in fields]
+    # Keep offset order, with non-bitfields before bitfields at equal offset, and bitfields by bit_pos
+    annotated_ord = [
+        it for _idx, it in sorted(
+            enumerate(annotated),
+            key=lambda p: (
+                p[1]["off"],
+                -1 if p[1]["bit_info"] is None else p[1]["bit_info"][2],
+                p[0],
+            ),
+        )
+    ]
+
+    clusters: list[tuple[int, int, list[dict[str, Any]]]] = []
+    cur_items: list[dict[str, Any]] = []
+    c_start = 0
+    c_end = 0
+    for it in annotated_ord:
+        if not cur_items:
+            cur_items = [it]
+            c_start = it["off"]
+            c_end = it["eff_end"]
+        elif it["off"] < c_end:
+            cur_items.append(it)
+            if it["eff_end"] > c_end:
+                c_end = it["eff_end"]
+        else:
+            clusters.append((c_start, c_end, cur_items))
+            cur_items = [it]
+            c_start = it["off"]
+            c_end = it["eff_end"]
+    if cur_items:
+        clusters.append((c_start, c_end, cur_items))
+
+    nodes: list[dict[str, Any]] = []
+    for c_start, c_end, c_items in clusters:
+        if len(c_items) == 1:
+            nodes.append({
+                "kind": "field",
+                "item": c_items[0],
+                "start": c_start,
+                "end": c_end,
+                "has_unknown": c_items[0]["known_sz"] <= 0,
+            })
+            continue
+        branches = _partition_union_branches(c_items)
+        if len(branches) <= 1:
+            # All items fit cleanly without overlap (e.g., consecutive bitfields in one storage word)
+            for it in branches[0]:
+                nodes.append({
+                    "kind": "field",
+                    "item": it,
+                    "start": it["off"],
+                    "end": it["eff_end"],
+                    "has_unknown": it["known_sz"] <= 0,
+                })
+        else:
+            nodes.append({
+                "kind": "union",
+                "start": c_start,
+                "end": c_end,
+                "branches": branches,
+                "has_unknown": any(it["known_sz"] <= 0 for it in c_items),
+                "owner": c_items[0]["field"].get("owner") or "",
+            })
+    return nodes
+
+
 def _sanitize_cpp_ident(name: str, fallback: str = "field") -> str:
     s = re.sub(r"[^A-Za-z0-9_]", "_", (name or "").strip())
     if not s or s[0].isdigit():
@@ -1792,7 +2019,7 @@ def _format_cpp_member(type_str: str, field_name: str) -> str:
     """Format a C++ field declaration cleanly (moving `[N]` array brackets after the field name)."""
     t = _norm_type_str(type_str) or "uint8_t"
     # Bitfield `unsigned int:3 @0` -> `unsigned int name : 3;`
-    m_bf = re.match(r"^(.+?):(\d+)\s*@\d+$", t)
+    m_bf = _BITFIELD_RE.match(t)
     if m_bf:
         return f"{m_bf.group(1).strip()} {field_name} : {m_bf.group(2)};"
     # Array `float[3]` or `NiBound[24B]`
@@ -1815,7 +2042,8 @@ def generate_cpp_header(
     project: str = "",
     flatten: bool = True,
 ) -> dict[str, Any]:
-    """Generate a clean-room C++ skeleton header with padding gaps and static_assert(sizeof/offsetof) checks."""
+    """Generate a clean-room C++ skeleton header with anonymous union/struct recovery, padding gaps,
+    and `static_assert(sizeof/offsetof)` checks."""
     flat = flatten_type_layout(path, name, project=project)
     tname = flat["name"]
     safe_struct = tname.split("::")[-1]
@@ -1883,53 +2111,224 @@ def generate_cpp_header(
 
     asserts: list[tuple[str, int]] = []
     seen_names: dict[str, int] = {}
-    cur_off = 0
-    if not flatten and use_fields:
-        # Start cursor at first direct field offset (base subobject occupies 0..cur_off)
-        cur_off = use_fields[0]["offset_int"]
-    elif flatten and kind != "union" and use_fields and use_fields[0]["offset_int"] > 0:
-        first_off = use_fields[0]["offset_int"]
-        if first_off == psz and (flat.get("method_count") or len(flat["inheritance_chain"]) > 1):
-            lines.append(f"    void* __vfptr;  // +0x0 (vtable pointer, {psz}B)")
-            cur_off = psz
-        else:
-            lines.append(f"    uint8_t pad_0x0[0x{first_off:X}];  // +0x0..+0x{first_off:X}")
-            cur_off = first_off
+    pad_counter = [0]
+    field_emit_idx = [0]
+    total_fields = len(use_fields)
 
-    last_owner = ""
-    for idx_f, fl in enumerate(use_fields):
-        oi = fl["offset_int"]
+    def _alloc_name(raw_nm: str, off: int, *, local_seen: dict[str, int] | None = None) -> str:
+        tbl = local_seen if local_seen is not None else seen_names
+        base_nm = _sanitize_cpp_ident(raw_nm, f"field_0x{off:x}")
+        cnt = tbl.get(base_nm, 0) + 1
+        tbl[base_nm] = cnt
+        return base_nm if cnt == 1 else f"{base_nm}_{cnt}"
+
+    def _alloc_pad_name(off: int, is_top: bool) -> str:
+        if is_top:
+            return f"pad_0x{off:X}"
+        pad_counter[0] += 1
+        return f"pad_0x{off:X}_{pad_counter[0]}"
+
+    def _maybe_assert(fname: str, abs_off: int, owner: str, is_bf: bool, can_assert: bool) -> None:
+        idx_now = field_emit_idx[0]
+        field_emit_idx[0] += 1
+        if not can_assert or is_bf or len(asserts) >= 16:
+            return
+        if idx_now == 0 or idx_now == total_fields - 1 or owner.lower() == tname.lower() or idx_now % 4 == 0:
+            asserts.append((fname, abs_off))
+
+    def _emit_single_item(
+        it: dict[str, Any],
+        indent: str,
+        abs_base: int,
+        bf_state: list[tuple[int, int, int] | None],
+        *,
+        can_assert: bool,
+        local_seen: dict[str, int] | None = None,
+    ) -> None:
+        fl = it["field"]
+        rel_oi = it["off"]
+        abs_oi = abs_base + rel_oi
         owner = fl.get("owner") or tname
-        if flatten and owner != last_owner:
-            lines.append(f"    // --- {owner} ---")
-            last_owner = owner
-        if kind != "union" and oi > cur_off:
-            gap = oi - cur_off
-            lines.append(f"    uint8_t pad_0x{cur_off:X}[0x{gap:X}];  // +0x{cur_off:X}..+0x{oi:X}")
-            cur_off = oi
-        base_nm = _sanitize_cpp_ident(fl["name"], f"field_0x{oi:x}")
-        cnt = seen_names.get(base_nm, 0) + 1
-        seen_names[base_nm] = cnt
-        fname = base_nm if cnt == 1 else f"{base_nm}_{cnt}"
+        bf = it["bit_info"]
+        inline_agg = fl.get("inline") if isinstance(fl.get("inline"), dict) else None
+
+        if inline_agg and inline_agg.get("fields"):
+            bf_state[0] = None
+            ikind = "union" if inline_agg.get("kind") == "union" else "struct"
+            raw_nm = (fl.get("name") or "").strip()
+            has_nm = bool(raw_nm)
+            fname = _alloc_name(raw_nm, abs_oi, local_seen=local_seen) if has_nm else ""
+            lines.append(f"{indent}{ikind} {{")
+            inner_seen: dict[str, int] | None = {} if has_nm else local_seen
+            inner_can_assert = can_assert and (not has_nm)
+            if ikind == "union":
+                _emit_union_branches(
+                    _partition_union_branches([_annotate_field_span(x, psz) for x in inline_agg["fields"]]),
+                    0,
+                    indent + "    ",
+                    abs_oi,
+                    can_assert=inner_can_assert,
+                    local_seen=inner_seen,
+                )
+            else:
+                _emit_struct_items(
+                    inline_agg["fields"],
+                    0,
+                    inline_agg.get("size") or 0,
+                    indent + "    ",
+                    abs_oi,
+                    can_assert=inner_can_assert,
+                    is_top=False,
+                    local_seen=inner_seen,
+                )
+            if has_nm:
+                closing = f"}} {fname};"
+                lines.append(f"{indent}{closing:<48} // +0x{abs_oi:X}")
+                _maybe_assert(fname, abs_oi, owner, False, can_assert)
+            else:
+                lines.append(f"{indent}}};{'':<46} // +0x{abs_oi:X}")
+            return
+
+        if bf is not None:
+            base_t, blen, bpos, bbytes = bf
+            st = bf_state[0]
+            if st is None or st[0] != rel_oi or st[1] != bbytes:
+                if bpos > 0:
+                    lines.append(f"{indent}{base_t} : {bpos};{'':<30} // +0x{abs_oi:X} bits 0..{bpos - 1}")
+                bf_state[0] = (rel_oi, bbytes, bpos + blen)
+            else:
+                if bpos > st[2]:
+                    gap_b = bpos - st[2]
+                    lines.append(f"{indent}{base_t} : {gap_b};{'':<30} // +0x{abs_oi:X} bits {st[2]}..{bpos - 1}")
+                bf_state[0] = (rel_oi, bbytes, bpos + blen)
+            fname = _alloc_name(fl.get("name") or "", abs_oi, local_seen=local_seen)
+            decl = _format_cpp_member(fl["type"], fname)
+            pad_w = max(1, 48 - len(indent) + 4)
+            lines.append(f"{indent}{decl:<{pad_w}} // +0x{abs_oi:X} (bit {bpos}, {blen}b)")
+            _maybe_assert(fname, abs_oi, owner, True, can_assert)
+            return
+
+        bf_state[0] = None
+        fname = _alloc_name(fl.get("name") or "", abs_oi, local_seen=local_seen)
         decl = _format_cpp_member(fl["type"], fname)
-        lines.append(f"    {decl:<48} // +0x{oi:X}")
-        is_bf = ":" in fl["type"] and " @" in fl["type"]
-        if not is_bf and len(asserts) < 16 and (idx_f == 0 or idx_f == len(use_fields) - 1 or owner.lower() == tname.lower() or idx_f % 4 == 0):
-            asserts.append((fname, oi))
+        pad_w = max(1, 48 - len(indent) + 4)
+        lines.append(f"{indent}{decl:<{pad_w}} // +0x{abs_oi:X}")
+        _maybe_assert(fname, abs_oi, owner, False, can_assert)
 
-        est_sz = int(fl.get("size") or 0)
-        if kind != "union":
-            if est_sz > 0:
-                cur_off = max(cur_off, oi + est_sz)
-            elif idx_f + 1 < len(use_fields) and use_fields[idx_f + 1]["offset_int"] > oi:
-                # Unknown nested struct size: advance cursor cleanly to next field without false pad warning
-                cur_off = max(cur_off, use_fields[idx_f + 1]["offset_int"])
-            elif isinstance(sz, int) and sz > oi:
-                cur_off = sz
+    def _emit_union_branches(
+        branches: list[list[dict[str, Any]]],
+        union_start: int,
+        indent: str,
+        abs_base: int,
+        *,
+        can_assert: bool,
+        local_seen: dict[str, int] | None = None,
+    ) -> None:
+        for br in branches:
+            if len(br) == 1 and br[0]["off"] == union_start:
+                _emit_single_item(br[0], indent, abs_base, [None], can_assert=can_assert, local_seen=local_seen)
+            else:
+                lines.append(f"{indent}struct {{")
+                b_cur = union_start
+                bf_st: list[tuple[int, int, int] | None] = [None]
+                for idx_b, bit in enumerate(br):
+                    oi = bit["off"]
+                    if oi > b_cur:
+                        gap = oi - b_cur
+                        pname = _alloc_pad_name(abs_base + b_cur, False)
+                        lines.append(f"{indent}    uint8_t {pname}[0x{gap:X}];  // +0x{abs_base + b_cur:X}..+0x{abs_base + oi:X}")
+                        b_cur = oi
+                        bf_st[0] = None
+                    _emit_single_item(bit, indent + "    ", abs_base, bf_st, can_assert=can_assert, local_seen=local_seen)
+                    if bit["known_sz"] > 0:
+                        b_cur = max(b_cur, oi + bit["known_sz"])
+                    elif idx_b + 1 < len(br) and br[idx_b + 1]["off"] > oi:
+                        b_cur = max(b_cur, br[idx_b + 1]["off"])
+                lines.append(f"{indent}}};")
 
-    if kind != "union" and isinstance(sz, int) and sz > cur_off:
-        tail_gap = sz - cur_off
-        lines.append(f"    uint8_t pad_0x{cur_off:X}[0x{tail_gap:X}];  // +0x{cur_off:X}..+0x{sz:X} (tail)")
+    def _emit_struct_items(
+        items_raw: list[dict[str, Any]],
+        start_off: int,
+        total_sz: int | None,
+        indent: str,
+        abs_base: int,
+        *,
+        can_assert: bool,
+        is_top: bool,
+        local_seen: dict[str, int] | None = None,
+    ) -> int:
+        nodes = _cluster_struct_items(items_raw, psz)
+        cur_off = start_off
+        last_owner = ""
+        bf_st: list[tuple[int, int, int] | None] = [None]
+
+        for idx_n, node in enumerate(nodes):
+            n_start = node["start"]
+            if is_top and flatten:
+                owner = node["item"]["field"].get("owner") or tname if node["kind"] == "field" else (node.get("owner") or tname)
+                if owner != last_owner:
+                    lines.append(f"{indent}// --- {owner} ---")
+                    last_owner = owner
+            if n_start > cur_off:
+                gap = n_start - cur_off
+                pname = _alloc_pad_name(abs_base + cur_off, is_top)
+                lines.append(f"{indent}uint8_t {pname}[0x{gap:X}];  // +0x{abs_base + cur_off:X}..+0x{abs_base + n_start:X}")
+                cur_off = n_start
+                bf_st[0] = None
+
+            if node["kind"] == "union":
+                bf_st[0] = None
+                lines.append(f"{indent}union {{  // +0x{abs_base + n_start:X}..+0x{abs_base + node['end']:X}")
+                _emit_union_branches(
+                    node["branches"],
+                    n_start,
+                    indent + "    ",
+                    abs_base,
+                    can_assert=can_assert,
+                    local_seen=local_seen,
+                )
+                lines.append(f"{indent}}};")
+                if not node["has_unknown"]:
+                    cur_off = max(cur_off, node["end"])
+                elif idx_n + 1 < len(nodes) and nodes[idx_n + 1]["start"] > n_start:
+                    cur_off = max(cur_off, nodes[idx_n + 1]["start"])
+                elif isinstance(total_sz, int) and total_sz > n_start:
+                    cur_off = max(cur_off, total_sz)
+            else:
+                it = node["item"]
+                _emit_single_item(it, indent, abs_base, bf_st, can_assert=can_assert, local_seen=local_seen)
+                if it["known_sz"] > 0:
+                    cur_off = max(cur_off, n_start + it["known_sz"])
+                elif idx_n + 1 < len(nodes) and nodes[idx_n + 1]["start"] > n_start:
+                    cur_off = max(cur_off, nodes[idx_n + 1]["start"])
+                elif isinstance(total_sz, int) and total_sz > n_start:
+                    cur_off = max(cur_off, total_sz)
+
+        if isinstance(total_sz, int) and total_sz > cur_off:
+            tail_gap = total_sz - cur_off
+            pname = _alloc_pad_name(abs_base + cur_off, is_top)
+            lines.append(f"{indent}uint8_t {pname}[0x{tail_gap:X}];  // +0x{abs_base + cur_off:X}..+0x{abs_base + total_sz:X} (tail)")
+            cur_off = total_sz
+        return cur_off
+
+    if kind == "union":
+        if use_fields:
+            branches = _partition_union_branches([_annotate_field_span(fl, psz) for fl in use_fields])
+            _emit_union_branches(branches, 0, "    ", 0, can_assert=True)
+    else:
+        cur_off = 0
+        if not flatten and use_fields:
+            # Start cursor at first direct field offset (base subobject occupies 0..cur_off)
+            cur_off = use_fields[0]["offset_int"]
+        elif flatten and use_fields and use_fields[0]["offset_int"] > 0:
+            first_off = use_fields[0]["offset_int"]
+            if first_off == psz and (flat.get("method_count") or len(flat["inheritance_chain"]) > 1):
+                lines.append(f"    void* __vfptr;  // +0x0 (vtable pointer, {psz}B)")
+                cur_off = psz
+            else:
+                lines.append(f"    uint8_t pad_0x0[0x{first_off:X}];  // +0x0..+0x{first_off:X}")
+                cur_off = first_off
+        _emit_struct_items(use_fields, cur_off, sz if isinstance(sz, int) else None, "    ", 0, can_assert=True, is_top=True)
 
     lines.append("};")
     if isinstance(sz, int) and sz > 0:

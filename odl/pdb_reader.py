@@ -11,6 +11,8 @@ using Python's standard library only (`struct`, `pathlib`).
 from __future__ import annotations
 
 import array
+import bisect
+import collections
 import pathlib
 import struct
 from typing import Any
@@ -18,18 +20,44 @@ from typing import Any
 MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"
 
 # CodeView symbol record type constants (Microsoft CV / LLVM PDB specification)
+S_COMPILE2_ST = 0x1013
 S_LDATA32 = 0x110C
 S_GDATA32 = 0x110D
 S_PUB32 = 0x110E
 S_LPROC32 = 0x110F
 S_GPROC32 = 0x1110
+S_COMPILE2 = 0x1116
+S_COMPILE3 = 0x113C
+S_ENVBLOCK = 0x113D
 S_LPROC32_ID = 0x1146
 S_GPROC32_ID = 0x1147
+S_BUILDINFO = 0x114C
 S_LPROC32_DPC = 0x1155
 S_LPROC32_DPC_ID = 0x1156
 
 _PROC_RECTYPS = frozenset({S_LPROC32, S_GPROC32, S_LPROC32_ID, S_GPROC32_ID, S_LPROC32_DPC, S_LPROC32_DPC_ID})
 _DATA_RECTYPS = frozenset({S_LDATA32, S_GDATA32})
+_COMPILE_RECTYPS = frozenset({S_COMPILE2_ST, S_COMPILE2, S_COMPILE3, S_ENVBLOCK})
+
+# CodeView IPI (Stream 4) record leaves for build metadata
+LF_BUILDINFO = 0x1603
+LF_SUBSTR_LIST = 0x1604
+LF_STRING_ID = 0x1605
+
+# DBI Section Contribution substream version signatures
+SC_VER60 = 0xF12EBA2D   # 0xEFFE0000 + 19970605 (28-byte entries)
+SC_VER2 = 0xF13151E4    # 0xEFFE0000 + 20140516 (32-byte entries)
+
+# PDB Info stream feature signatures indicating Stream 4 is a true IPI stream
+# (Pre-IPI VC7.x / XDK PDBs can store `/names` in Stream 4 instead — clean-room
+# safety check adapted from MIT `camden-smallwood/pdb-decompiler` `src/legacy.rs`.)
+_IPI_FEATURE_SIGNATURES = frozenset({20091201, 20140508})
+
+_SOURCE_FILE_EXTS = (".cpp", ".cxx", ".cc", ".c", ".c++", ".mm", ".m", ".s", ".asm")
+_PATH_SWITCH_PREFIXES = (
+    "i", "fo", "fd", "fp", "fa", "fi", "fr", "fu", "fe", "fm", "ai", "doc",
+    "imsvc", "external:i", "showincludes",
+)
 
 # CodeView TPI (Stream 2) type leaf constants
 LF_MODIFIER = 0x1001
@@ -339,12 +367,23 @@ def _parse_aggregate_header(
     return None
 
 
+def is_anonymous_type_name(name: str) -> bool:
+    """Return True when a type's own final `::` component is an MSVC anonymous placeholder
+    (`<unnamed-tag>`, `<unnamed-type-*>`, `__unnamed`), ignoring placeholders nested inside
+    template arguments such as `hkArray<<unnamed-tag>>`.
+
+    Algorithm adapted from MIT `camden-smallwood/pdb-decompiler` (`src/cpp/class.rs`).
+    """
+    last = (name or "").rsplit("::", 1)[-1].strip()
+    return last.startswith(("<unnamed", "__unnamed"))
+
+
 def _is_useful_type_name(name: str) -> bool:
     if not name or len(name) < 2:
         return False
     if name[0] in ("<", "`", "$", "?"):
         return False
-    if "<unnamed" in name or "<lambda" in name or "anonymous-namespace" in name or "`anonymous" in name:
+    if is_anonymous_type_name(name) or "<lambda" in name or "anonymous-namespace" in name or "`anonymous" in name:
         return False
     # Skip deeply nested STL/template boilerplate to keep large UE5/C++20 PDB indexes compact and crisp
     if "<" in name and len(name) > 120:
@@ -352,6 +391,387 @@ def _is_useful_type_name(name: str) -> bool:
     if name.startswith(("std::_", "__std_", "_Detail::", "boost::detail::")):
         return False
     return True
+
+
+def has_ipi_stream(msf: MsfFile) -> bool:
+    """Check PDB Info Stream (Stream 1) feature signatures before treating Stream 4 as IPI.
+
+    Pre-IPI PDBs (VC 7.x, Xbox 360 XDK) may store `/names` in Stream 4; reading it as IPI
+    produces garbage. Feature signatures follow the serialized named-stream hash table.
+    Clean-room port from MIT `camden-smallwood/pdb-decompiler` (`src/legacy.rs`).
+    """
+    info = msf.read_stream(1)
+    if len(info) < 32:
+        return False
+    names_sz = struct.unpack_from("<I", info, 28)[0]
+    pos = 32 + names_sz
+    if pos + 8 > len(info):
+        return False
+    count = struct.unpack_from("<I", info, pos)[0]
+    pos += 8  # count, capacity
+    for _ in range(2):
+        if pos + 4 > len(info):
+            return False
+        words = struct.unpack_from("<I", info, pos)[0]
+        pos += 4 + words * 4
+    pos += count * 8
+    if pos > len(info) or (len(info) - pos) % 4 != 0:
+        return False
+    for off in range(pos, len(info), 4):
+        sig = struct.unpack_from("<I", info, off)[0]
+        if sig in _IPI_FEATURE_SIGNATURES:
+            return True
+    return False
+
+
+def _read_ipi_build_infos(msf: MsfFile) -> dict[int, dict[str, str]]:
+    """Read `LF_BUILDINFO` -> `{cwd, cl, src, pdb, cmd}` from IPI Stream 4 (when validated by `has_ipi_stream`)."""
+    ipi = msf.read_stream(4)
+    if len(ipi) < 56:
+        return {}
+    _ver, hdr_sz, ti_begin, _ti_end, rec_bytes = struct.unpack_from("<IIIII", ipi, 0)
+    if hdr_sz < 56 or hdr_sz >= len(ipi) or rec_bytes <= 0:
+        return {}
+    rec_limit = min(len(ipi), hdr_sz + rec_bytes)
+
+    string_ids: dict[int, tuple[int, str]] = {}
+    substr_lists: dict[int, list[int]] = {}
+    build_raw: dict[int, list[int]] = {}
+
+    pos = hdr_sz
+    ti_cur = ti_begin
+    while pos + 4 <= rec_limit:
+        reclen, leaf = struct.unpack_from("<HH", ipi, pos)
+        if reclen < 2:
+            break
+        rec_end = pos + 2 + reclen
+        if rec_end > rec_limit:
+            break
+        pay = pos + 4
+        if leaf == LF_STRING_ID and pay + 4 <= rec_end:
+            sub_id = struct.unpack_from("<I", ipi, pay)[0]
+            txt, _ = _read_cstr_bounded(ipi, pay + 4, rec_end)
+            string_ids[ti_cur] = (sub_id, txt)
+        elif leaf == LF_SUBSTR_LIST and pay + 4 <= rec_end:
+            cnt = struct.unpack_from("<I", ipi, pay)[0]
+            if pay + 4 + cnt * 4 <= rec_end:
+                substr_lists[ti_cur] = list(struct.unpack_from(f"<{cnt}I", ipi, pay + 4))
+        elif leaf == LF_BUILDINFO and pay + 2 <= rec_end:
+            cnt = struct.unpack_from("<H", ipi, pay)[0]
+            if pay + 2 + cnt * 4 <= rec_end:
+                build_raw[ti_cur] = list(struct.unpack_from(f"<{cnt}I", ipi, pay + 2))
+        pos = rec_end
+        ti_cur += 1
+
+    if not build_raw:
+        return {}
+
+    resolved_cache: dict[int, str] = {}
+
+    def resolve_str(tid: int, depth: int = 0) -> str:
+        if tid == 0 or depth > 8:
+            return ""
+        if tid in resolved_cache:
+            return resolved_cache[tid]
+        entry = string_ids.get(tid)
+        if entry is None:
+            return ""
+        sub_id, text = entry
+        parts: list[str] = []
+        if sub_id and sub_id in substr_lists:
+            for child in substr_lists[sub_id]:
+                ch_s = resolve_str(child, depth + 1)
+                if ch_s:
+                    parts.append(ch_s)
+        if text:
+            parts.append(text)
+        out = ""
+        for part in parts:
+            if not out:
+                out = part
+            elif out.endswith((" ", "\\", "/")) or part.startswith(" "):
+                out += part
+            else:
+                out += " " + part
+        resolved_cache[tid] = out
+        return out
+
+    out_builds: dict[int, dict[str, str]] = {}
+    for bid, arg_ids in build_raw.items():
+        keys = ("cwd", "src") if len(arg_ids) == 2 else ("cwd", "cl", "src", "pdb", "cmd")
+        bdict: dict[str, str] = {}
+        for k, aid in zip(keys, arg_ids):
+            val = resolve_str(aid).strip()
+            if val:
+                bdict[k] = val
+        if bdict:
+            out_builds[bid] = bdict
+    return out_builds
+
+
+def _parse_kv_pairs(buf: bytes, start: int) -> dict[str, str]:
+    """Parse NUL-terminated `key\\0value\\0...\\0` build environment pairs (`S_COMPILE2` / `S_ENVBLOCK`)."""
+    out: dict[str, str] = {}
+    pos = start
+    n = len(buf)
+    while pos < n and buf[pos] != 0:
+        nul_k = buf.find(b"\x00", pos)
+        if nul_k < 0:
+            break
+        key = buf[pos:nul_k].decode("utf-8", errors="replace").strip()
+        pos = nul_k + 1
+        if pos > n:
+            break
+        nul_v = buf.find(b"\x00", pos)
+        if nul_v < 0:
+            break
+        val = buf[pos:nul_v].decode("utf-8", errors="replace").strip()
+        pos = nul_v + 1
+        if key:
+            out[key] = val
+    return out
+
+
+def _parse_compile_record(rectyp: int, pay: bytes) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    """Parse `S_COMPILE2`, `S_COMPILE2_ST`, `S_COMPILE3`, or `S_ENVBLOCK` payload (after rectyp).
+
+    Preserves historical and Xbox 360 / XDK compiler switches verbatim in the returned build env dict.
+    """
+    if rectyp == S_COMPILE2 and len(pay) >= 19:
+        _flags, _mach, fe_maj, fe_min, fe_bld, be_maj, be_min, be_bld = struct.unpack_from("<IHHHHHHH", pay, 0)
+        ver_str, next_p = _read_cstr(pay, 18)
+        env = _parse_kv_pairs(pay, next_p)
+        comp = {
+            "name": ver_str.strip(),
+            "frontend": (fe_maj, fe_min, fe_bld, 0),
+            "backend": (be_maj, be_min, be_bld, 0),
+        }
+        return comp, env
+    if rectyp == S_COMPILE2_ST and len(pay) >= 19:
+        _flags, _mach, fe_maj, fe_min, fe_bld, be_maj, be_min, be_bld = struct.unpack_from("<IHHHHHHH", pay, 0)
+        slen = pay[18]
+        if 19 + slen > len(pay):
+            return None, {}
+        ver_str = pay[19:19 + slen].decode("utf-8", errors="replace").strip()
+        env = _parse_kv_pairs(pay, 19 + slen)
+        comp = {
+            "name": ver_str,
+            "frontend": (fe_maj, fe_min, fe_bld, 0),
+            "backend": (be_maj, be_min, be_bld, 0),
+        }
+        return comp, env
+    if rectyp == S_COMPILE3 and len(pay) >= 23:
+        _flags, _mach, fe_maj, fe_min, fe_bld, fe_qfe, be_maj, be_min, be_bld, be_qfe = struct.unpack_from("<IHHHHHHHHH", pay, 0)
+        ver_str, _ = _read_cstr(pay, 22)
+        comp = {
+            "name": ver_str.strip(),
+            "frontend": (fe_maj, fe_min, fe_bld, fe_qfe),
+            "backend": (be_maj, be_min, be_bld, be_qfe),
+        }
+        return comp, {}
+    if rectyp == S_ENVBLOCK and len(pay) >= 2:
+        return None, _parse_kv_pairs(pay, 1)
+    return None, {}
+
+
+def _format_version(ver: tuple[int, int, int, int]) -> str:
+    maj, minor, build, qfe = ver
+    return f"{maj}.{minor:02d}.{build}.{qfe}" if qfe else f"{maj}.{minor:02d}.{build}"
+
+
+def _infer_msvc_toolchain(arch: str, compiler: dict[str, Any] | None, default_tc: str) -> str:
+    """Map an MSVC PDB `S_COMPILE2`/`S_COMPILE3` version tuple to an ODL toolchain slug."""
+    if not compiler:
+        return default_tc
+    fe = compiler.get("frontend") or (0, 0, 0, 0)
+    be = compiler.get("backend") or (0, 0, 0, 0)
+    maj, minor, _bld, _qfe = fe if fe[0] > 0 else be
+    if maj <= 0:
+        return default_tc
+    if arch == "ppc":
+        if maj == 14:
+            return "ppc/msvc-x360-14.00"
+        return "ppc/msvc-x360"
+    if arch == "x86":
+        if maj == 13:
+            return "x86/msvc-2003"
+        if maj == 14:
+            return "x86/msvc-2005"
+        if maj == 15:
+            return "x86/msvc-2008-sp1"
+        if maj == 17:
+            return "x86/msvc-17.00"
+        return "x86/msvc"
+    if arch == "x64":
+        if maj == 17:
+            return "x64/msvc-17.00"
+        if maj == 19:
+            if minor == 0:
+                return "x64/msvc-19.00"
+            if 20 <= minor <= 29:
+                return "x64/msvc-19.29"
+        return "x64/msvc"
+    return default_tc
+
+
+def _tokenize_win_cmd(cmd: str) -> list[str]:
+    """Quote-aware Windows/MSVC command-line tokenizer (treats `\\` as path separator, not escape)."""
+    toks: list[str] = []
+    cur: list[str] = []
+    in_q = False
+    for ch in cmd or "":
+        if ch == '"':
+            in_q = not in_q
+        elif ch.isspace() and not in_q:
+            if cur:
+                toks.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        toks.append("".join(cur))
+    return toks
+
+
+def _split_msvc_cmd(cmd: str) -> tuple[list[str], list[str]]:
+    """Split a PDB build command string into clean-room `(flags, defines)`.
+
+    Preserves desktop & target-specific switches verbatim (e.g. `-QVMX128`, `-callcap`, `/O2`,
+    `/fp:fast`) while filtering machine-local path switches (`/I`, `/Fo`, `/Fd`, `/Fp`, etc.).
+    """
+    toks = _tokenize_win_cmd(cmd)
+    flags: list[str] = []
+    defines: list[str] = []
+    seen_f: set[str] = set()
+    seen_d: set[str] = set()
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i].strip()
+        i += 1
+        if not tok:
+            continue
+        if tok[0] not in ("-", "/"):
+            continue
+        body = tok[1:]
+        if not body:
+            continue
+        low = body.lower()
+        # Separate `-D` / `/D` preprocessor defines
+        if body == "D":
+            if i < n:
+                dval = toks[i].strip()
+                i += 1
+                if dval and dval not in seen_d:
+                    seen_d.add(dval)
+                    defines.append(dval)
+            continue
+        if body[0] == "D" and len(body) > 1:
+            dval = body[1:]
+            if dval not in seen_d:
+                seen_d.add(dval)
+                defines.append(dval)
+            continue
+        # Skip switches that carry machine-local filesystem paths (prevent leaking build paths)
+        if low in ("i", "fi", "fu", "ai", "imsvc", "external:i"):
+            if i < n and not toks[i].startswith(("-", "/")):
+                i += 1
+            continue
+        if any(low.startswith(pfx) for pfx in _PATH_SWITCH_PREFIXES):
+            # Guard against short prefixes matching real codegen flags like `-fp:fast` vs `-Fp...`
+            if low.startswith("fp:"):
+                pass  # keep `/fp:fast`, `/fp:precise`, `/fp:strict`!
+            elif low.startswith("f") and len(body) >= 2 and body[1] in ("o", "d", "p", "a", "i", "r", "R", "e", "m", "U"):
+                continue
+            elif low.startswith(("i", "ai", "doc", "imsvc", "external:i", "showincludes")):
+                if low == "i" or body[0] == "I" or low.startswith(("ai", "doc", "imsvc", "external:i", "showincludes")):
+                    continue
+        # Drop any flag embedding an absolute drive path or UNC path
+        if ":\\" in tok or ":/" in tok or tok.startswith(("\\\\", "//")):
+            continue
+        if tok not in seen_f:
+            seen_f.add(tok)
+            flags.append(tok)
+    return flags, defines
+
+
+def _parse_section_contributions(
+    dbi: bytes,
+    start: int,
+    size: int,
+    seg_off_to_va,
+) -> tuple[list[int], list[tuple[int, int, int]]]:
+    """Parse DBI Section Contributions (`SC_VER60` 28B or `SC_VER2` 32B) into a binary-searchable
+    `(starts, entries)` index where each entry is `(va_start, va_end, mod_index)`.
+    """
+    if size < 4 or start + size > len(dbi):
+        return [], []
+    ver = struct.unpack_from("<I", dbi, start)[0]
+    if ver == SC_VER60:
+        stride = 28
+    elif ver == SC_VER2:
+        stride = 32
+    else:
+        return [], []
+    entries: list[tuple[int, int, int]] = []
+    pos = start + 4
+    end = start + size
+    while pos + stride <= end:
+        isect, _pad1, off, sz, _chars, imod = struct.unpack_from("<HHiiIH", dbi, pos)
+        pos += stride
+        if isect == 0 or sz <= 0 or imod == 0xFFFF:
+            continue
+        va_start, _sec, _is_code = seg_off_to_va(isect, off)
+        entries.append((va_start, va_start + sz, imod))
+    entries.sort(key=lambda e: (e[0], -e[1]))
+    # Deduplicate/compact exact-start overlaps while preserving first valid interval for bisect
+    starts = [e[0] for e in entries]
+    return starts, entries
+
+
+def _parse_dbi_source_files(dbi: bytes, start: int, size: int) -> list[list[str]]:
+    """Parse DBI File Info substream (module -> source/header file paths), independent of `/names`.
+
+    Sums per-module 16-bit counts directly to avoid 16-bit total overflow.
+    Clean-room port from MIT `camden-smallwood/pdb-decompiler` (`src/legacy.rs`).
+    """
+    if size < 4 or start + size > len(dbi):
+        return []
+    data = dbi[start:start + size]
+    modules = struct.unpack_from("<H", data, 0)[0]
+    counts_off = 4 + modules * 2
+    offsets_off = 4 + modules * 4
+    if offsets_off > len(data):
+        return []
+    counts = list(struct.unpack_from(f"<{modules}H", data, counts_off))
+    total_refs = sum(counts)
+    names_off = offsets_off + total_refs * 4
+    if names_off > len(data):
+        return []
+    result: list[list[str]] = []
+    cursor = offsets_off
+    for cnt in counts:
+        files: list[str] = []
+        for _ in range(cnt):
+            rel = struct.unpack_from("<I", data, cursor)[0]
+            cursor += 4
+            abs_off = names_off + rel
+            if abs_off < len(data):
+                fn, _ = _read_cstr_bounded(data, abs_off, len(data))
+                if fn:
+                    files.append(fn)
+        result.append(files)
+    return result
+
+
+def _file_stem_low(path: str) -> str:
+    base = (path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[0].lower() if "." in base else base.lower()
+
+
+def _is_source_path(path: str) -> bool:
+    low = (path or "").lower()
+    return low.endswith(_SOURCE_FILE_EXTS)
 
 
 def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
@@ -371,6 +791,9 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
 
     # Best complete definition per case-insensitive type name: name_low -> (ti, kind, size, field_ti, name)
     defs: dict[str, tuple[int, str, int, int, str]] = {}
+    # Anonymous aggregate definitions (`<unnamed-tag>`, `<unnamed-type-*>`) for inline field expansion
+    anon_by_ti: dict[int, tuple[str, int, int]] = {}
+    anon_by_name: dict[str, int] = {}
     # Best complete enum definition: name_low -> (ti, utype_ti, field_ti, name)
     enum_defs: dict[str, tuple[int, int, int, str]] = {}
 
@@ -393,11 +816,15 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
             if parsed is not None:
                 props, field_ti, sz, name = parsed
                 is_fwd = bool(props & 0x0080)
-                if not is_fwd and _is_useful_type_name(name):
-                    kind = (
-                        "union" if leaf in (LF_UNION, LF_UNION2)
-                        else ("class" if leaf in (LF_CLASS, LF_CLASS2, LF_INTERFACE, LF_INTERFACE2) else "struct")
-                    )
+                kind = (
+                    "union" if leaf in (LF_UNION, LF_UNION2)
+                    else ("class" if leaf in (LF_CLASS, LF_CLASS2, LF_INTERFACE, LF_INTERFACE2) else "struct")
+                )
+                if not is_fwd and is_anonymous_type_name(name) and field_ti:
+                    anon_by_ti[ti_cur] = (kind, sz, field_ti)
+                    if name:
+                        anon_by_name[name] = ti_cur
+                elif not is_fwd and _is_useful_type_name(name):
                     key = name.lower()
                     prev = defs.get(key)
                     if prev is None or (prev[3] == 0 and field_ti != 0) or (field_ti != 0 and sz > prev[2]):
@@ -495,10 +922,37 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
                 res = nm or f"struct_0x{ti:x}"
                 if sz > 0:
                     size_cache[ti] = sz
+                elif nm and nm.lower() in defs and defs[nm.lower()][2] > 0:
+                    size_cache[ti] = defs[nm.lower()][2]
         name_cache[ti] = res
         return res
 
-    def parse_fieldlist(root_ti: int) -> tuple[list[str], list[dict[str, Any]], int]:
+    def _resolve_anon_aggregate(ti: int) -> tuple[str, int, int] | None:
+        cur = ti
+        for _ in range(4):
+            if cur < ti_begin:
+                return None
+            if cur in anon_by_ti:
+                return anon_by_ti[cur]
+            idx = cur - ti_begin
+            if idx < 0 or idx >= n_recs:
+                return None
+            leaf = rec_leaves[idx]
+            p = rec_starts[idx]
+            end = rec_ends[idx]
+            if leaf == LF_MODIFIER and p + 6 <= end:
+                cur = struct.unpack_from("<I", tpi, p)[0]
+                continue
+            if leaf in _AGGREGATE_LEAVES:
+                parsed = _parse_aggregate_header(tpi, leaf, p, end)
+                if parsed is not None:
+                    _props, _fl, _sz, nm = parsed
+                    if nm in anon_by_name and anon_by_name[nm] in anon_by_ti:
+                        return anon_by_ti[anon_by_name[nm]]
+            return None
+        return None
+
+    def parse_fieldlist(root_ti: int, *, inline_depth: int = 0) -> tuple[list[str], list[dict[str, Any]], int]:
         bases: list[str] = []
         fields: list[tuple[int, int, dict[str, Any]]] = []
         method_count = 0
@@ -546,6 +1000,26 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
                     off, p = _read_cv_num(tpi, p + 6, end)
                     mname, p = _read_cstr_bounded(tpi, p, end)
                     mname = mname.strip()
+                    anon = _resolve_anon_aggregate(mem_ti) if inline_depth < 4 else None
+                    if anon is not None:
+                        akind, asz, afield_ti = anon
+                        _ab, afields, _am = parse_fieldlist(afield_ti, inline_depth=inline_depth + 1)
+                        if afields:
+                            disp_kind = "union" if akind == "union" else "struct"
+                            entry: dict[str, Any] = {
+                                "offset": f"0x{int(off):x}",
+                                "type": disp_kind,
+                                "name": "" if is_anonymous_type_name(mname) else mname,
+                                "size": int(asz),
+                                "inline": {
+                                    "kind": disp_kind,
+                                    "size": int(asz),
+                                    "fields": afields,
+                                },
+                            }
+                            fields.append((int(off), order, entry))
+                            order += 1
+                            continue
                     if mname:
                         mtype = resolve_type(mem_ti)
                         fields.append((int(off), order, {"offset": f"0x{int(off):x}", "type": mtype, "name": mname}))
@@ -689,34 +1163,99 @@ def read_pdb_symbols(
             # Fallback when no PE section headers exist in PDB
             return base_va + (seg << 16) + off, f"seg{seg}", (seg == 1)
 
-        # Parse Module Info substream -> .obj compilands + per-module S_GPROC32/S_LPROC32 (exact sizes & units!)
-        fn_by_va: dict[int, dict[str, Any]] = {}
-        glob_by_va: dict[int, dict[str, Any]] = {}
-        units_map: dict[str, dict[str, Any]] = {}
+        # Pre-IPI safety: check Stream 1 feature signatures before touching Stream 4 as IPI
+        pdb_has_ipi = has_ipi_stream(msf)
+        ipi_builds = _read_ipi_build_infos(msf) if pdb_has_ipi else {}
 
+        # DBI Section Contributions -> VA-to-owning-module lookup (global ownership + ICF `kept_by`)
+        sc_starts, sc_entries = _parse_section_contributions(dbi, 64 + mod_info_sz, sec_con_sz, seg_off_to_va)
+
+        def owner_mod_of(va: int) -> int | None:
+            if not sc_starts:
+                return None
+            idx = bisect.bisect_right(sc_starts, va) - 1
+            if idx >= 0 and va < sc_entries[idx][1]:
+                return sc_entries[idx][2]
+            return None
+
+        # DBI File Info substream (module -> source/header list, independent of `/names`)
+        dbi_src_off = 64 + mod_info_sz + sec_con_sz + sec_map_sz
+        dbi_mod_files = _parse_dbi_source_files(dbi, dbi_src_off, src_info_sz)
+
+        # Pass 1: parse all Module Info headers in exact DBI link order
+        mod_descriptors: list[dict[str, Any]] = []
+        units_map: dict[str, dict[str, Any]] = {}
         pos = 64
         mod_end = min(len(dbi), 64 + mod_info_sz)
         while pos + 64 <= mod_end:
+            mod_idx = len(mod_descriptors)
             mod_sym_stream = struct.unpack_from("<H", dbi, pos + 34)[0]
             sym_byte_size = struct.unpack_from("<I", dbi, pos + 36)[0]
             mod_name, next_p = _read_cstr(dbi, pos + 64)
             obj_name, next_p = _read_cstr(dbi, next_p)
             pos = _align4(next_p)
 
-            unit_short = _short_unit_name(mod_name) or _short_unit_name(obj_name) or "unknown.obj"
+            unit_short = _short_unit_name(mod_name) or _short_unit_name(obj_name) or f"module_{mod_idx}.obj"
+            lib_short = _short_unit_name(obj_name) or unit_short
+            mod_descriptors.append({
+                "index": mod_idx,
+                "unit": unit_short,
+                "module": lib_short,
+                "mod_name": mod_name,
+                "obj_name": obj_name,
+                "sym_stream": mod_sym_stream,
+                "sym_bytes": sym_byte_size,
+            })
             if unit_short not in units_map:
                 units_map[unit_short] = {
                     "unit": unit_short,
-                    "module": _short_unit_name(obj_name) or unit_short,
+                    "module": lib_short,
                     "source_file": mod_name if mod_name else "",
+                    "toolchain": def_tc,
+                    "compiler": "",
+                    "flags": [],
+                    "defines": [],
+                    "link_index": mod_idx,
                     "function_count": 0,
                 }
 
-            if include_module_procs and mod_sym_stream != 0xFFFF and sym_byte_size > 4:
+        def unit_for_mod(mod_idx: int | None) -> str:
+            if mod_idx is not None and 0 <= mod_idx < len(mod_descriptors):
+                return mod_descriptors[mod_idx]["unit"]
+            return ""
+
+        # Pass 2: walk each module's symbol stream for compiler/build env, S_GPROC32/S_LPROC32, and local data
+        fn_by_va: dict[int, dict[str, Any]] = {}
+        glob_by_va: dict[int, dict[str, Any]] = {}
+        tc_votes: collections.Counter[str] = collections.Counter()
+
+        for desc in mod_descriptors:
+            mod_idx = desc["index"]
+            unit_short = desc["unit"]
+            mod_sym_stream = desc["sym_stream"]
+            sym_byte_size = desc["sym_bytes"]
+            u_entry = units_map[unit_short]
+
+            comp_info: dict[str, Any] | None = None
+            build_env: dict[str, str] = {}
+
+            if mod_sym_stream != 0xFFFF and sym_byte_size > 4:
                 mraw = msf.read_stream(mod_sym_stream, max_bytes=sym_byte_size)
                 if len(mraw) > 4:
                     for rectyp, pay in _iter_cv_records(mraw, start=4, limit=sym_byte_size):
-                        if rectyp in _PROC_RECTYPS and len(pay) >= 36:
+                        if rectyp in _COMPILE_RECTYPS:
+                            c_rec, env_rec = _parse_compile_record(rectyp, pay)
+                            if c_rec and comp_info is None:
+                                comp_info = c_rec
+                            for k, v in env_rec.items():
+                                if v:
+                                    build_env.setdefault(k, v)
+                        elif rectyp == S_BUILDINFO and len(pay) >= 4 and ipi_builds:
+                            bid = struct.unpack_from("<I", pay, 0)[0]
+                            for k, v in (ipi_builds.get(bid) or {}).items():
+                                if v:
+                                    build_env.setdefault(k, v)
+                        elif include_module_procs and rectyp in _PROC_RECTYPS and len(pay) >= 36:
                             # pParent(4), pEnd(4), pNext(4), len(4), dbgStart(4), dbgEnd(4), type(4), off(4), seg(2), flags(1), name...
                             code_len = struct.unpack_from("<I", pay, 12)[0]
                             off_val, seg_val = struct.unpack_from("<IH", pay, 28)
@@ -725,31 +1264,72 @@ def read_pdb_symbols(
                             if not nm or seg_val == 0:
                                 continue
                             va, sec_name, _is_code = seg_off_to_va(seg_val, off_val)
+                            owner_idx = owner_mod_of(va)
+                            is_owner = (owner_idx is None or owner_idx == mod_idx)
+                            kept_by = unit_for_mod(owner_idx) if (owner_idx is not None and owner_idx != mod_idx) else ""
                             prev = fn_by_va.get(va)
-                            if prev is None or (not prev["size"] and code_len):
+                            take = False
+                            if prev is None:
+                                take = True
+                            elif is_owner and not prev.get("_is_owner", True):
+                                # True section-contribution owner always beats an ICF/COMDAT-folded duplicate
+                                take = True
+                            elif is_owner == prev.get("_is_owner", True) and not prev["size"] and code_len:
+                                take = True
+                            if take:
                                 fn_by_va[va] = {
                                     "va": va,
                                     "size": int(code_len),
                                     "raw_name": nm,
-                                    "unit": unit_short,
+                                    "unit": unit_short if is_owner else (kept_by or unit_short),
                                     "section": sec_name,
                                     "is_global": rectyp in (S_GPROC32, S_GPROC32_ID),
+                                    "kept_by": kept_by,
+                                    "_is_owner": is_owner,
                                 }
-                                if prev is None:
-                                    units_map[unit_short]["function_count"] += 1
-                        elif rectyp in _DATA_RECTYPS and len(pay) >= 11:
+                        elif include_module_procs and rectyp in _DATA_RECTYPS and len(pay) >= 11:
                             off_val, seg_val = struct.unpack_from("<IH", pay, 4)
                             nm, _ = _read_cstr(pay, 10)
                             nm = nm.strip()
                             if nm and seg_val > 0:
                                 va, sec_name, is_code = seg_off_to_va(seg_val, off_val)
                                 if not is_code and va not in glob_by_va:
+                                    owner_u = unit_for_mod(owner_mod_of(va)) or unit_short
                                     glob_by_va[va] = {
                                         "va": va,
                                         "raw_name": nm,
                                         "section": sec_name,
-                                        "unit": unit_short,
+                                        "unit": owner_u,
                                     }
+
+            # Apply discovered per-unit compiler version, toolchain, flags, defines, and real source file
+            if comp_info:
+                u_tc = _infer_msvc_toolchain(arch, comp_info, def_tc)
+                if u_entry["toolchain"] == def_tc:
+                    u_entry["toolchain"] = u_tc
+                if u_tc != def_tc:
+                    tc_votes[u_tc] += 1
+                fe_s = _format_version(comp_info["frontend"])
+                cname = comp_info.get("name") or ""
+                if not u_entry["compiler"]:
+                    u_entry["compiler"] = f"{fe_s} ({cname})" if cname else fe_s
+            cmd_str = build_env.get("cmd") or ""
+            if cmd_str and not u_entry["flags"] and not u_entry["defines"]:
+                u_flags, u_defs = _split_msvc_cmd(cmd_str)
+                u_entry["flags"] = u_flags
+                u_entry["defines"] = u_defs
+            src_cand = (build_env.get("src") or "").strip()
+            if src_cand:
+                u_entry["source_file"] = src_cand
+            elif mod_idx < len(dbi_mod_files) and dbi_mod_files[mod_idx]:
+                # Fallback to DBI source-file list (pre-IPI / XDK PDBs without S_ENVBLOCK `src`)
+                srcs = [f for f in dbi_mod_files[mod_idx] if _is_source_path(f)]
+                obj_stem = _file_stem_low(desc["mod_name"] or unit_short)
+                named = [f for f in srcs if _file_stem_low(f) == obj_stem]
+                if len(named) == 1:
+                    u_entry["source_file"] = named[0]
+                elif not named and len(srcs) == 1:
+                    u_entry["source_file"] = srcs[0]
 
         # Parse Global Symbol Record Stream (S_PUB32 + S_GDATA32/S_LDATA32) to fill any public functions/globals
         if sym_rec_stream != 0xFFFF and sym_rec_stream < len(msf.stream_sizes):
@@ -762,6 +1342,7 @@ def read_pdb_symbols(
                     if not nm or seg_val == 0:
                         continue
                     va, sec_name, is_code = seg_off_to_va(seg_val, off_val)
+                    owner_u = unit_for_mod(owner_mod_of(va))
                     is_fn = bool(pub_flags & 0x00000002) or bool(pub_flags & 0x00000001) or is_code
                     if is_fn:
                         if va not in fn_by_va:
@@ -769,9 +1350,10 @@ def read_pdb_symbols(
                                 "va": va,
                                 "size": 0,
                                 "raw_name": nm,
-                                "unit": sec_name or "public",
+                                "unit": owner_u or sec_name or "public",
                                 "section": sec_name,
                                 "is_global": True,
+                                "kept_by": "",
                             }
                         elif not fn_by_va[va]["raw_name"].startswith("?") and nm.startswith("?"):
                             # Keep decorated name as extra metadata when module proc gave plain name
@@ -781,7 +1363,7 @@ def read_pdb_symbols(
                             "va": va,
                             "raw_name": nm,
                             "section": sec_name,
-                            "unit": sec_name or "public",
+                            "unit": owner_u or sec_name or "public",
                         }
                 elif rectyp in _DATA_RECTYPS and len(pay) >= 11:
                     off_val, seg_val = struct.unpack_from("<IH", pay, 4)
@@ -790,27 +1372,46 @@ def read_pdb_symbols(
                     if nm and seg_val > 0:
                         va, sec_name, is_code = seg_off_to_va(seg_val, off_val)
                         if not is_code and va not in glob_by_va:
+                            owner_u = unit_for_mod(owner_mod_of(va))
                             glob_by_va[va] = {
                                 "va": va,
                                 "raw_name": nm,
                                 "section": sec_name,
-                                "unit": sec_name or "data",
+                                "unit": owner_u or sec_name or "data",
                             }
+
+        # Recompute exact per-unit function counts & attach per-unit toolchain to functions
+        for fn in fn_by_va.values():
+            fn.pop("_is_owner", None)
+            u_obj = units_map.get(fn["unit"])
+            if u_obj is not None:
+                u_obj["function_count"] += 1
+                fn["toolchain"] = u_obj["toolchain"]
+            else:
+                fn["toolchain"] = def_tc
+
+        dominant_tc = tc_votes.most_common(1)[0][0] if tc_votes else def_tc
 
         types_list: list[dict[str, Any]] = []
         if include_types:
             ptr_sz = 8 if arch in ("x64", "arm64") else 4
             types_list = read_pdb_types(msf, ptr_size=ptr_sz)
 
+        units_ordered = [
+            u for u in sorted(units_map.values(), key=lambda x: x["link_index"])
+            if u["function_count"] > 0 or u["flags"] or u["defines"]
+        ]
+
         return {
             "path": str(pdb_path),
             "machine": machine,
             "arch": arch,
-            "default_toolchain": def_tc,
+            "default_toolchain": dominant_tc,
+            "has_ipi": pdb_has_ipi,
             "image_base": base_va,
             "sections": sections,
             "functions": sorted(fn_by_va.values(), key=lambda r: r["va"]),
             "globals": sorted(glob_by_va.values(), key=lambda r: r["va"]),
-            "units": [u for u in sorted(units_map.values(), key=lambda x: x["unit"]) if u["function_count"] > 0],
+            "units": units_ordered,
             "types": types_list,
         }

@@ -1502,7 +1502,8 @@ def import_pdb(
         include_module_procs=include_module_procs,
         include_types=include_types,
     )
-    tc = (toolchain or "").strip() or parsed["default_toolchain"]
+    tc_override = (toolchain or "").strip()
+    tc = tc_override or parsed["default_toolchain"]
     pad_w = 16 if parsed["image_base"] > 0xFFFFFFFF else 8
 
     fns_out: list[dict[str, Any]] = []
@@ -1519,6 +1520,7 @@ def import_pdb(
         else:
             clean_name = raw_nm
             cls = raw_nm.rsplit("::", 1)[0] if "::" in raw_nm else ""
+        fn_tc = tc_override or fn.get("toolchain") or tc
         fns_out.append({
             "target_ref": va_hex,
             "address": va_hex,
@@ -1527,7 +1529,7 @@ def import_pdb(
             "decorated": dec_hint,
             "unit": fn["unit"],
             "module": fn["section"] or p.stem,
-            "toolchain": tc,
+            "toolchain": fn_tc,
             "class_name": cls,
             "tier": "high",
             "source": f"pdb:{p.name}",
@@ -1558,9 +1560,9 @@ def import_pdb(
             "unit": u["unit"],
             "module": u["module"],
             "source_file": u["source_file"],
-            "toolchain": tc,
-            "flags": [],
-            "defines": [],
+            "toolchain": tc_override or u.get("toolchain") or tc,
+            "flags": u.get("flags") or [],
+            "defines": u.get("defines") or [],
             "function_count": u["function_count"],
         }
         for u in parsed["units"]
