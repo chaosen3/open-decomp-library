@@ -2,6 +2,16 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.8] — 2026-12-23
+
+`sse-operand-swap` precision: an operand swap, not a register rename.
+
+### Diff & Probe Analysis
+- `sse-operand-swap` no longer fires on a plain register rename (`addps xmm0, xmm3` against `addps xmm0, xmm5`). A paired commutative SSE row now counts only when its operands are the same in another order, or when the result register of one side is the source of the other (`_sse_row_swap` / `sseRowSwap`).
+- A crossed copy before the operation (`movaps xmm0, xmm1; andps xmm0, xmm9` against `movaps xmm0, xmm9; andps xmm0, xmm1`) is now also found in diffs longer than 200 rows, by a row-local check (`_pair_copy_comm_swaps` / `pairCopyCommSwaps`), and reports `operand-order`.
+- New: two values that trade registers and then meet in an unchanged commutative operation are reported as `operand-order` (`_traded_reg_swaps` / `tradedRegSwaps`). The differing rows before the operation must become the other side's rows when the two registers are exchanged.
+- Tests: `tests/test_sse_swap_precision.py`, nine invented listings, Python and browser `search.js` compared set for set.
+
 ## [0.5.7] — 2026-12-23
 
 Destructive 2-operand copy+commutative-op swap detection (`L0272`) and CLI polish.

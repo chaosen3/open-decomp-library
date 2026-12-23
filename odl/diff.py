@@ -431,7 +431,7 @@ def _copy_comm_swaps(a_stream: list[str], b_stream: list[str], pack: isam.IsaPac
             mw = _WRITE_FIRST_REG.match(r)
             if mw:
                 op, dst = mw.group(1), mw.group(2)
-                if op not in ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd") and reg_full.match(dst):
+                if op not in _NO_WRITE and reg_full.match(dst):
                     last_copy = {k: v for k, v in last_copy.items() if k != dst and v != dst}
         return found
 
@@ -440,6 +440,91 @@ def _copy_comm_swaps(a_stream: list[str], b_stream: list[str], pack: isam.IsaPac
     only_a = sa - sb
     only_b = sb - sa
     return [op for (op, dst, a, b) in only_a if (op, dst, b, a) in only_b]
+
+
+def _pair_copy_comm_swaps(pairs: list[tuple[str, str]], pack: isam.IsaPack) -> list[str]:
+    """Row-local form of `_copy_comm_swaps` for diffs too long for the whole-stream scan.
+
+    A differing `op D, X | op D, Y` row is a swap only when one of the three differing rows before it is the
+    copy into D with the sources crossed (`mov D, Y | mov D, X`). Returns the swapped commutative mnemonics.
+    """
+    reg_full = re.compile(f"^(?:{pack.asm.registers.pattern})$", re.I)
+    found: list[str] = []
+    for k, (l, r) in enumerate(pairs):
+        ml, mr = _TWO_OP_REG.match(l), _TWO_OP_REG.match(r)
+        if not (ml and mr and _COMMUTATIVE.match(l)) or ml.group(1) != mr.group(1):
+            continue
+        dst, ls, rs = ml.group(2), ml.group(3), mr.group(3)
+        if dst != mr.group(2) or ls == rs or not all(reg_full.match(x) for x in (dst, ls, rs)):
+            continue
+        for pl, pr in reversed(pairs[max(0, k - 3):k]):
+            cl, cr = _REG_COPY.match(pl), _REG_COPY.match(pr)
+            if cl and cr and cl.group(1) == cr.group(1) == dst:
+                if cl.group(2) == rs and cr.group(2) == ls:
+                    found.append(ml.group(1))
+                break
+    return found
+
+
+_NO_WRITE = ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd")
+
+
+def _traded_reg_swaps(rows: list, pack: isam.IsaPack) -> list[str]:
+    """Detect two values that trade registers and then meet in an unchanged commutative `op A, B`.
+
+    `movaps xmm0, [x]; movaps xmm2, [y]; addps xmm2, xmm0` vs `movaps xmm2, [x]; movaps xmm0, [y]; addps xmm2, xmm0`:
+    the addps row is identical, but its operands are swapped. The differing rows before it (back to twelve rows,
+    or to a row on both sides that rewrites A or B) must become the other side's rows when A and B are exchanged.
+    Returns the commutative mnemonics found.
+    """
+    reg_full = re.compile(f"^(?:{pack.asm.registers.pattern})$", re.I)
+    seq = [
+        (canon(l, pack) if l is not None else None, canon(r, pack) if r is not None else None,
+         l is not None and r is not None and _cmp_key(l, pack) == _cmp_key(r, pack))
+        for _o, l, r in rows
+    ]
+    found: list[str] = []
+    for k, (cl, _cr, same) in enumerate(seq):
+        m = _TWO_OP_REG.match(cl) if same and cl else None
+        if not m or not _COMMUTATIVE.match(cl):
+            continue
+        a, b = m.group(2), m.group(3)
+        if a == b or not (reg_full.match(a) and reg_full.match(b)):
+            continue
+        trade = re.compile(rf"\b(?:{re.escape(a)}|{re.escape(b)})\b")
+        swap = lambda x: trade.sub(lambda t: b if t.group(0) == a else a, x)
+        left: list[str] = []
+        right: list[str] = []
+        for pl, pr, psame in reversed(seq[max(0, k - 12):k]):
+            if psame:
+                w = _WRITE_FIRST_REG.match(pl or "")
+                if w and w.group(2) in (a, b) and w.group(1) not in _NO_WRITE:
+                    break
+                continue
+            if pl:
+                left.append(pl)
+            if pr:
+                right.append(pr)
+        if any(swap(x) != x for x in left) and sorted(swap(x) for x in left) == sorted(right):
+            found.append(m.group(1))
+    return found
+
+
+def _sse_row_swap(l: str, r: str, pack: isam.IsaPack) -> bool:
+    """True when a paired commutative SSE row differs by an operand swap, not by a register rename.
+
+    Either the same operands in another order, or the result register of one side is the source of the other
+    (`addps xmm1, xmm2` / `addps xmm2, xmm5`). `addps xmm0, xmm3` / `addps xmm0, xmm5` is a rename: a swap behind
+    the same result register shows in the copy before it, which `_copy_comm_swaps` reads.
+    """
+    if l == r or not _SSE_COMM.match(l) or l.split(" ")[0] != r.split(" ")[0]:
+        return False
+    if _operand_swap(l, r):
+        return True
+    ml, mr = _TWO_OP_REG.match(l), _TWO_OP_REG.match(r)
+    if not (ml and mr) or _norm_regs(l, pack) != _norm_regs(r, pack):
+        return False
+    return ml.group(2) == mr.group(3) or ml.group(3) == mr.group(2)
 
 
 def _operand_swap(l: str, r: str) -> bool:
@@ -740,11 +825,7 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     gn = [r.split(" ", 1)[0] for r in new if _SIMD_X.match(r)]
     kinds = set(go) ^ set(gn)
     add_pat("simd-move", sum(go.count(k) + gn.count(k) for k in kinds), "different SSE move instructions are used")
-    sse_sw = sum(
-        1 for l, r in pairs
-        if l != r and _SSE_COMM.match(l) and l.split(" ")[0] == r.split(" ")[0]
-        and (_operand_swap(l, r) or _norm_regs(l, pack) == _norm_regs(r, pack))
-    )
+    sse_sw = sum(1 for l, r in pairs if _sse_row_swap(l, r, pack))
     # Also detect memory-folded commutative SSE swaps:
     # e.g. `movaps xmm0, [m]; mulps xmm0, xmm1` vs `mulps xmm1, [m]`
     _is_mem_op = lambda r: ("[" in r or " ptr " in r)
@@ -770,7 +851,7 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
             sse_sw += moved_sse
     copy_swaps = ctx.get("copy_comm_swaps") or []
     sse_sw += sum(1 for op in copy_swaps if _SSE_COMM.match(op))
-    add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped, permuted, or memory-folded operands")
+    add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or memory-folded operands")
     lo, ln = cnt(orig, lambda r: r.startswith("lea ")), cnt(new, lambda r: r.startswith("lea "))
     ao, an = cnt(orig, _ARITH_X.match), cnt(new, _ARITH_X.match)
     if (lo < ln and ao > an) or (ln < lo and an > ao):
@@ -1085,7 +1166,9 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
     )
     full_o = [canon(l, pack) for _o, l, _r in rows if l is not None] if rows else orig
     full_n = [canon(r, pack) for _o, _l, r in rows if r is not None] if rows else new
-    copy_swaps = _copy_comm_swaps(full_o, full_n, pack) if (len(full_o) <= 200 and len(full_n) <= 200) else []
+    copy_swaps = (_copy_comm_swaps(full_o, full_n, pack) if (len(full_o) <= 200 and len(full_n) <= 200)
+                  else _pair_copy_comm_swaps(pairs, pack))
+    traded = _traded_reg_swaps(rows, pack) if rows else []
     oswaps = sum(1 for l, r in pairs if _operand_swap(l, r))
     if not oswaps and len(orig) <= 50 and len(new) <= 50:
         orig_set, new_set = set(orig), set(new)
@@ -1100,6 +1183,13 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
             "a 2-operand destructive copy+commutative-op sequence swaps its two input registers",
             2 * len(copy_swaps) + 1,
         )
+    elif traded:
+        add_sym(
+            "operand-order",
+            "two values trade registers before an unchanged commutative operation, so its operands are swapped",
+            2 * len(traded) + 1,
+        )
+    copy_swaps = copy_swaps + traded
     if rswaps > oswaps:
         add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * (rswaps - oswaps))
     elif rswaps and not oswaps:
