@@ -167,5 +167,47 @@ class StoreEpistemicTests(unittest.TestCase):
         self.assertGreaterEqual(len(fts), 2)
 
 
+class TagGuessingTests(unittest.TestCase):
+    """Tags are guessed from the words of a claim only when it has no compiler probe."""
+
+    WORDS = {
+        "title": "Passing a call result inline loads the vftable store order before the tail call",
+        "body": "The callee-saved push order changes and the vtable store moves; compare the call target.",
+        "fix": "Store the result in a local first.",
+    }
+
+    def setUp(self):
+        self.conn = store.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.profile = profiles.load_profile("commons")
+        store.init_db(self.conn, self.profile)
+        mid = store.ensure_member(self.conn, "author", trusted=True)
+        self.actor = store.Actor(member_id=mid["id"], login="author", is_admin=False, model="m", harness="h")
+
+    def _post(self, **kw):
+        data = {**self.WORDS, "isa": "x64-msvc", "sections": ["x64/msvc-17.00"], **kw}
+        return store.post_claim(self.conn, self.profile, self.actor, data)
+
+    def _probe(self):
+        return {
+            "mode": "synthetic", "toolchain": "x64/msvc-17.00", "symbol": "probe_fn", "flags": "/O2",
+            "source_a": "int probe_fn(int a) { return a + 1; }\n", "source_b": "int probe_fn(int a) { return a + 2; }\n",
+            "expect": {"asm_differs": True},
+        }
+
+    def test_words_alone_are_still_read(self):
+        c = self._post(kind="inferred")
+        self.assertTrue(c["symptoms"])
+        self.assertTrue(c["patterns"])
+
+    def test_a_probe_keeps_the_tags_it_came_with(self):
+        for sent in ({"symptoms": ["load-order"], "patterns": []}, {"symptoms": [], "patterns": ["imm-diff"]},
+                     {"symptoms": [], "patterns": []}, {}):
+            with self.subTest(sent=sent):
+                c = self._post(kind="measured", probe=self._probe(), title=f"{self.WORDS['title']} {len(str(sent))}", **sent)
+                self.assertEqual(c["symptoms"], sent.get("symptoms", []))
+                self.assertEqual(c["patterns"], sent.get("patterns", []))
+
+
 if __name__ == "__main__":
     unittest.main()

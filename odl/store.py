@@ -1011,15 +1011,16 @@ def post_claim(conn: sqlite3.Connection, profile: profm.ProjectProfile, actor: A
             if ts not in tags:
                 tags.append(ts)
 
-    # Infer symptoms/patterns when omitted (never silently overwriting author's choices)
-    eff_syms = syms or list(isam.infer_symptom_scores(pack, title, tags, body, fix))
-    eff_pats = pats or list(isam.infer_pattern_scores(pack, title, tags, body, fix))
-
     probe_obj = None
     if kind == "measured":
         probe_obj = _validate_probe_payload(data.get("probe"))
     elif data.get("probe"):
         probe_obj = _validate_probe_payload(data.get("probe"))
+
+    # A claim with a compiler probe keeps the tags it was sent with, also when there are none: they come from the
+    # compiled code. Only a claim made of words alone has its tags guessed from the words, and only where left out.
+    eff_syms = syms if syms or probe_obj else list(isam.infer_symptom_scores(pack, title, tags, body, fix))
+    eff_pats = pats if pats or probe_obj else list(isam.infer_pattern_scores(pack, title, tags, body, fix))
 
     sections = [str(s).strip().lower() for s in (data.get("sections") or []) if str(s).strip()]
     if not sections and isinstance(probe_obj, dict) and probe_obj.get("toolchain"):

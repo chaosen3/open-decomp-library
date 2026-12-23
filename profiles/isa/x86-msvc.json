@@ -151,7 +151,7 @@
     "branch_uncond": "^jmp\\b",
     "call_ops": "^call\\b",
     "ret_ops": "^ret(?:n)?\\b",
-    "const_load": "(?:__real@|dword ptr \\[0x|qword ptr \\[0x|\\bdat_[0-9a-f]+|xmm|fld\\s+(?:dword|qword))",
+    "const_load": "(?:__real@|__xmm@|(?:dword|qword|xmmword) ptr (?:ds:)?\\[?0x|\\bdat_[0-9a-f]+)",
     "stack_slot": "\\[(esp|ebp)\\s*([+-])\\s*(0x[0-9a-f]+|\\d+)\\]",
     "extra_detectors": [
       "calling-conv-x86",

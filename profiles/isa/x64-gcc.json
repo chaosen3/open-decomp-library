@@ -77,7 +77,7 @@
     "branch_uncond": "^jmp\\b",
     "call_ops": "^call\\b",
     "ret_ops": "^ret(?:q)?\\b",
-    "const_load": "(?:\\[rip|\\b\\.lc\\d+|xmm)",
+    "const_load": "(?:\\[rip|\\.lc\\d+)",
     "stack_slot": "\\[(rsp|rbp)\\s*([+-])\\s*(0x[0-9a-f]+|\\d+)\\]",
     "extra_detectors": [
       "rbp-frame",

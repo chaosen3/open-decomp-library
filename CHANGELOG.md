@@ -2,6 +2,18 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.10] — 2026-12-23
+
+Tag fixes found while moving the first f4decomp library claims into ODL.
+
+### Diff & Probe Analysis
+- `tail-call` no longer counts a jump to a label inside the function (`jmp short $LN9@probe_fn`, `.L3`, `loc_...`) as a tail jump.
+- `constant-load` needs a constant: a `__real@` / `__xmm@` literal, a rip-relative or absolute address, or a `.LC` label. It used to fire on any row with an `xmm` register, and on any `fld` from memory on x86.
+- `tests/test_tag_precision.py`: five more invented listings, Python and browser `search.js` compared set for set.
+
+### Server
+- `post_claim` no longer guesses symptom and pattern tags from the words of a claim that comes with a compiler probe. An empty list from `odl prove` used to be filled in from the title and text, which put tags on claims whose compiled code did not show them. Claims without a probe are still tagged from their words where tags are left out.
+
 ## [0.5.9] — 2026-12-23
 
 PDB reader & C++ header generator upgrades (clean-room stdlib Python ports of MIT algorithms from `camden-smallwood/pdb-decompiler`), plus symptom-tag precision, browser/CLI parity, and `odl prove --add-tags`/`--drop-tags`.

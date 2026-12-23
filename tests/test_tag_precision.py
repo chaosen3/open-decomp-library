@@ -151,6 +151,44 @@ CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
            mov dword ptr [rcx+rdi*4], esi
            mov eax, edi
            ret 0"""), {"register-swap"}, {"load-order"}),
+    "jump_to_a_label_is_not_a_tail_call": ("x64-msvc", _ab(
+        """test ecx, ecx
+           je short $LN8@probe_fn
+           mov rbx, qword ptr [rax]
+           jmp short $LN9@probe_fn
+           mov rbx, rdi
+           call ?sink@@YAXPEAX@Z
+           ret 0""",
+        """test ecx, ecx
+           je short $LN13@probe_fn
+           mov rbx, qword ptr [rax]
+           call ?sink@@YAXPEAX@Z
+           ret 0"""), {"branch-layout"}, {"tail-call"}),
+    "jump_out_of_the_function_is_a_tail_call": ("x64-msvc", _ab(
+        """sub rsp, 40
+           call ?sink@@YAXPEAX@Z
+           add rsp, 40
+           ret 0""",
+        """jmp ?sink@@YAXPEAX@Z"""), {"tail-call"}, set()),
+    "float_copy_has_no_constant": ("x64-msvc", _ab(
+        """movss xmm0, dword ptr [rdx]
+           movss dword ptr [rcx], xmm0
+           ret 0""",
+        """mov eax, dword ptr [rdx]
+           mov dword ptr [rcx], eax
+           ret 0"""), set(), {"constant-load"}),
+    "literal_against_a_named_float": ("x64-msvc", _ab(
+        """movss xmm0, dword ptr [rcx]
+           mulss xmm0, dword ptr __real@41700000
+           ret 0""",
+        """movss xmm0, dword ptr ?scale@@3MB
+           mulss xmm0, dword ptr [rcx]
+           ret 0"""), {"constant-load"}, set()),
+    "sign_mask_on_one_side": ("x64-msvc", _ab(
+        """xorps xmm0, xmmword ptr __xmm@80000000800000008000000080000000
+           ret 0""",
+        """xorps xmm0, xmm1
+           ret 0"""), {"constant-load"}, set()),
     "one_way_rename_is_not_a_trade": ("x64-msvc", _ab(
         """mov rdi, rcx
            call ?next@@yahxz

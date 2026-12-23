@@ -185,6 +185,10 @@
     return t;
   }
 
+  // Keep in step with _LOCAL_LABEL / _LABEL_JMP in odl/diff.py: a jump inside the function, not a tail jump
+  var RE_LOCAL_LABEL = /^(?:short\s+\S+|\$l\w*(?:@\S*)?|\.l\w+|(?:loc|locret|lab)_[0-9a-f]+)$/;
+  var LABEL_JMP = "jmp $label";
+
   function canon(row, pack) {
     if (row == null) return null;
     var t = row.replace(/\[rip[^\]]*\]/g, "[rip]");
@@ -198,7 +202,7 @@
         if (pack.asm.regFull.test(op) || /\[(?!rip)/.test(op) || (m[1] === "jmp" && /^[+-]?0x[0-9a-f]+$/.test(op))) {
           return t;
         }
-        return m[1];
+        return (m[1] === "jmp" && RE_LOCAL_LABEL.test(op)) ? LABEL_JMP : m[1];
       }
     } else if (pack.arch === "ppc") {
       if (/^bl\s+\S+$/.test(t)) return "bl";
@@ -817,13 +821,14 @@
     // 5. Tail-call
     var tail = false;
     if (orig.length && new_.length) {
-      var jo = orig.filter(function (r) { return pack.asm.branchUncond.test(r) && !RE_REL_X86.test(r); });
-      var jn = new_.filter(function (r) { return pack.asm.branchUncond.test(r) && !RE_REL_X86.test(r); });
+      var ends = function (r) { return pack.asm.branchUncond.test(r) && r !== LABEL_JMP; };
+      var leaves = function (r) { return ends(r) && !RE_REL_X86.test(r); };
+      var jo = orig.filter(leaves), jn = new_.filter(leaves);
       var hco = orig.some(function (r) { return pack.asm.callOps.test(r); });
       var hcn = new_.some(function (r) { return pack.asm.callOps.test(r); });
       var hro = orig.slice(-3).some(function (r) { return pack.asm.retOps.test(r); });
       var hrn = new_.slice(-3).some(function (r) { return pack.asm.retOps.test(r); });
-      var leg = (pack.asm.branchUncond.test(orig[orig.length - 1]) && hcn && hrn) || (pack.asm.branchUncond.test(new_[new_.length - 1]) && hco && hro);
+      var leg = (ends(orig[orig.length - 1]) && hcn && hrn) || (ends(new_[new_.length - 1]) && hco && hro);
       if (leg || (jo.length !== jn.length && ((jo.length && hcn) || (jn.length && hco)))) {
         tail = true;
         addSym("tail-call", (jo.length && jn.length && !leg) ? "the number of tail jumps differs" : "one side tail-calls (jump) while the other emits call + return", 2);

@@ -85,6 +85,8 @@ def _clean_instr(text: str | None) -> str | None:
 
 
 # A global's decorated name in a compiler listing (`?total@@3HA`); a file-static one is listed as plain `total`.
+_LOCAL_LABEL = re.compile(r"^(?:short\s+\S+|\$l\w*(?:@\S*)?|\.l\w+|(?:loc|locret|lab)_[0-9a-f]+)$")
+_LABEL_JMP = "jmp $label"  # canonical form of a jump inside the function; a bare `jmp` leaves it
 _GLOBAL_NAME = re.compile(r"\?(\w+)@@3[\w@]*")
 
 
@@ -107,7 +109,7 @@ def canon(row: str | None, pack: isam.IsaPack) -> str | None:
                 m.group(1) == "jmp" and re.match(r"^[+-]?0x[0-9a-f]+$", op)
             ):
                 return t
-            return m.group(1)
+            return _LABEL_JMP if m.group(1) == "jmp" and _LOCAL_LABEL.match(op) else m.group(1)
     elif pack.arch == "ppc":
         if re.match(r"^bl\s+[^\s]+$", t):
             return "bl"
@@ -1333,14 +1335,16 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
     # 5. Tail-call detection
     tail = False
     if orig and new:
-        jo = [r for r in orig if pack.asm.branch_uncond.match(r) and not _REL_X86.match(r)]
-        jn = [r for r in new if pack.asm.branch_uncond.match(r) and not _REL_X86.match(r)]
+        leaves = lambda r: pack.asm.branch_uncond.match(r) and not _REL_X86.match(r) and r != _LABEL_JMP
+        jo = [r for r in orig if leaves(r)]
+        jn = [r for r in new if leaves(r)]
         has_co = any(pack.asm.call_ops.match(r) for r in orig)
         has_cn = any(pack.asm.call_ops.match(r) for r in new)
         has_ro = any(pack.asm.ret_ops.match(r) for r in orig[-3:])
         has_rn = any(pack.asm.ret_ops.match(r) for r in new[-3:])
-        legacy = (pack.asm.branch_uncond.match(orig[-1]) and has_cn and has_rn) or (
-            pack.asm.branch_uncond.match(new[-1]) and has_co and has_ro
+        ends = lambda r: pack.asm.branch_uncond.match(r) and r != _LABEL_JMP
+        legacy = (ends(orig[-1]) and has_cn and has_rn) or (
+            ends(new[-1]) and has_co and has_ro
         )
         if legacy or (len(jo) != len(jn) and ((jo and has_cn) or (jn and has_co))):
             tail = True

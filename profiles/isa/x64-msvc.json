@@ -104,7 +104,7 @@
     "branch_uncond": "^jmp\\b",
     "call_ops": "^call\\b",
     "ret_ops": "^ret(?:n)?\\b",
-    "const_load": "(?:\\[rip|\\bdat_[0-9a-f]+|__real@|xmm)",
+    "const_load": "(?:\\[rip|\\bdat_[0-9a-f]+|__real@|__xmm@)",
     "stack_slot": "\\[(rsp|rbp)\\s*([+-])\\s*(0x[0-9a-f]+|\\d+)\\]",
     "extra_detectors": [
       "home-slot",
