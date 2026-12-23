@@ -391,6 +391,55 @@ _SSE_COMM = re.compile(
     r"^v?(?:(?:add|mul|and|or|xor|min|max)[ps][sd]|p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor))\b",
     re.I,
 )
+_REG_COPY = re.compile(
+    r"^(?:mov|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd)\s+([^,\[\s]+),\s*([^,\[\s]+)$",
+    re.I,
+)
+_TWO_OP_REG = re.compile(r"^([a-z0-9._]+)\s+([^,\[\s]+),\s*([^,\[\s]+)$", re.I)
+_WRITE_FIRST_REG = re.compile(r"^([a-z0-9._]+)\s+([^,\[\s]+)\s*,", re.I)
+
+
+def _copy_comm_swaps(a_stream: list[str], b_stream: list[str], pack: isam.IsaPack) -> list[str]:
+    """Detect 2-operand destructive copy+commutative-op swaps across sides.
+
+    Matches `movaps xmm0, xmm2; ...; addps xmm0, xmm3` vs `movaps xmm0, xmm3; ...; addps xmm0, xmm2`
+    (and GPR equivalents like `mov eax, ecx; add eax, edx` vs `mov eax, edx; add eax, ecx`) even when
+    the instructions shift rows. Returns the list of swapped commutative mnemonics.
+    """
+    reg_full = re.compile(f"^(?:{pack.asm.registers.pattern})$", re.I)
+
+    def _extract(stream: list[str]) -> set[tuple[str, str, str, str]]:
+        last_copy: dict[str, str] = {}
+        found: set[tuple[str, str, str, str]] = set()
+        for r in stream:
+            mc = _REG_COPY.match(r)
+            if mc:
+                dst, src = mc.group(1), mc.group(2)
+                if reg_full.match(dst) and reg_full.match(src) and dst != src:
+                    last_copy = {k: v for k, v in last_copy.items() if k != dst and v != dst}
+                    last_copy[dst] = src
+                    continue
+            mo = _TWO_OP_REG.match(r)
+            if mo and _COMMUTATIVE.match(r):
+                op, dst, src2 = mo.group(1), mo.group(2), mo.group(3)
+                if reg_full.match(dst) and reg_full.match(src2):
+                    src1 = last_copy.get(dst)
+                    if src1 and src1 != dst and src1 != src2:
+                        found.add((op, dst, src1, src2))
+                    last_copy = {k: v for k, v in last_copy.items() if k != dst and v != dst}
+                    continue
+            mw = _WRITE_FIRST_REG.match(r)
+            if mw:
+                op, dst = mw.group(1), mw.group(2)
+                if op not in ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd") and reg_full.match(dst):
+                    last_copy = {k: v for k, v in last_copy.items() if k != dst and v != dst}
+        return found
+
+    sa = _extract(a_stream)
+    sb = _extract(b_stream)
+    only_a = sa - sb
+    only_b = sb - sa
+    return [op for (op, dst, a, b) in only_a if (op, dst, b, a) in only_b]
 
 
 def _operand_swap(l: str, r: str) -> bool:
@@ -719,6 +768,8 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
         moved_sse = sum(1 for lo in u_orig if any(_operand_swap(lo, rn) for rn in u_new))
         if moved_sse:
             sse_sw += moved_sse
+    copy_swaps = ctx.get("copy_comm_swaps") or []
+    sse_sw += sum(1 for op in copy_swaps if _SSE_COMM.match(op))
     add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped, permuted, or memory-folded operands")
     lo, ln = cnt(orig, lambda r: r.startswith("lea ")), cnt(new, lambda r: r.startswith("lea "))
     ao, an = cnt(orig, _ARITH_X.match), cnt(new, _ARITH_X.match)
@@ -1032,6 +1083,9 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         1 for l, r in pairs
         if l != r and l.split(" ")[0] == r.split(" ")[0] and _norm_regs(l, pack) == _norm_regs(r, pack)
     )
+    full_o = [canon(l, pack) for _o, l, _r in rows if l is not None] if rows else orig
+    full_n = [canon(r, pack) for _o, _l, r in rows if r is not None] if rows else new
+    copy_swaps = _copy_comm_swaps(full_o, full_n, pack) if (len(full_o) <= 200 and len(full_n) <= 200) else []
     oswaps = sum(1 for l, r in pairs if _operand_swap(l, r))
     if not oswaps and len(orig) <= 50 and len(new) <= 50:
         orig_set, new_set = set(orig), set(new)
@@ -1040,6 +1094,12 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         oswaps = sum(1 for lo in u_orig if any(_operand_swap(lo, rn) for rn in u_new))
     if oswaps:
         add_sym("operand-order", "same instruction and operands, but the operands are in a different order", 2 * oswaps + 1)
+    elif copy_swaps:
+        add_sym(
+            "operand-order",
+            "a 2-operand destructive copy+commutative-op sequence swaps its two input registers",
+            2 * len(copy_swaps) + 1,
+        )
     if rswaps > oswaps:
         add_sym("register-swap", "same mnemonics and structure, only the registers differ", 2 * (rswaps - oswaps))
     elif rswaps and not oswaps:
@@ -1120,6 +1180,7 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         "low": low,
         "raw": raw,
         "frame_delta": frame_delta,
+        "copy_comm_swaps": copy_swaps,
         "add_sym": add_sym,
         "add_pat": add_pat,
     }

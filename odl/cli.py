@@ -253,18 +253,22 @@ def _cmd_fingerprint(args: argparse.Namespace) -> int:
         return 2
     src_text = pathlib.Path(args.source).read_text(encoding="utf-8", errors="replace")
     tgt_text = sys.stdin.read() if args.target == "-" else pathlib.Path(args.target).read_text(encoding="utf-8", errors="replace")
-    res = fpm.run_fingerprint(
-        src_text,
-        tgt_text,
-        symbol=args.symbol,
-        lang=args.lang,
-        suite_id=args.suite,
-        isa_id=args.isa,
-        url=args.url,
-        offline=(True if args.offline else (False if args.remote else None)),
-        remote=args.remote,
-        toolchains_path=args.toolchains,
-    )
+    try:
+        res = fpm.run_fingerprint(
+            src_text,
+            tgt_text,
+            symbol=args.symbol,
+            lang=args.lang,
+            suite_id=args.suite,
+            isa_id=args.isa,
+            url=args.url,
+            offline=(True if args.offline else (False if args.remote else None)),
+            remote=args.remote,
+            toolchains_path=args.toolchains,
+        )
+    except Exception as e:
+        print(f"fingerprint error: {e}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(res, indent=2))
     else:

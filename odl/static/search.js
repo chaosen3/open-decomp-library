@@ -230,6 +230,45 @@
   // Keep in step with _COMMUTATIVE / _SSE_COMM / _operand_swap in odl/diff.py
   var RE_COMMUTATIVE = /^(?:lea|imul|test|xchg|(?:add|and|or|xor|mul)[bwlq]?|v?(?:add|mul|and|or|xor|min|max)[ps][sd]|v?p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor)|v?u?comis[sd]|addu|multu?|(?:add|mul)\.[sd]|orr|eor|f(?:add|mul)s?|mullw)\b\.?/i;
   var RE_SSE_COMM = /^v?(?:(?:add|mul|and|or|xor|min|max)[ps][sd]|p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor))\b/i;
+  var RE_REG_COPY = /^(?:mov|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd)\s+([^,\[\s]+),\s*([^,\[\s]+)$/i;
+  var RE_TWO_OP_REG = /^([a-z0-9._]+)\s+([^,\[\s]+),\s*([^,\[\s]+)$/i;
+  var RE_WRITE_FIRST_REG = /^([a-z0-9._]+)\s+([^,\[\s]+)\s*,/i;
+
+  function copyCommSwaps(aStream, bStream, pack) {
+    function extract(stream) {
+      var lastCopy = {};
+      var found = new Set();
+      stream.forEach(function (r) {
+        var mc = RE_REG_COPY.exec(r);
+        if (mc && pack.asm.regFull.test(mc[1]) && pack.asm.regFull.test(mc[2]) && mc[1] !== mc[2]) {
+          Object.keys(lastCopy).forEach(function (k) { if (k === mc[1] || lastCopy[k] === mc[1]) delete lastCopy[k]; });
+          lastCopy[mc[1]] = mc[2];
+          return;
+        }
+        var mo = RE_TWO_OP_REG.exec(r);
+        if (mo && RE_COMMUTATIVE.test(r) && pack.asm.regFull.test(mo[2]) && pack.asm.regFull.test(mo[3])) {
+          var s1 = lastCopy[mo[2]];
+          if (s1 && s1 !== mo[2] && s1 !== mo[3]) found.add(mo[1] + "|" + mo[2] + "|" + s1 + "|" + mo[3]);
+          Object.keys(lastCopy).forEach(function (k) { if (k === mo[2] || lastCopy[k] === mo[2]) delete lastCopy[k]; });
+          return;
+        }
+        var mw = RE_WRITE_FIRST_REG.exec(r);
+        if (mw && ["cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd"].indexOf(mw[1]) === -1 && pack.asm.regFull.test(mw[2])) {
+          Object.keys(lastCopy).forEach(function (k) { if (k === mw[2] || lastCopy[k] === mw[2]) delete lastCopy[k]; });
+        }
+      });
+      return found;
+    }
+    var sa = extract(aStream), sb = extract(bStream);
+    var out = [];
+    sa.forEach(function (k) {
+      if (sb.has(k)) return;
+      var parts = k.split("|");
+      var rev = parts[0] + "|" + parts[1] + "|" + parts[3] + "|" + parts[2];
+      if (sb.has(rev) && !sa.has(rev)) out.push(parts[0]);
+    });
+    return out;
+  }
 
   function operandSwap(l, r) {
     if (l === r || l.split(" ")[0] !== r.split(" ")[0]) return false;
@@ -531,6 +570,9 @@
     var rswaps = pairs.filter(function (pr) {
       return pr[0] !== pr[1] && pr[0].split(" ")[0] === pr[1].split(" ")[0] && normRegs(pr[0], pack) === normRegs(pr[1], pack);
     }).length;
+    var fullO = rows.length ? rows.filter(function (rw) { return rw[1] != null; }).map(function (rw) { return canon(rw[1], pack); }) : orig;
+    var fullN = rows.length ? rows.filter(function (rw) { return rw[2] != null; }).map(function (rw) { return canon(rw[2], pack); }) : new_;
+    var copySwaps = (fullO.length <= 200 && fullN.length <= 200) ? copyCommSwaps(fullO, fullN, pack) : [];
     var oswaps = pairs.filter(function (pr) { return operandSwap(pr[0], pr[1]); }).length;
     if (!oswaps && orig.length <= 50 && new_.length <= 50) {
       var origSet = new Set(orig), newSet = new Set(new_);
@@ -539,6 +581,7 @@
       oswaps = uOrig.filter(function (lo) { return uNew.some(function (rn) { return operandSwap(lo, rn); }); }).length;
     }
     if (oswaps) addSym("operand-order", "same instruction and operands, but the operands are in a different order", 2 * oswaps + 1);
+    else if (copySwaps.length) addSym("operand-order", "a 2-operand destructive copy+commutative-op sequence swaps its two input registers", 2 * copySwaps.length + 1);
     if (rswaps > oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * (rswaps - oswaps));
     else if (rswaps && !oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * rswaps);
 
@@ -747,6 +790,7 @@
         var unSse = new_.filter(function (r) { return !oSet.has(r) && RE_SSE_COMM.test(r); });
         sseSw += uoSse.filter(function (lo) { return unSse.some(function (rn) { return operandSwap(lo, rn); }); }).length;
       }
+      sseSw += copySwaps.filter(function (op) { return RE_SSE_COMM.test(op); }).length;
       addPat("sse-operand-swap", sseSw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped, permuted, or memory-folded operands");
       var lo = cnt(orig, function (r) { return r.startsWith("lea "); }), ln = cnt(new_, function (r) { return r.startsWith("lea "); });
       var aro = cnt(orig, function (r) { return RE_ARITH.test(r); }), arn = cnt(new_, function (r) { return RE_ARITH.test(r); });

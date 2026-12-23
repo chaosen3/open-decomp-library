@@ -210,6 +210,87 @@ class V056FixesTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_v057_destructive_copy_comm_swap_fingerprint_cli_and_local_truncation(self):
+        # 1. Exact L0272 destructive copy+comm-op pattern (Python + JS parity)
+        pack = isa.load_pack("x64-msvc")
+        l0272_a = [
+            "movaps xmm2, xmmword ptr [rdx+32]", "movaps xmm3, xmmword ptr [rdx]",
+            "minps xmm2, xmmword ptr [rdx+48]", "maxps xmm3, xmmword ptr [rdx+16]",
+            "movaps xmm0, xmm2", "movaps xmm1, xmm3",
+            "subps xmm1, xmm2", "addps xmm0, xmm3", "subps xmm2, xmm3",
+            "movaps xmmword ptr [rcx], xmm0", "movaps xmmword ptr [rcx+16], xmm1",
+            "movaps xmmword ptr [rcx+32], xmm2", "ret 0",
+        ]
+        l0272_b = [
+            "movaps xmm3, xmmword ptr [rdx]", "movaps xmm2, xmmword ptr [rdx+32]",
+            "maxps xmm3, xmmword ptr [rdx+16]", "minps xmm2, xmmword ptr [rdx+48]",
+            "movaps xmm0, xmm3", "movaps xmm1, xmm3",
+            "addps xmm0, xmm2", "subps xmm1, xmm2", "subps xmm2, xmm3",
+            "movaps xmmword ptr [rcx], xmm0", "movaps xmmword ptr [rcx+16], xmm1",
+            "movaps xmmword ptr [rcx+32], xmm2", "ret 0",
+        ]
+        from odl import playground as pgm
+        ana = pgm.analyze_playground_asm("x64-msvc", l0272_a, l0272_b)
+        self.assertIn("operand-order", ana["symptoms"])
+        self.assertIn("sse-operand-swap", ana["patterns"])
+
+        # JS parity via Node
+        if shutil.which("node"):
+            aligned_txt = "\n".join(
+                f"{'!' if r['kind'] != 'same' else ' '} {r['a']} | {r['b']}"
+                for r in pgm.align_asm_diff(l0272_a, l0272_b)["rows"]
+            )
+            app_packs = server.LibraryApp.build_isa_packs_json(None)
+            packs = app_packs.get("packs", app_packs)
+            x64_raw = packs["x64-msvc"] if isinstance(packs, dict) else next(p for p in packs if p["id"] == "x64-msvc")
+            js = (
+                "const m=require(process.argv[1]);const i=JSON.parse(require('fs').readFileSync(0,'utf8'));"
+                "const p=m.hydratePack(i.pack);const r=m.analyseDiff(i.diff,p);"
+                "console.log(JSON.stringify({s:r.symptoms,p:r.patterns}));"
+            )
+            run = subprocess.run(
+                ["node", "-e", js, str(REPO_ROOT / "odl" / "static" / "search.js")],
+                input=json.dumps({"pack": x64_raw, "diff": aligned_txt}),
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            out = json.loads(run.stdout)
+            self.assertIn("operand-order", out["s"])
+            self.assertIn("sse-operand-swap", out["p"])
+
+        # 2. odl fingerprint prints clean single-line error (no Python traceback) when missing local toolchain
+        with tempfile.TemporaryDirectory() as td:
+            src_p = pathlib.Path(td) / "s.cpp"
+            tgt_p = pathlib.Path(td) / "t.asm"
+            src_p.write_text('extern "C" float probe_fn(float a, float b) { return a * b; }\n', encoding="utf-8")
+            tgt_p.write_text("mulss xmm0, xmm1\nret\n", encoding="utf-8")
+            err_buf = io.StringIO()
+            with mock.patch("odl.toolchains.discover_toolchains", return_value={}):
+                with mock.patch("sys.stderr", err_buf):
+                    rc = cli.main(["fingerprint", str(src_p), "--target", str(tgt_p), "--suite", "x64-msvc"])
+            self.assertEqual(rc, 1)
+            self.assertIn("fingerprint error:", err_buf.getvalue())
+            self.assertIn("--remote", err_buf.getvalue())
+            self.assertNotIn("Traceback", err_buf.getvalue())
+
+        # 3. Local truncation error must NOT advise "or compile locally"
+        pg_req = {
+            "toolchain": "x64/msvc-17.00", "isa_pack": "x64-msvc", "symbol": "probe_fn",
+            "probe": {"toolchain": "x64/msvc-17.00", "symbol": "probe_fn", "flags": "/O2", "flags_b": "/O2",
+                      "source_a": "int probe_fn(int x){return x+1;}\n", "source_b": "int probe_fn(int x){return x+2;}\n"},
+        }
+        same_200 = [f"add eax, {i}" for i in range(200)]
+        with self.assertRaises(ValueError) as cm_loc:
+            prove.build_probe_document(
+                pg_req=pg_req,
+                compile_res={"ok": True, "compiler_version": "17.00", "asm_differs": True,
+                             "a_instructions": same_200, "b_instructions": list(same_200),
+                             "a_count": 2100, "b_count": 2100, "a_truncated": True, "b_truncated": True},
+                mode="local",
+            )
+        self.assertNotIn("compile locally", str(cm_loc.exception))
+        self.assertIn("shorten the probe", str(cm_loc.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

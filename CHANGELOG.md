@@ -2,6 +2,17 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.7] — 2026-12-23
+
+Destructive 2-operand copy+commutative-op swap detection (`L0272`) and CLI polish.
+
+### Diff & Probe Analysis
+- Added `_copy_comm_swaps` / `copyCommSwaps` (Python + browser `search.js` parity) to detect 2-operand destructive copy+commutative-op operand swaps (`movaps xmm0, xmm2; ...; addps xmm0, xmm3` vs `movaps xmm0, xmm3; ...; addps xmm0, xmm2` and GPR `mov`+`add`/`and`/`or`/`xor`/`imul` equivalents) even when instructions shift rows — firing both `operand-order` and `sse-operand-swap`.
+
+### CLI Polish
+- Wrapped `odl fingerprint` errors in a clean single-line `stderr` message (`fingerprint error: ...`) with exit code `1` instead of printing a Python traceback before `"Pass --remote"`.
+- Fixed local `odl prove` truncation error wording so local runs past the 2,000-instruction cap no longer advise `"or compile locally"`.
+
 ## [0.5.6] — 2026-12-22
 
 Security hardening, parent-directory toolchain discovery, explicit `--remote` opt-in, and SSE diff/truncation fixes from live `f4decomp` field testing (`ODL_GAPS.md`).

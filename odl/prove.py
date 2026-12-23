@@ -172,6 +172,7 @@ def build_probe_document(
     probe_id: str = "",
     sections: list[str] | None = None,
     expect_override: dict[str, Any] | None = None,
+    mode: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build and strictly validate an `odl.probe.v1` JSON document from a compiled A/B result."""
     if not compile_res.get("ok"):
@@ -186,10 +187,15 @@ def build_probe_document(
         raise ValueError("compiler returned empty instruction list for Side A or Side B")
     if a_insns == b_insns:
         if a_trunc or b_trunc:
+            advice = (
+                "shorten the probe so the full function fits within the cap"
+                if mode == "local"
+                else "shorten the probe or compile locally"
+            )
             if compile_res.get("asm_differs"):
                 raise ValueError(
                     f"Side A and Side B diverged only AFTER the {len(a_insns)}-instruction preview cap "
-                    f"(output truncated from A={a_full}, B={b_full} insns) — shorten the probe or compile locally"
+                    f"(output truncated from A={a_full}, B={b_full} insns) — {advice}"
                 )
             raise ValueError(
                 f"Side A and Side B matched across the first {len(a_insns)} instructions, but output was truncated "
@@ -432,6 +438,7 @@ def prove_probe(
         notes=notes,
         probe_id=probe_id,
         sections=sections,
+        mode=mode,
     )
 
     written_path = ""
