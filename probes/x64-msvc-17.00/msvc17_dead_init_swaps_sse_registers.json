@@ -23,9 +23,10 @@
     "register-swap",
     "mulss",
     "addss",
-    "dead-store"
+    "dead-store",
+    "diagnostic-only"
   ],
-  "fix": "If two float locals sit in each other's xmm registers, add or remove a dead initialiser on the one declared first (float b = 0; float a = f(); b = f();), or reorder which gets a value first.",
+  "fix": "If two float locals sit in each other's xmm registers, reorder which gets its first value first. A dead initialiser demonstrates the mechanism for diagnosis only — do not ship dead locals under strict rubrics.",
   "body": "`float b = 0;` emits no instruction because it is overwritten, but it makes `b` the first numbered local. The function keeps the same instruction count and mnemonics while `a` and `b` trade xmm6 and xmm7 everywhere. Background on the mechanism: the MIT-licensed c2scope notes (vs2005-cpp contributors); the behaviour stated here is what this probe measures.",
   "probe": {
     "toolchain": "x64/msvc-17.00",

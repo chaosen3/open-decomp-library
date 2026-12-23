@@ -378,7 +378,14 @@ def run_fingerprint(
     else:
         reg = tcm.discover_toolchains(config_path=toolchains_path)
         missing_local = sorted({c["toolchain"] for c in cells if not tcm.resolve_toolchain(c["toolchain"], reg)})
-        use_offline = len(missing_local) == 0
+        if not missing_local:
+            use_offline = True
+        else:
+            base = (url or os.environ.get("ODL_URL") or "https://odl.hashemlabs.com").rstrip("/")
+            raise RuntimeError(
+                f"missing local toolchain(s) ({', '.join(missing_local)}) (checked CWD, parent dirs, PATH, and ODL_TOOLCHAINS). "
+                f"Pass --remote to compile this clean-room snippet on {base} (target ASM stays local), or --toolchains <path>."
+            )
 
     if use_offline:
         compiled = _compile_cells_offline(source, symbol, lang, cells, toolchains_path=toolchains_path)
@@ -386,15 +393,7 @@ def run_fingerprint(
         guardm.check_content(source, "source")
         base = (url or os.environ.get("ODL_URL") or "https://odl.hashemlabs.com").rstrip("/")
         if opener is None:
-            if remote:
-                print(f"[odl fingerprint] compiling clean-room snippet on remote farm {base} (target ASM stays local)", file=sys.stderr)
-            else:
-                miss_s = ", ".join(missing_local) if missing_local else "suite compilers"
-                print(
-                    f"[odl fingerprint] missing local toolchain(s) ({miss_s}); compiling clean-room snippet on remote farm {base} "
-                    "(target ASM stays local; pass --local/--offline to forbid remote compiles)",
-                    file=sys.stderr,
-                )
+            print(f"[odl fingerprint] compiling clean-room snippet on remote farm {base} (target ASM stays local)", file=sys.stderr)
         key = api_key or os.environ.get("ODL_API_KEY", "").strip()
         compiled = _compile_cells_remote(source, symbol, lang, cells, base, api_key=key, opener=opener)
 

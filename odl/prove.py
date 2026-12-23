@@ -46,12 +46,16 @@ def compile_ab_local(
     pg_req: dict[str, Any],
     *,
     toolchains_config: str | None = None,
+    max_instructions: int = 2000,
 ) -> dict[str, Any]:
     """Compile a validated playground A/B request locally offline."""
     reg = tcm.discover_toolchains(config_path=toolchains_config)
     if not reg:
-        raise RuntimeError("no local compiler toolchains discovered (omit --local to compile via the ODL farm)")
-    return probem.compile_ab_preview(pg_req["probe"], reg)
+        raise RuntimeError(
+            "no local compiler toolchains discovered (checked CWD, parent dirs, PATH, and ODL_TOOLCHAINS; "
+            "pass --remote to compile clean-room code on the ODL farm, or --toolchains <path>)"
+        )
+    return probem.compile_ab_preview(pg_req["probe"], reg, max_instructions=max_instructions)
 
 
 def compile_ab_remote(
@@ -174,9 +178,23 @@ def build_probe_document(
         raise ValueError(f"compilation failed: {compile_res.get('error') or 'unknown error'}")
     a_insns = list(compile_res.get("a_instructions") or [])
     b_insns = list(compile_res.get("b_instructions") or [])
+    a_trunc = bool(compile_res.get("a_truncated"))
+    b_trunc = bool(compile_res.get("b_truncated"))
+    a_full = int(compile_res.get("a_count") or len(a_insns))
+    b_full = int(compile_res.get("b_count") or len(b_insns))
     if not a_insns or not b_insns:
         raise ValueError("compiler returned empty instruction list for Side A or Side B")
     if a_insns == b_insns:
+        if a_trunc or b_trunc:
+            if compile_res.get("asm_differs"):
+                raise ValueError(
+                    f"Side A and Side B diverged only AFTER the {len(a_insns)}-instruction preview cap "
+                    f"(output truncated from A={a_full}, B={b_full} insns) — shorten the probe or compile locally"
+                )
+            raise ValueError(
+                f"Side A and Side B matched across the first {len(a_insns)} instructions, but output was truncated "
+                f"(A={a_full}, B={b_full} insns) — shorten the probe so the full function is compared"
+            )
         raise ValueError("Side A and Side B compiled to identical assembly — adjust sources or flags so they diverge")
 
     pr_in = dict(pg_req["probe"])
@@ -210,6 +228,12 @@ def build_probe_document(
         if flags_a != flags_b
         else "Match the Side A vs Side B source shape shown in the clean-room probe."
     )
+    if len(auto_title) > 200 or "\n" in auto_title:
+        raise ValueError(f"'title' must be one line of at most 200 chars (got {len(auto_title)})")
+    if len(auto_fix) > 300 or "\n" in auto_fix:
+        raise ValueError(f"'fix' must be one line of at most 300 chars (got {len(auto_fix)})")
+    if len(notes.strip()) > 12000:
+        raise ValueError(f"'notes' must be at most 12000 chars (got {len(notes.strip())})")
     guard.check_content(auto_title, field="title")
     guard.check_content(auto_fix, field="fix")
     if notes.strip():
@@ -268,8 +292,11 @@ def build_probe_document(
 
     meta = {
         "compiler_version": compile_res.get("compiler_version") or tc,
-        "a_count": len(a_insns),
-        "b_count": len(b_insns),
+        "a_count": a_full,
+        "b_count": b_full,
+        "a_shown": len(a_insns),
+        "b_shown": len(b_insns),
+        "truncated": bool(a_trunc or b_trunc),
         "diff_rows": diff_info["diff_rows"],
         "same_rows": diff_info["same_rows"],
         "diff": diff_info,
@@ -380,21 +407,20 @@ def prove_probe(
         use_local = False
     else:
         reg = tcm.discover_toolchains(config_path=toolchains_config)
-        use_local = tcm.resolve_toolchain(pg_req["toolchain"], reg) is not None
+        if tcm.resolve_toolchain(pg_req["toolchain"], reg) is not None:
+            use_local = True
+        else:
+            raise RuntimeError(
+                f"toolchain {pg_req['toolchain']!r} not found locally (checked CWD, parent dirs, PATH, and ODL_TOOLCHAINS). "
+                f"Pass --remote to compile this clean-room snippet on {url}, or --toolchains <path> to use a local compiler."
+            )
 
     if use_local:
         compile_res = compile_ab_local(pg_req, toolchains_config=toolchains_config)
         mode = "local"
     else:
         if opener is None:
-            if remote:
-                print(f"[odl prove] compiling clean-room snippet on remote farm {url}", file=sys.stderr)
-            else:
-                print(
-                    f"[odl prove] toolchain {pg_req['toolchain']!r} not found locally; "
-                    f"compiling clean-room snippet on remote farm {url} (pass --local to forbid remote compiles)",
-                    file=sys.stderr,
-                )
+            print(f"[odl prove] compiling clean-room snippet on remote farm {url}", file=sys.stderr)
         compile_res = compile_ab_remote(url, pg_req, timeout=timeout, opener=opener)
         mode = "remote"
 
@@ -440,6 +466,11 @@ def format_prove_report(result: dict[str, Any]) -> str:
         f"Diff:      Side A = {meta['a_count']} insns, Side B = {meta['b_count']} insns ({meta['diff_rows']} differing rows)",
         f"Expect:    {json.dumps(doc['probe']['expect'], ensure_ascii=False)}",
     ]
+    if meta.get("truncated"):
+        lines.append(
+            f"WARNING:   Listing truncated to {meta.get('a_shown', meta['a_count'])}/{meta.get('b_shown', meta['b_count'])} "
+            f"of {meta['a_count']}/{meta['b_count']} instructions; shorten the probe to verify the full function."
+        )
     if doc["symptoms"] or doc["patterns"]:
         lines.append(f"Detected:  symptoms={doc['symptoms']} patterns={doc['patterns']}")
     if meta.get("passes"):

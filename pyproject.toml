@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-decomp-library"
-version = "0.5.5"
+version = "0.5.6"
 description = "The Open Decompilation Library: clean-room compiler probes, zero-leak multi-ISA diff matching, interactive compiler matrix, and empirical decomp knowledge."
 readme = "README.md"
 license = {text = "MIT"}

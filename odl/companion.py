@@ -222,8 +222,8 @@ def analyze_decompme(
     feats = diffm.analyse_diff(json.dumps(raw_doc), pack, symbol=name)
     wire = diffm.build_wire_query(feats, pack, toolchain=eff_tc)
 
-    odl_url = (url or os.environ.get("ODL_URL") or os.environ.get("LIBRARY_URL") or DEFAULT_ODL_URL).strip()
-    odl_key = (key or os.environ.get("ODL_API_KEY") or os.environ.get("LIBRARY_API_KEY") or "").strip()
+    odl_url = (url or os.environ.get("ODL_URL") or DEFAULT_ODL_URL).strip()
+    odl_key = (key or os.environ.get("ODL_API_KEY") or "").strip()
     matches: list[dict[str, Any]] = []
     query_err = ""
     sent_wire = wire
@@ -389,8 +389,8 @@ class WatchSession:
         self.toolchain = toolchain.strip()
         self.symbol = symbol.strip()
         self.cmd = cmd.strip()
-        self.url = (url or os.environ.get("ODL_URL") or os.environ.get("LIBRARY_URL") or DEFAULT_ODL_URL).strip()
-        self.key = (key or os.environ.get("ODL_API_KEY") or os.environ.get("LIBRARY_API_KEY") or "").strip()
+        self.url = (url or os.environ.get("ODL_URL") or DEFAULT_ODL_URL).strip()
+        self.key = (key or os.environ.get("ODL_API_KEY") or "").strip()
         self.query = bool(query)
         self.limit = max(1, int(limit))
         self.cmd_timeout = max(5, int(cmd_timeout))

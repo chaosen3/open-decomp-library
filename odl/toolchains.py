@@ -212,9 +212,21 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
             if part.strip():
                 roots.append(pathlib.Path(part.strip()))
 
-    # Look in CWD and repo parent for conventional portable toolchain folders (vs2012, vs2008/vc9sp1, vs2005, vs2003/vc71tk)
+    # Walk CWD and up to 5 ancestor directories plus repo root/parent for conventional portable toolchain folders
+    # (so running from subfolders such as work/<addr>/ still discovers project-root vs2012/ and toolchains/)
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    for anchor in (pathlib.Path.cwd(), repo_root, repo_root.parent):
+    anchors: list[pathlib.Path] = []
+    cur = pathlib.Path.cwd().resolve()
+    for _ in range(6):
+        if cur not in anchors:
+            anchors.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for extra in (repo_root, repo_root.parent):
+        if extra not in anchors:
+            anchors.append(extra)
+    for anchor in anchors:
         for folder in (
             "vs2012", "vs2008", "vc9sp1", "vs2005", "vs2003", "vc71tk", "vc6", "vc6pp5",
             "toolchains/vc9sp1", "toolchains/vc71tk", "toolchains/vc6",

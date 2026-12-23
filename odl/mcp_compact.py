@@ -25,7 +25,7 @@ def _toolchains(sections: list[str]) -> list[str]:
 
 
 def _card(c: dict[str, Any]) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "id": c["id"],
         "title": c["title"],
         "fix": c.get("fix", ""),
@@ -33,6 +33,9 @@ def _card(c: dict[str, Any]) -> dict[str, Any]:
         "confidence": matchm.confidence(c),
         "toolchains": _toolchains(c.get("sections") or []),
     }
+    if "diagnostic-only" in (c.get("tags") or ()):
+        out["diagnostic_only"] = True
+    return out
 
 
 def _find_fix(o: dict[str, Any]) -> dict[str, Any]:

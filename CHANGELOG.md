@@ -2,6 +2,23 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.6] — 2026-12-22
+
+Security hardening, parent-directory toolchain discovery, explicit `--remote` opt-in, and SSE diff/truncation fixes from live `f4decomp` field testing (`ODL_GAPS.md`).
+
+### Security & Local-Only Safety
+- **Removed `LIBRARY_API_KEY` fallback (`odl/cli.py`, `odl/companion.py`):** `odl diff --query`, `odl watch`, and `odl decompme` now read `ODL_API_KEY` only (never leaking a bearer token belonging to another service onto an ODL `--url`).
+- **Parent-directory toolchain discovery (`odl/toolchains.py`):** `discover_toolchains()` now walks up to 5 ancestor directories from CWD, so running `odl prove` / `bisect` / `fingerprint` from subfolders (e.g. `work/<addr>/`) still finds project-root portable compilers (`vs2012/`, `toolchains/`).
+- **Explicit `--remote` opt-in (`odl/prove.py`, `odl/bisect.py`, `odl/fingerprint.py`):** When a requested compiler is not installed locally, commands now refuse cleanly instead of silently uploading source to the remote farm; callers must pass `--remote` explicitly (and still see a `stderr` notice).
+
+### `odl prove` Truncation & Pre-Submit Validation
+- Raised `compile_ab_preview` default cap (`200 → 500` instructions) and local `odl prove` cap (`2000` instructions), and updated `build_probe_document` to detect `a_truncated`/`b_truncated` instead of falsely reporting `"compiled to identical assembly"` when longer functions diverge past the preview cap.
+- `odl prove` now validates server field limits (`title <= 200` single-line, `fix <= 300` single-line, `notes <= 12000`) locally before calling `--submit`.
+
+### Memory-Folded & Moved SSE Swaps + `diagnostic-only` Rubric Label
+- Extended `odl/diff.py` and `odl/static/search.js` to detect memory-folded commutative SSE swaps (`movaps xmm0, [m]; mulps xmm0, xmm1` vs `mulps xmm1, [m]`) and moved-row commutative swaps (e.g. a swapped `addps` shifted by a row).
+- Tagged dead/padding-local demonstration probes (`L0253`, `L0254`, `L0259`) with `diagnostic-only`, updated `seed_synthetic_probes` to backfill new tags idempotently, and surfaced `diagnostic_only: true` / `[diagnostic-only]` in MCP cards, `find_fix` reasons, and `odl diff --query` output.
+
 ## [0.5.5] — 2026-12-22
 
 Safety, diff-ranking, and telemetry fixes from live `f4decomp` field use (`ODL_GAPS.md`).

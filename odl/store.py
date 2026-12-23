@@ -1763,6 +1763,8 @@ def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str,
         if "null-result" in tags_by_claim.get(r["id"], []):
             score -= 0.25
             why.append("null result: says what does not help")
+        if "diagnostic-only" in tags_by_claim.get(r["id"], []):
+            why.append("diagnostic only: check project rubric before shipping dead/padding locals")
         c["overlap"] = round(score, 3)
         c["matched_symptoms"] = sym_hits
         c["matched_patterns"] = pat_hits

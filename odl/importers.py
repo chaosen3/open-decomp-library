@@ -50,6 +50,9 @@ def seed_synthetic_probes(
                     merged = list(dict.fromkeys([*cur_pats, *doc_pats]))
                     if merged != cur_pats:
                         conn.execute("UPDATE claims SET patterns = ? WHERE id = ?", (json.dumps(merged), existing["claim_id"]))
+            doc_tags = [str(x).strip() for x in (doc.get("tags") or []) if str(x).strip()]
+            for tg in doc_tags:
+                conn.execute("INSERT OR IGNORE INTO claim_tags(claim_id, tag) VALUES(?, ?)", (existing["claim_id"], tg))
             skipped += 1
             continue
         pr = dict(doc["probe"])

@@ -241,17 +241,16 @@ def run_bisect(
         use_offline = False
     else:
         reg = tcm.discover_toolchains(config_path=toolchains_path)
-        use_offline = tcm.resolve_toolchain(tc, reg) is not None
+        if tcm.resolve_toolchain(tc, reg) is not None:
+            use_offline = True
+        else:
+            raise RuntimeError(
+                f"toolchain {tc!r} not found locally (checked CWD, parent dirs, PATH, and ODL_TOOLCHAINS). "
+                f"Pass --remote to compile this clean-room snippet on {url} (target ASM stays local), or --toolchains <path>."
+            )
 
     if not use_offline and opener is None:
-        if remote:
-            print(f"[odl bisect] compiling clean-room snippet on remote farm {url} (target ASM stays local)", file=sys.stderr)
-        else:
-            print(
-                f"[odl bisect] toolchain {tc!r} not found locally; compiling clean-room snippet on remote farm {url} "
-                "(target ASM stays local; pass --local/--offline to forbid remote compiles)",
-                file=sys.stderr,
-            )
+        print(f"[odl bisect] compiling clean-room snippet on remote farm {url} (target ASM stays local)", file=sys.stderr)
 
     prof = resolve_bisect_profile(tc, isa_override=isa_id)
     isa = prof["isa"]

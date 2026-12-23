@@ -20,9 +20,10 @@
     "symbol-numbering",
     "operand-order",
     "null-result",
-    "threshold"
+    "threshold",
+    "diagnostic-only"
   ],
-  "fix": "To shift numbering with an extra local, give it an initialiser (int pad = 1;). A bare int pad; is ignored.",
+  "fix": "Diagnostic only (do not ship unused padding locals under strict rubrics): an uninitialised unused local does not change numbering — only initialised real locals/temporaries shift it.",
   "body": "Measured null result: 40 unused `int dN;` declarations before `t * gf` leave the code unchanged, although 31 initialised ones flip the multiply (see msvc17_31st_dead_local_flips_mulss). Background on the mechanism: the MIT-licensed c2scope notes (vs2005-cpp contributors); the behaviour stated here is what this probe measures.",
   "probe": {
     "toolchain": "x64/msvc-17.00",

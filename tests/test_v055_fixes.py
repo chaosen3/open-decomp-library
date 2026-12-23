@@ -136,7 +136,20 @@ class V055FixesTests(unittest.TestCase):
         self.assertEqual(res["mode"], "local")
         self.assertEqual(m_loc.call_count, 1)
 
-        # 2. prove_probe falls back to remote and prints stderr warning when toolchain is NOT local
+        # 2. prove_probe refuses silent remote upload when toolchain is NOT local unless remote=True
+        with mock.patch("odl.toolchains.discover_toolchains", return_value={}):
+            with mock.patch("odl.prove.compile_ab_remote", side_effect=AssertionError("must not silently call remote")):
+                with self.assertRaises(RuntimeError) as cm_ref:
+                    prove.prove_probe(
+                        toolchain="x64/msvc-17.00",
+                        source_a="int probe_fn(int x) { return x / 4; }\n",
+                        source_b="unsigned int probe_fn(unsigned int x) { return x / 4; }\n",
+                        flags="/O2 /GS-",
+                        url="https://odl.example",
+                    )
+        self.assertIn("--remote", str(cm_ref.exception))
+
+        # With explicit remote=True, prove_probe compiles remotely and prints stderr warning
         err_buf = io.StringIO()
         with mock.patch("odl.toolchains.discover_toolchains", return_value={}):
             with mock.patch("odl.prove.compile_ab_remote", return_value=fake_compile_res) as m_rem:
@@ -147,11 +160,11 @@ class V055FixesTests(unittest.TestCase):
                         source_b="unsigned int probe_fn(unsigned int x) { return x / 4; }\n",
                         flags="/O2 /GS-",
                         url="https://odl.example",
+                        remote=True,
                     )
         self.assertEqual(res_r["mode"], "remote")
         self.assertEqual(m_rem.call_count, 1)
         self.assertIn("remote farm https://odl.example", err_buf.getvalue())
-        self.assertIn("--local", err_buf.getvalue())
 
         # Passing both local=True and remote=True is refused
         with self.assertRaises(ValueError):

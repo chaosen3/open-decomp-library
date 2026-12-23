@@ -142,10 +142,10 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     if not args.query:
         return 0
 
-    url = (args.url or os.environ.get("ODL_URL") or os.environ.get("LIBRARY_URL") or "").strip()
-    key = (os.environ.get("ODL_API_KEY") or os.environ.get("LIBRARY_API_KEY") or "").strip()
+    url = (args.url or os.environ.get("ODL_URL") or "").strip()
+    key = (os.environ.get("ODL_API_KEY") or "").strip()
     if not url:
-        print("--query requires --url (or ODL_URL / LIBRARY_URL).", file=sys.stderr)
+        print("--query requires --url (or ODL_URL).", file=sys.stderr)
         return 2
     res, sent = diffm.query_library(feats, pack, url, key=key, toolchain=args.toolchain or "")
     if args.json:
@@ -157,7 +157,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         return 1
     for c in res.get("results") or []:
         r = c.get("results") or {}
-        print(f"  {c.get('id')}  overlap={c.get('overlap')}  match={r.get('matched', 0)}  [{c.get('status')}]  {c.get('title')}")
+        diag = " [diagnostic-only]" if "diagnostic-only" in (c.get("tags") or []) else ""
+        print(f"  {c.get('id')}  overlap={c.get('overlap')}  match={r.get('matched', 0)}  [{c.get('status')}]{diag}  {c.get('title')}")
         if c.get("fix"):
             print(f"    fix: {c['fix']}")
     return 0
@@ -943,7 +944,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fp.add_argument("--isa", default="", help="Optional ISA pack override")
     p_fp.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
     p_fp.add_argument("--offline", "--local", dest="offline", action="store_true", help="Compile strictly offline using local toolchains only (forbid remote compiles)")
-    p_fp.add_argument("--remote", action="store_true", help="Force remote compilation on the ODL farm (default is local-first when all suite compilers are installed)")
+    p_fp.add_argument("--remote", action="store_true", help="Opt in to remote compilation on the ODL farm (required when suite compilers are not installed locally)")
     p_fp.add_argument("--toolchains", default=None, help="Optional toolchains.json for local compilation")
     p_fp.add_argument("--top", type=int, default=10, help="Max ranked candidates to show")
     p_fp.add_argument("--show-diff", action="store_true", help="Show aligned diff for best candidate")
@@ -962,7 +963,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bi.add_argument("--isa", default="", help="Optional ISA pack override")
     p_bi.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
     p_bi.add_argument("--offline", "--local", dest="offline", action="store_true", help="Compile strictly offline using local toolchains only (forbid remote compiles)")
-    p_bi.add_argument("--remote", action="store_true", help="Force remote compilation on the ODL farm (default is local-first when toolchain is installed)")
+    p_bi.add_argument("--remote", action="store_true", help="Opt in to remote compilation on the ODL farm (required when toolchain is not installed locally)")
     p_bi.add_argument("--toolchains", default=None, help="Optional toolchains.json for local compilation")
     p_bi.add_argument("--show-diff", action="store_true", help="Show aligned local diff for winning flags")
     p_bi.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -1015,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("--sections", default="", help="Comma-separated section slugs (defaults to toolchain)")
     p_prv.add_argument("--url", default="", help="ODL base URL for remote air-gapped compilation & submission")
     p_prv.add_argument("--local", "--offline", dest="local", action="store_true", help="Compile strictly locally offline (forbid remote compiles)")
-    p_prv.add_argument("--remote", action="store_true", help="Force remote compilation on the ODL farm (default is local-first when toolchain is installed)")
+    p_prv.add_argument("--remote", action="store_true", help="Opt in to remote compilation on the ODL farm (required when toolchain is not installed locally)")
     p_prv.add_argument("--toolchains", default="", help="Optional local toolchains.json path for local compilation")
     p_prv.add_argument("--timeout", type=float, default=60.0, help="Remote compile timeout in seconds")
     p_prv.add_argument("--out", default="", help="Write validated odl.probe.v1 JSON to this path")

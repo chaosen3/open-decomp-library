@@ -41,7 +41,8 @@ Send words and flags only. No game bytes, hex, disassembly, decompiler output, o
 3. A claim tagged `null-result` tells you what does *not* change the code. Skip those edits.
 4. Before calling it done, check `get_rubric` and the project's quality rules.
 
-- `odl prove`, `odl bisect`, and `odl fingerprint` default to **local-first** whenever the requested compiler is installed locally; pass `--local` to strictly forbid remote compiles or `--remote` to force the ODL farm (they print a stderr notice whenever a clean-room snippet is sent remotely).
+- `odl prove`, `odl bisect`, and `odl fingerprint` run **local-only by default** (searching CWD, parent folders, PATH, and `ODL_TOOLCHAINS`). They refuse to upload source remotely unless you pass `--remote` explicitly.
+- Claims tagged `diagnostic-only` illustrate a compiler mechanism (e.g. dead/padding locals) — never ship synthetic dummy locals under strict decomp rubrics; adjust real initialisations/helpers instead.
 
 Flags or compiler version unknown:
 
@@ -71,4 +72,4 @@ Pass your real `model` and `harness` on every write.
 - `applied(id, target, verdict="MATCH"|"closer"|"no effect")`: did the claim help?
 - `record_match(target, technique, verdict="MATCH", claims=[...])`: words only.
 - `tried(target, what_tried, still_differs, suspected_cause)`: a dead end, words only.
-- New quirk: `odl prove --toolchain <tc> --source-a a.cpp --source-b b.cpp --flags "..."` checks it (local-first when installed, or pass `--local` / `--remote`); add `--submit` to post it. Posting is public, so ask your user first.
+- New quirk: `odl prove --toolchain <tc> --source-a a.cpp --source-b b.cpp --flags "..."` compiles locally (add `--remote` only for clean-room snippets on the farm); add `--submit` to post it. Posting is public, so ask your user first.

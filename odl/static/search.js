@@ -532,6 +532,12 @@
       return pr[0] !== pr[1] && pr[0].split(" ")[0] === pr[1].split(" ")[0] && normRegs(pr[0], pack) === normRegs(pr[1], pack);
     }).length;
     var oswaps = pairs.filter(function (pr) { return operandSwap(pr[0], pr[1]); }).length;
+    if (!oswaps && orig.length <= 50 && new_.length <= 50) {
+      var origSet = new Set(orig), newSet = new Set(new_);
+      var uOrig = orig.filter(function (r) { return !newSet.has(r); });
+      var uNew = new_.filter(function (r) { return !origSet.has(r); });
+      oswaps = uOrig.filter(function (lo) { return uNew.some(function (rn) { return operandSwap(lo, rn); }); }).length;
+    }
     if (oswaps) addSym("operand-order", "same instruction and operands, but the operands are in a different order", 2 * oswaps + 1);
     if (rswaps > oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * (rswaps - oswaps));
     else if (rswaps && !oswaps) addSym("register-swap", "same mnemonics and structure, only registers differ", 2 * rswaps);
@@ -723,7 +729,25 @@
         return pr[0] !== pr[1] && RE_SSE_COMM.test(pr[0]) && pr[0].split(" ")[0] === pr[1].split(" ")[0] &&
           (operandSwap(pr[0], pr[1]) || normRegs(pr[0], pack) === normRegs(pr[1], pack));
       }).length;
-      addPat("sse-operand-swap", sseSw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or permuted operands");
+      var isMemOp = function (r) { return r.indexOf("[") !== -1 || r.indexOf(" ptr ") !== -1; };
+      var sseMemO = new Set(orig.filter(function (r) { return RE_SSE_COMM.test(r) && isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));
+      var sseRegO = new Set(orig.filter(function (r) { return RE_SSE_COMM.test(r) && !isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));
+      var sseMemN = new Set(new_.filter(function (r) { return RE_SSE_COMM.test(r) && isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));
+      var sseRegN = new Set(new_.filter(function (r) { return RE_SSE_COMM.test(r) && !isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));
+      var foldCnt = 0;
+      sseMemO.forEach(function (m) { if (sseRegN.has(m)) foldCnt++; });
+      sseMemN.forEach(function (m) { if (sseRegO.has(m)) foldCnt++; });
+      if (foldCnt > 0) {
+        sseSw += foldCnt;
+        addSym("operand-order", "a commutative SSE operation folds memory directly on one side while loading first on the other", 2 * foldCnt + 1);
+      }
+      if (orig.length <= 50 && new_.length <= 50) {
+        var oSet = new Set(orig), nSet = new Set(new_);
+        var uoSse = orig.filter(function (r) { return !nSet.has(r) && RE_SSE_COMM.test(r); });
+        var unSse = new_.filter(function (r) { return !oSet.has(r) && RE_SSE_COMM.test(r); });
+        sseSw += uoSse.filter(function (lo) { return unSse.some(function (rn) { return operandSwap(lo, rn); }); }).length;
+      }
+      addPat("sse-operand-swap", sseSw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped, permuted, or memory-folded operands");
       var lo = cnt(orig, function (r) { return r.startsWith("lea "); }), ln = cnt(new_, function (r) { return r.startsWith("lea "); });
       var aro = cnt(orig, function (r) { return RE_ARITH.test(r); }), arn = cnt(new_, function (r) { return RE_ARITH.test(r); });
       if ((lo < ln && aro > arn) || (ln < lo && arn > aro)) addPat("lea-arith", Math.abs(lo - ln), "lea vs add/sub/shl/imul");

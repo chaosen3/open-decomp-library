@@ -883,7 +883,7 @@ def compile_ab_preview(
     registry: dict[str, tcm.Toolchain],
     *,
     max_source_bytes: int = 4096,
-    max_instructions: int = 200,
+    max_instructions: int = 500,
 ) -> dict[str, Any]:
     """Compile a strictly sandboxed clean-room A/B snippet pair and return sanitized ASM lists."""
     import time as _time

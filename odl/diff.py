@@ -696,7 +696,30 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
         if l != r and _SSE_COMM.match(l) and l.split(" ")[0] == r.split(" ")[0]
         and (_operand_swap(l, r) or _norm_regs(l, pack) == _norm_regs(r, pack))
     )
-    add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or permuted operands")
+    # Also detect memory-folded commutative SSE swaps:
+    # e.g. `movaps xmm0, [m]; mulps xmm0, xmm1` vs `mulps xmm1, [m]`
+    _is_mem_op = lambda r: ("[" in r or " ptr " in r)
+    sse_mem_o = {r.split(" ")[0] for r in orig if _SSE_COMM.match(r) and _is_mem_op(r)}
+    sse_reg_o = {r.split(" ")[0] for r in orig if _SSE_COMM.match(r) and not _is_mem_op(r)}
+    sse_mem_n = {r.split(" ")[0] for r in new if _SSE_COMM.match(r) and _is_mem_op(r)}
+    sse_reg_n = {r.split(" ")[0] for r in new if _SSE_COMM.match(r) and not _is_mem_op(r)}
+    fold_ops = (sse_mem_o & sse_reg_n) | (sse_mem_n & sse_reg_o)
+    if fold_ops:
+        sse_sw += len(fold_ops)
+        ctx["add_sym"](
+            "operand-order",
+            "a commutative SSE operation folds memory directly on one side while loading first on the other",
+            2 * len(fold_ops) + 1,
+        )
+    # Also detect moved-row swapped commutative SSE instructions (e.g. swapped addps shifted by a row)
+    if len(orig) <= 50 and len(new) <= 50:
+        orig_set, new_set = set(orig), set(new)
+        u_orig = [r for r in orig if r not in new_set and _SSE_COMM.match(r)]
+        u_new = [r for r in new if r not in orig_set and _SSE_COMM.match(r)]
+        moved_sse = sum(1 for lo in u_orig if any(_operand_swap(lo, rn) for rn in u_new))
+        if moved_sse:
+            sse_sw += moved_sse
+    add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped, permuted, or memory-folded operands")
     lo, ln = cnt(orig, lambda r: r.startswith("lea ")), cnt(new, lambda r: r.startswith("lea "))
     ao, an = cnt(orig, _ARITH_X.match), cnt(new, _ARITH_X.match)
     if (lo < ln and ao > an) or (ln < lo and an > ao):
@@ -1010,6 +1033,11 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         if l != r and l.split(" ")[0] == r.split(" ")[0] and _norm_regs(l, pack) == _norm_regs(r, pack)
     )
     oswaps = sum(1 for l, r in pairs if _operand_swap(l, r))
+    if not oswaps and len(orig) <= 50 and len(new) <= 50:
+        orig_set, new_set = set(orig), set(new)
+        u_orig = [r for r in orig if r not in new_set]
+        u_new = [r for r in new if r not in orig_set]
+        oswaps = sum(1 for lo in u_orig if any(_operand_swap(lo, rn) for rn in u_new))
     if oswaps:
         add_sym("operand-order", "same instruction and operands, but the operands are in a different order", 2 * oswaps + 1)
     if rswaps > oswaps:

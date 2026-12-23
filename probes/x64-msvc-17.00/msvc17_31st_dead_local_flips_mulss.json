@@ -24,9 +24,10 @@
     "mulss",
     "commutative",
     "threshold",
-    "large-function"
+    "large-function",
+    "diagnostic-only"
   ],
-  "fix": "In a function with many locals, when a mulss loads the global into its own register on one side and folds it as a memory operand on the other, add or remove one earlier initialised local (even a dead one) and re-measure.",
+  "fix": "Diagnostic only (do not ship dead locals under strict rubrics): when a mulss folds a global as a memory operand on one side and loads it on the other, check whether your draft has extra/missing real locals or helper variables before the multiply.",
   "body": "With 30 earlier dead `int dN = N;` locals the product is `movss xmm1, gf; mulss xmm1, xmm0; movaps xmm0, xmm1`. With 31 it is `mulss xmm0, gf`, two instructions shorter. The dead locals emit nothing. Numbers are handed out in blocks of 32, and a later block sorts on the other side of the global. In separate runs parameters counted too: one used float parameter moved the threshold to 30 and two moved it to 29. The same test with t + gf, and with int +, * and ^, showed no change. Background on the mechanism: the MIT-licensed c2scope notes (vs2005-cpp contributors); the behaviour stated here is what this probe measures.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
