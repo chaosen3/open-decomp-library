@@ -153,5 +153,39 @@ class LiveCompilerProbeTests(unittest.TestCase):
                               f"expected {expected_sym!r} in {res['symptoms']} for {doc['id']}")
 
 
+
+class WineLimitTests(unittest.TestCase):
+    """Resource caps set on a compile must never reach a wineserver: it serves the whole prefix and outlives the compile."""
+
+    def _tc(self, wrapper=(), compiler="/opt/vs2012/bin/cl.exe"):
+        from odl import toolchains as tcm
+        return tcm.Toolchain(id="x64/msvc-17.00", driver="msvc", arch="x64", isa_pack="x64-msvc", compiler=compiler, wrapper=tuple(wrapper))
+
+    def test_wine_and_proton_are_known_by_the_name_of_the_wrapper_or_compiler(self):
+        from odl import probe
+        for wrapper in (["wine"], ["wine64"], ["/usr/bin/wine-stable"], ["env", "WINEDEBUG=-all", "/opt/wine/bin/wine"], ["C:\\tools\\Wine.exe"], ["proton", "run"]):
+            self.assertTrue(probe._starts_shared_server(self._tc(wrapper)), wrapper)
+        self.assertTrue(probe._starts_shared_server(self._tc((), "/usr/bin/wine")))
+        for wrapper in ([], ["wibo"], ["qemu-i386", "-L", "/usr/i686-linux-gnu", "/usr/local/bin/wibo"], ["wsl", "--"], ["/home/u/swine/run.sh"]):
+            self.assertFalse(probe._starts_shared_server(self._tc(wrapper)), wrapper)
+        self.assertFalse(probe._starts_shared_server(None))
+
+    def test_no_resource_caps_under_wine(self):
+        import os
+        from odl import probe
+        self.assertIsNone(probe._posix_rlimit_preexec(self._tc(["wine"])))
+        if os.name == "posix":      # elsewhere there are no caps at all
+            self.assertTrue(callable(probe._posix_rlimit_preexec(self._tc(["wibo"]))))
+            self.assertTrue(callable(probe._posix_rlimit_preexec()))
+        else:
+            self.assertIsNone(probe._posix_rlimit_preexec(self._tc(["wibo"])))
+
+    def test_gy_and_gw_are_accepted_flags(self):
+        from odl import probe
+        self.assertEqual(probe.validate_probe_flags("/O2 /Gy /Gw /Gy- /GS-", "x64/msvc-17.00", "flags"), ["/O2", "/Gy", "/Gw", "/Gy-", "/GS-"])
+        with self.assertRaises(probe.ProbeError):
+            probe.validate_probe_flags("/Gz1 /Fo..\\x.obj", "x64/msvc-17.00", "flags")
+
+
 if __name__ == "__main__":
     unittest.main()

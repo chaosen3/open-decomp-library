@@ -41,7 +41,7 @@ _FORBIDDEN_PRAGMA = re.compile(
 )
 _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|root|home)\b", re.I)
 _MSVC_SAFE_FLAG = re.compile(
-    r"^/(?:O[12abdgipstxy0-9-]+|G[RrFASLYX34567B]-?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
+    r"^/(?:O[12abdgipstxy0-9-]+|G[RrFASLYXyw34567B]-?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
     r"|arch:(?:IA32|SSE|SSE2|AVX|AVX2)|Zc:[a-zA-Z0-9_-]+|J|W[0-4]|Za|Ze|TP|TC|favor:(?:blend|AMD64|INTEL64)"
     r"|Q(?:VMX128|fast_transcendentals|presched|nopresched))$"
 )
@@ -149,9 +149,26 @@ def validate_probe_sandbox(pr: dict[str, Any]) -> None:
         validate_probe_flags(str(pr.get("flags_b") or ""), tc, "probe.flags_b")
 
 
-def _posix_rlimit_preexec():
-    """Apply per-process POSIX resource caps inside Linux compiler sandboxes (no-op on Windows)."""
-    if os.name != "posix":
+def _starts_shared_server(tc: Any) -> bool:
+    """True for a toolchain that runs under Wine (or Proton).
+
+    The first Wine process of a prefix starts that prefix's `wineserver`, and the server inherits the resource limits
+    of the process that started it. It then serves every other Wine process of the prefix, also those of other
+    tools, and outlives the compile. Limits meant for one compile must therefore never be set on such a process."""
+    if tc is None:
+        return False
+    for tok in (*getattr(tc, "wrapper", ()), getattr(tc, "compiler", "")):
+        name = str(tok).replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name.startswith(("wine", "proton")):
+            return True
+    return False
+
+
+def _posix_rlimit_preexec(tc: Any = None):
+    """Apply per-process POSIX resource caps inside Linux compiler sandboxes (no-op on Windows).
+
+    None for a toolchain that runs under Wine (see `_starts_shared_server`): there the compile timeout is the limit."""
+    if os.name != "posix" or _starts_shared_server(tc):
         return None
     try:
         import resource
@@ -601,7 +618,7 @@ def _compile_side(
         "errors": "replace",
         "timeout": COMPILE_TIMEOUT,
     }
-    preexec = _posix_rlimit_preexec()
+    preexec = _posix_rlimit_preexec(tc)
     if preexec is not None:
         run_kw["preexec_fn"] = preexec
 

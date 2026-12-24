@@ -2,6 +2,15 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+
+## [0.5.13] — 2026-12-24
+
+Local checks under Wine no longer cap the prefix's wineserver.
+
+### Fixed
+- **`odl prove --local` (and any local check) under Wine could wedge the whole Wine prefix.** Each compile was started with resource caps for that one process: 25 s of CPU time, 16 MB per file, 128 open files. When no `wineserver` was running for the prefix, the compile's `wine` process started it, and the server inherited the caps. A wineserver serves every Wine process of the prefix and outlives the compile, so other tools using the same prefix then ran out of open files or lost their server ("Too many open files", compiles hanging until their timeout). With Wine 10 the 128-file cap alone made a first compile fail with exit 53. A toolchain whose wrapper or compiler is `wine*` or `proton*` now gets no resource caps; the 30 s compile timeout still applies. Other wrappers (`wibo`, none) keep the caps. Reported by the MSVC-2012-Decomp lead on the G14 (four wedges in one evening).
+- The MSVC flag allowlist accepts `/Gy` and `/Gw` (function-level and data-level COMDATs), with the usual trailing `-`. This is the local check; the public server accepts them from its next deploy.
+
 ## [0.5.12] — 2026-12-24
 
 `odl sync-roadmaps --url` works against a live library.
