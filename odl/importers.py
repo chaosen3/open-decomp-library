@@ -12,7 +12,7 @@ import pathlib
 import re
 import sqlite3
 import urllib.request
-from typing import Any
+from typing import Any, Iterable
 
 from . import facts as factsm, pdb_reader as pdbm, probe as probem, profiles as profm, store
 
@@ -510,6 +510,33 @@ def import_spore_repo(
 # ---------------------------------------------------------------------------- Roadmap Progress Sync (Clean-Room Markers / objdiff)
 
 _AT_ADDR_RE = re.compile(r"//\s*@\s*(0x[0-9a-fA-F]{6,16})\b")
+
+
+def plan_roadmap_sync(matched: Iterable[str], roadmaps: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Work out, per roadmap, which of its own targets a scan found matched and which of those still need marking.
+
+    A repo scan can hold tens of thousands of addresses; a roadmap lists a handful. Only the overlap is worth
+    sending to a server, and it is all a preview needs. `roadmaps` are `get_roadmap` results (with `targets`).
+    """
+    want: set[str] = set()
+    for t in matched:
+        try:
+            want.add(store.norm_target(t))
+        except store.StoreError:
+            continue
+    plan: list[dict[str, Any]] = []
+    for rm in roadmaps:
+        targets = rm.get("targets") or []
+        hit = [t for t in targets if str(t.get("target") or t.get("target_ref") or "") in want]
+        plan.append({
+            "roadmap_id": str(rm.get("id") or ""),
+            "title": str(rm.get("title") or ""),
+            "targets": len(targets),
+            "matched_before": sum(1 for t in targets if t.get("state") == "matched"),
+            "matched_in_source": len(hit),
+            "to_update": sorted(str(t.get("target") or t.get("target_ref")) for t in hit if t.get("state") != "matched"),
+        })
+    return plan
 
 
 def scan_matched_targets(source_path: str | pathlib.Path) -> list[str]:

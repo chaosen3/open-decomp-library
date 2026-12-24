@@ -720,35 +720,90 @@ def _cmd_import_facts(args: argparse.Namespace) -> int:
     return 0
 
 
+_SYNC_CHUNK = 2000  # targets per sync_roadmap request: well under the server's 256 KB body limit
+
+
 def _cmd_sync_roadmaps(args: argparse.Namespace) -> int:
     matched = impm.scan_matched_targets(args.source)
-    payload: dict[str, object] = {"matched": matched}
-    if args.roadmap:
-        payload["roadmap_id"] = args.roadmap
+    rid = (args.roadmap or "").strip().upper()
+    dry = bool(getattr(args, "dry_run", False))
+
+    def _report(plan: list[dict[str, object]], updated: int, touched: list[str]) -> None:
+        print(json.dumps({
+            "scanned_matched": len(matched), "ok": True, "dry_run": dry,
+            "updated": updated, "roadmaps_touched": touched, "plan": plan,
+        }, indent=2))
+
     if args.db:
         conn = store.connect(args.db)
         try:
+            ids = [rid] if rid else [r["id"] for r in store.list_roadmaps(conn, status="active")]
+            plan = impm.plan_roadmap_sync(matched, [store.get_roadmap(conn, i) for i in ids])
+            if dry:
+                _report(plan, 0, [])
+                return 0
             m = store.ensure_member(conn, args.actor, trusted=True, is_admin=True)
             actor = store.Actor(member_id=m["id"], login=m["login"], is_admin=True, model="sync", harness="odl sync-roadmaps")
+            updated, touched = 0, []
             conn.execute("BEGIN IMMEDIATE")
             try:
-                res = store.sync_roadmap_progress(conn, actor, payload)
+                for p in plan:
+                    if not p["to_update"]:
+                        continue
+                    res = store.sync_roadmap_progress(conn, actor, {"matched": p["to_update"], "roadmap_id": p["roadmap_id"]})
+                    updated += int(res.get("updated") or 0)
+                    touched.extend(res.get("roadmaps_touched") or [])
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
         finally:
             conn.close()
-        print(json.dumps({"scanned_matched": len(matched), **res}, indent=2))
+        _report(plan, updated, touched)
         return 0
+
     url = (args.url or os.environ.get("ODL_URL") or "").strip()
     key = (os.environ.get("ODL_API_KEY") or os.environ.get("ODL_CHECKER_KEY") or "").strip()
-    if not url or not key:
-        print("odl sync-roadmaps requires --db FILE or (--url URL with ODL_API_KEY in env).", file=sys.stderr)
+    if not url or (not key and not dry):
+        print("odl sync-roadmaps requires --db FILE or (--url URL with ODL_API_KEY in env; --dry-run needs no key on a public shelf).", file=sys.stderr)
         return 2
-    res = checkerm._api_call(url, "sync_roadmap", payload, key)
-    print(json.dumps({"scanned_matched": len(matched), **res}, indent=2))
-    return 0 if res.get("ok") else 1
+
+    def _fail(what: str, res: dict[str, object]) -> int:
+        print(json.dumps({"scanned_matched": len(matched), "ok": False, "error": f"{what}: {res.get('error') or res}"}, indent=2))
+        return 1
+
+    # Ask the server which targets each roadmap lists, and send only those: a whole-repo scan in one
+    # request is refused as too large (tens of thousands of addresses against a 256 KB body limit).
+    if rid:
+        ids = [rid]
+    else:
+        lst = checkerm._api_call(url, "list_roadmaps", {"status": "active"}, key)
+        if not isinstance(lst.get("roadmaps"), list):
+            return _fail("list_roadmaps", lst)
+        ids = [str(r["id"]) for r in lst["roadmaps"]]
+    rms = []
+    for i in ids:
+        got = checkerm._api_call(url, "get_roadmap", {"id": i, "detail": "full"}, key)
+        if not isinstance(got.get("roadmap"), dict):
+            return _fail(f"get_roadmap {i}", got)
+        rms.append(got["roadmap"])
+    plan = impm.plan_roadmap_sync(matched, rms)
+    updated, touched = 0, []
+    if not dry:
+        for p in plan:
+            todo = p["to_update"]
+            for at in range(0, len(todo), _SYNC_CHUNK):
+                res = checkerm._api_call(url, "sync_roadmap", {
+                    "matched": todo[at:at + _SYNC_CHUNK], "roadmap_id": p["roadmap_id"],
+                    "model": "sync", "harness": "odl sync-roadmaps",   # every write names what made it
+                }, key)
+                if not res.get("ok"):
+                    return _fail(f"sync_roadmap {p['roadmap_id']}", res)
+                updated += int(res.get("updated") or 0)
+            if todo:
+                touched.append(p["roadmap_id"])
+    _report(plan, updated, touched)
+    return 0
 
 
 def _cmd_distill_board(args: argparse.Namespace) -> int:
@@ -1072,6 +1127,7 @@ def main(argv: list[str] | None = None) -> int:
     p_srm.add_argument("--url", default="", help="Remote ODL base URL (uses ODL_API_KEY)")
     p_srm.add_argument("--roadmap", default="", help="Optional single roadmap ID (e.g. RM001)")
     p_srm.add_argument("--actor", default="progress-sync")
+    p_srm.add_argument("--dry-run", action="store_true", help="Show what would change for each roadmap; write nothing")
 
     p_dist = sub.add_parser("distill-board", help="Read-only clean-room distiller from legacy f4decomp board SQLite -> odl.bundle.v1 JSON")
     p_dist.add_argument("--board-db", required=True, help="Path to legacy board SQLite file (opened strictly read-only)")

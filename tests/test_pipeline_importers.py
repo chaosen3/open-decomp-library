@@ -11,6 +11,25 @@ from odl import facts, importers, profiles, store
 
 
 class PipelineImportersTests(unittest.TestCase):
+    def test_plan_roadmap_sync_keeps_only_each_roadmaps_own_targets(self):
+        plan = importers.plan_roadmap_sync(
+            ["0x008D8650", "0x008d93e0", "0x00111111", "not a target"],
+            [
+                {"id": "RM001", "title": "A", "targets": [
+                    {"target": "0x008d8650", "state": "open"},
+                    {"target": "0x008d93e0", "state": "matched"},
+                    {"target": "0x008d9990", "state": "open"},
+                ]},
+                {"id": "RM002", "title": "B", "targets": []},
+            ],
+        )
+        self.assertEqual([p["roadmap_id"] for p in plan], ["RM001", "RM002"])
+        self.assertEqual(plan[0]["targets"], 3)
+        self.assertEqual(plan[0]["matched_before"], 1)
+        self.assertEqual(plan[0]["matched_in_source"], 2)
+        self.assertEqual(plan[0]["to_update"], ["0x008d8650"])
+        self.assertEqual(plan[1]["to_update"], [])
+
     def test_scan_matched_targets_and_sync_roadmap_progress(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

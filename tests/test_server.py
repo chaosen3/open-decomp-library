@@ -1,5 +1,9 @@
 import dataclasses
 """End-to-end tests for HTTP server, /api/v1, /mcp, /start.md, /rubric, and live zero-leak diff query."""
+import contextlib
+import io
+import os
+from unittest import mock
 import json
 import pathlib
 import tempfile
@@ -8,7 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from odl import diff, importers, isa, profiles, server, store
+from odl import cli, diff, importers, isa, profiles, server, store
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -212,6 +216,85 @@ class LiveServerTests(unittest.TestCase):
         self.assertTrue(prof.public_read)
         self.assertEqual(prof.upstream_repo, "momusdigital/f4_decomp")
         self.assertEqual([p for p in profiles.list_profiles() if not profiles.load_profile(p).public_read], [])
+
+    def test_sync_roadmaps_over_http_sends_only_roadmap_targets(self):
+        """A whole-repo scan is far over the 256 KB body limit; the command must still sync, and preview."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            src = root / "repo" / "src"
+            src.mkdir(parents=True)
+            # 30,000 invented markers: about 400 KB if posted in one request.
+            (src / "many.cpp").write_text(
+                "".join(f"// @ 0x{0x00500000 + 16 * i:08x}\nvoid f{i}() {{}}\n" for i in range(30000)), encoding="utf-8")
+            db = root / "odl.sqlite3"
+            app = server.LibraryApp(db, profiles.load_profile("commons"))
+            conn = store.connect(str(db))
+            try:
+                m = store.ensure_member(conn, "syncer", trusted=True, is_admin=True)
+                actor = store.Actor(member_id=m["id"], login="syncer", is_admin=True, model="test", harness="test")
+                rm = store.create_roadmap(conn, actor, {
+                    "title": "Invented roadmap",
+                    "section": "x86/msvc-2008-sp1",
+                    "targets": [
+                        {"target": "0x00500000", "size": 16, "state": "open"},
+                        {"target": "0x00500010", "size": 16, "state": "matched"},
+                        {"target": "0x00400000", "size": 16, "state": "open"},  # not in the scan
+                    ],
+                })
+                raw_key, _ = store.create_api_key(conn, "syncer", label="sync")
+                conn.commit()
+            finally:
+                conn.close()
+
+            srv = server.create_server(app, "127.0.0.1", 0)
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+            def run(*extra, key=raw_key):
+                buf = io.StringIO()
+                env = {"ODL_API_KEY": key} if key else {}
+                with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(buf):
+                    if not key:
+                        os.environ.pop("ODL_API_KEY", None)
+                        os.environ.pop("ODL_CHECKER_KEY", None)
+                    rc = cli.main(["sync-roadmaps", "--source", str(root / "repo"), "--url", base, *extra])
+                return rc, json.loads(buf.getvalue())
+
+            try:
+                # The old single request is refused by the server, which is the bug this guards.
+                big = importers.scan_matched_targets(root / "repo")
+                try:
+                    st, _, _ = _req(f"{base}/api/v1/sync_roadmap", method="POST", body={"matched": big},
+                                    headers={"Authorization": f"Bearer {raw_key}"})
+                    refused = st in (400, 413)
+                except (ConnectionError, urllib.error.URLError):
+                    refused = True      # the server may hang up before the client has sent the whole body
+                self.assertTrue(refused)
+
+                rc, out = run("--dry-run", key="")           # a preview needs no key and writes nothing
+                self.assertEqual(rc, 0)
+                self.assertTrue(out["dry_run"])
+                self.assertEqual(out["scanned_matched"], 30000)
+                self.assertEqual(out["plan"][0]["to_update"], ["0x00500000"])
+                self.assertEqual(out["plan"][0]["matched_in_source"], 2)
+                self.assertEqual(out["updated"], 0)
+                st, _, body = _req(f"{base}/api/v1/get_roadmap", method="POST", body={"id": rm["id"]})
+                self.assertEqual(json.loads(body)["roadmap"]["matched_targets"], 1)
+
+                rc, out = run()
+                self.assertEqual(rc, 0)
+                self.assertEqual(out["updated"], 1)
+                self.assertEqual(out["roadmaps_touched"], [rm["id"]])
+                st, _, body = _req(f"{base}/api/v1/get_roadmap", method="POST", body={"id": rm["id"]})
+                self.assertEqual(json.loads(body)["roadmap"]["matched_targets"], 2)
+
+                rc, out = run("--roadmap", rm["id"])          # a second run has nothing left to do
+                self.assertEqual(rc, 0)
+                self.assertEqual(out["updated"], 0)
+                self.assertEqual(out["plan"][0]["to_update"], [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

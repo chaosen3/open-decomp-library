@@ -2,6 +2,18 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.12] — 2026-12-24
+
+`odl sync-roadmaps --url` works against a live library.
+
+### CLI
+- **It never worked over HTTP.** The command posted every matched address of the scanned repo in one request (refused above 256 KB, which any large repo exceeds) and left out the `model` and `harness` fields every write needs. It now asks the server which targets each roadmap lists and sends only the ones that are matched in the source and not yet marked, in requests of at most 2,000 targets.
+- **`--dry-run`** shows, per roadmap, how many targets it has, how many were already matched, how many the source has matched, and which would be updated. It writes nothing and needs no key on a public shelf. It works with `--db` too.
+- The result now carries that plan as well as `updated` and `roadmaps_touched`. With `--db`, each roadmap is synced from its own targets in one transaction, as before.
+
+### Tests
+- A live-server test scans 30,000 invented markers, checks that the single large request is refused, then previews, syncs and re-runs. `plan_roadmap_sync` has a unit test.
+
 ## [0.5.11] — 2026-12-24
 
 Project profiles brought up to date with the projects they describe.
