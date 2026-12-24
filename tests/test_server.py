@@ -1,3 +1,4 @@
+import dataclasses
 """End-to-end tests for HTTP server, /api/v1, /mcp, /start.md, /rubric, and live zero-leak diff query."""
 import json
 import pathlib
@@ -179,7 +180,8 @@ class LiveServerTests(unittest.TestCase):
     def test_private_shelf_requires_auth_for_reads_and_mcp(self):
         with tempfile.TemporaryDirectory() as td:
             db = pathlib.Path(td) / "f4.sqlite3"
-            prof = profiles.load_profile("f4decomp")
+            # No shipped profile is private any more (Fallout 4 went public in December 2026): make one.
+            prof = dataclasses.replace(profiles.load_profile("f4decomp"), public_read=False)
             app = server.LibraryApp(db, prof)
             conn = store.connect(str(db))
             try:
@@ -204,6 +206,12 @@ class LiveServerTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_fallout4_shelf_is_public_and_names_its_repo(self):
+        prof = profiles.load_profile("f4decomp")
+        self.assertTrue(prof.public_read)
+        self.assertEqual(prof.upstream_repo, "momusdigital/f4_decomp")
+        self.assertEqual([p for p in profiles.list_profiles() if not profiles.load_profile(p).public_read], [])
 
 
 if __name__ == "__main__":

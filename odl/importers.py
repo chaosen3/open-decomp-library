@@ -1142,7 +1142,7 @@ def import_c2_csv(
             "module": "c2.dll",
             "source_file": "",
             "toolchain": toolchain,
-            "flags": ["/O1", "/Oy-", "/arch:IA32", "/Gr", "/GS-"],
+            "flags": ["/O1", "/Oy-", "/Gy", "/Gr", "/GS-", "/MD", "/EHsc", "/arch:IA32"],
             "defines": [],
             "function_count": cnt,
         }

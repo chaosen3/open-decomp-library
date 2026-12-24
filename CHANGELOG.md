@@ -2,6 +2,18 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.11] — 2026-12-24
+
+Project profiles brought up to date with the projects they describe.
+
+### Profiles
+- **Fallout 4 is public.** The finished decompilation was published as CC0 source at `momusdigital/f4_decomp`, so the `f4decomp` shelf is now `public_read`, names its upstream repository, and shows as OPEN in the project list. No shipped profile is private any more.
+- **Spore** flag sets now follow `NoahBPeterson/spore-decomp` as it builds today: default `/O2 /MD /Gy /EHsc /TP`, the `/arch:SSE /fp:fast` and `/GS-` sets its manifests use most, and `/vc71 /O2 /MD /Gy /TP` for the Havok and RenderWare units built with the 2003 toolkit. The old default named `/arch:IA32`, which cl 15.00 does not have.
+- **MSVC 2012 `c2.dll`** flag sets now follow `NoahBPeterson/MSVC-2012-Decomp`: default `/O1 /Oy- /Gy /Gr /GS- /MD /EHsc /arch:IA32`, plus the `/GL` (`// build: ltcg`) form. The rubric says what its `forced` markers mean. `import-facts --format c2-csv` writes the same flags.
+
+### Tests
+- The private-shelf test makes its own private profile; a new test checks that Fallout 4 is public and that no shipped profile is private.
+
 ## [0.5.10] — 2026-12-23
 
 Tag fixes found while moving the first f4decomp library claims into ODL.

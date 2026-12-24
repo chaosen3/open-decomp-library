@@ -17,12 +17,8 @@
     {"slug": "proj/msvc2012-c2", "kind": "project", "title": "MSVC 2012 c2.dll (17.00.61030)", "arch": "x86", "compiler": "msvc", "version": "17.00.61030", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc-17.00"}
   ],
   "flag_variants": {
-    "default": "/O1 /Oy- /arch:IA32 /GS- /Gr /GR-",
-    "accepted": [
-      "/O1 /Oy- /arch:IA32 /GS- /Gr /GR-",
-      "/O2 /Oy- /arch:IA32 /GS- /Gr /GR-",
-      "/O1 /Oy- /arch:IA32 /GS- /Gr /GR- /GL"
-    ],
+    "default": "/O1 /Oy- /Gy /Gr /GS- /MD /EHsc /arch:IA32",
+    "accepted": ["/O1 /Oy- /Gy /Gr /GS- /MD /EHsc /arch:IA32", "/O1 /Oy- /Gy /Gr /GS- /MD /EHsc /arch:IA32 /GL", "/O2 /Oy- /Gy /Gr /GS- /MD /EHsc /arch:IA32"],
     "unit_toolchains": {
       "game": "x86/msvc-17.00"
     }
@@ -34,7 +30,7 @@
     "version": "msvc2012-c2-v1",
     "summary": "Clean-room verification rubric for NoahBPeterson/MSVC-2012-Decomp (c2.dll 17.00.61030).",
     "checks": [
-      {"id": "C2-1", "severity": "blocker", "title": "Exact or c2force-proven match", "rule": "Matches c2.dll 17.00.61030 byte-exact under MSVC 2012 x86 (/O1 default or /O2 for PGO-hot functions), or proves PGO block order via c2force."},
+      {"id": "C2-1", "severity": "blocker", "title": "Exact or c2force-proven match", "rule": "Matches c2.dll 17.00.61030 byte-exact under MSVC 2012 x86 (/O1 default; a `// build:` line adds options or `ltcg`), or is proven with c2force: the original block order, and where needed frame padding, shrink-wrapping or register choices, forced inside the real compiler (marker `forced`). A `layout` match does not count until it is forced."},
       {"id": "C2-2", "severity": "blocker", "title": "Free-function __fastcall & MS PDB symbol", "rule": "Preserve __fastcall default convention (/Gr) and exact Microsoft PDB symbol decoration."},
       {"id": "C2-3", "severity": "blocker", "title": "Zero proprietary material", "rule": "No Microsoft binaries, SDK headers, or disassembly dumps in claims or probes."}
     ]

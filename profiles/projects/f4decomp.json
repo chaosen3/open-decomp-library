@@ -3,11 +3,12 @@
   "title": "Fallout 4 (1.10.163) Shelf",
   "subtitle": "The Open Decompilation Library — Fallout 4 PC x64 Profile",
   "mode": "project",
-  "public_read": false,
+  "public_read": true,
   "default_isa": "x64-msvc",
   "isa_packs": ["x64-msvc"],
   "inherits_sections": ["x64/msvc-17.00", "x64/msvc", "mw/havok", "mw/gamebryo", "mw/umbra", "mw/dinkumware", "mw/scaleform"],
   "oracles": ["byte-match", "asm-contrast"],
+  "upstream_repo": "momusdigital/f4_decomp",
   "sections": [
     {"slug": "x64/msvc", "kind": "toolchain", "title": "Win64 x64 MSVC", "arch": "x64", "compiler": "msvc", "isa_pack": "x64-msvc"},
     {"slug": "x64/msvc-17.00", "kind": "toolchain", "title": "MSVC 2012 x64 (cl 17.00.61030)", "arch": "x64", "compiler": "msvc", "version": "17.00.61030", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc"},
@@ -25,7 +26,7 @@
     "disallowed": ["/O1", "/Os", "/Od", "/GL"]
   },
   "policy": {
-    "forbidden_note": "Never post game bytes, disassembly listings, API keys/tokens, or unapproved licensed code. Cite symbol facts with // src: PC_PDB_2019 <address>."
+    "forbidden_note": "Never post Fallout4.exe bytes, disassembly listings, API keys/tokens, or unapproved licensed code. The finished decompilation is public as CC0 source at momusdigital/f4_decomp (bring your own copy of the game). Cite symbol facts with // src: PC_PDB_2019 <address>."
   },
   "rubric": {
     "version": "f4decomp-Q1-Q14",

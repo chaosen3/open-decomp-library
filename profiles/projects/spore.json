@@ -19,12 +19,9 @@
     {"slug": "proj/spore", "kind": "project", "title": "SporeApp.exe (2008 PC)", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc-2008-sp1"}
   ],
   "flag_variants": {
-    "default": "/O2 /Ob2 /Oi /Ot /Oy /GR- /arch:IA32",
-    "accepted": [
-      "/O2 /Ob2 /Oi /Ot /Oy /GR- /arch:IA32",
-      "/O2 /Ob2 /Oi /Ot /Oy- /GR- /arch:IA32",
-      "/O2 /Ob2 /Oi /Ot /Oy /GR- /arch:SSE2"
-    ],
+    "default": "/O2 /MD /Gy /EHsc /TP",
+    "accepted": ["/O2 /MD /Gy /EHsc /TP", "/O2 /MD /Gy /TP /arch:SSE /fp:fast", "/O2 /MD /Gy /TP /arch:SSE /fp:fast /GS-", "/O2 /MD /Gy /EHsc /TP /arch:SSE /fp:fast", "/O2 /MD /Gy /EHsc /TP /GS-", "/vc71 /O2 /MD /Gy /TP"],
+    "havok_2003": "/vc71 /O2 /MD /Gy /TP",
     "unit_toolchains": {
       "havok": "x86/msvc-2003",
       "renderware": "x86/msvc-2003",
