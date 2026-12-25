@@ -115,6 +115,18 @@ class ImpactSortTests(unittest.TestCase):
                 # filters narrow the ranking and its totals
                 mine = store.impact_order(conn, {"author": "nobody"})
                 self.assertEqual(mine, {"ids": [], "applied": 0, "matched": 0})
+                # The tool's own sort, list_claims(sort="results"), ranks every claim as well and then cuts
+                # its page: the two proven claims are the oldest, yet a limit of 2 returns exactly them.
+                by_results = sorted(everything, key=lambda c: (-c["results"]["matched"], -(c["results"]["hit_rate"] or -1.0), c["id"]))
+                self.assertEqual([c["id"] for c in by_results[:2]], [oldest, second])
+                self.assertEqual([c["id"] for c in store.list_claims(conn, {"limit": 2})], list(reversed(ids))[:2])
+                self.assertEqual(store.list_claims(conn, {"sort": "results", "limit": 2}), by_results[:2])
+                self.assertEqual(store.list_claims(conn, {"sort": "results", "limit": 2, "offset": 2}), by_results[2:4])
+                self.assertEqual(store.list_claims(conn, {"sort": "results", "limit": 1000}), by_results)
+                self.assertEqual(store.list_claims(conn, {"sort": "results", "author": "nobody"}), [])
+                self.assertEqual(
+                    [c["id"] for c in app.execute_tool("list_claims", {"sort": "results", "limit": 1}, None)[1]["claims"]], [oldest]
+                )
             finally:
                 conn.close()
             srv = server.create_server(app, "127.0.0.1", 0)

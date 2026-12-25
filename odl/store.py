@@ -1614,19 +1614,32 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *,
         offset = max(0, int(d.get("offset") or 0))
     except (TypeError, ValueError):
         offset = 0
+    if d.get("sort") == "results":
+        # Most matches first over every matching claim, then the page: the answer must not depend on the limit.
+        ranked = sorted(
+            (-(res["matched"] if res else 0), -((res["hit_rate"] if res else None) or -1.0), cid)
+            for cid, res in _results_for_rows(conn, list_claims(conn, d, _ids=True))
+        )
+        return claims_by_ids(conn, [k[2] for k in ranked[offset: offset + limit]])
     rows = conn.execute(
         f"SELECT c.* FROM claims c WHERE {' AND '.join(where)} ORDER BY c.seq DESC LIMIT ? OFFSET ?",
         params + [limit, offset],
     ).fetchall()
-    out = [_hydrate_claim(conn, r, full=False) for r in rows]
-    if d.get("sort") == "results":
-        out.sort(key=lambda c: (-c["results"]["matched"], -(c["results"]["hit_rate"] or -1.0), c["id"]))
-    return out
+    return [_hydrate_claim(conn, r, full=False) for r in rows]
 
 
 def count_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -> int:
     """How many claims list_claims() would return for the same filters with no limit or offset."""
     return list_claims(conn, data, _count=True)  # type: ignore[return-value]
+
+
+def _results_for_rows(conn: sqlite3.Connection, rows: Any) -> list[tuple[str, dict[str, Any] | None]]:
+    """(claim id, its _result_counts()) for rows of (id, author_id); None stands for no recorded results.
+
+    Most claims have none, so only the others cost a per-claim count.
+    """
+    has_results = {r[0] for r in conn.execute("SELECT DISTINCT claim_id FROM applied_records")}
+    return [(r["id"], _result_counts(conn, r["id"], r["author_id"]) if r["id"] in has_results else None) for r in rows]
 
 
 def impact_order(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1636,17 +1649,12 @@ def impact_order(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -
     applied results, agreeing machine checks, then id) and the totals over all of them. The
     catalog's impact sort pages through `ids`, so the ranking covers the library, not one page.
     """
-    rows = list_claims(conn, data, _ids=True)
-    has_results = {r[0] for r in conn.execute("SELECT DISTINCT claim_id FROM applied_records")}
     checks = {r[0]: r[1] for r in conn.execute(
         "SELECT claim_id, COUNT(*) FROM confirmations WHERE is_machine = 1 AND agrees = 1 GROUP BY claim_id"
     )}
     keyed: list[tuple[float, int, int, int, str]] = []
     applied = matched = 0
-    for r in rows:
-        cid = r["id"]  # type: ignore[index]
-        # Most claims have no results yet; only the others need the per-claim count.
-        res = _result_counts(conn, cid, r["author_id"]) if cid in has_results else None  # type: ignore[index]
+    for cid, res in _results_for_rows(conn, list_claims(conn, data, _ids=True)):
         w, m, a = (res["result_weight"], res["matched"], res["applied_total"]) if res else (0.0, 0, 0)
         applied += a
         matched += m
