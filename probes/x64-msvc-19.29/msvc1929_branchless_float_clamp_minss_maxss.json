@@ -1,0 +1,56 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_branchless_float_clamp_minss_maxss",
+  "title": "On MSVC 19.29 x64 /O2, a pure two-sided float clamp lowers branchlessly to maxss + minss while a side-effecting clamp emits comiss + jbe branches",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "branch-layout",
+    "dead-store"
+  ],
+  "patterns": [
+    "cmov-vs-branch",
+    "compare-form"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "minss",
+    "maxss",
+    "branchless"
+  ],
+  "fix": "On MSVC 19.29+, keep a two-sided float clamp free of side effects inside the if-blocks to get branchless maxss + minss; any conditional store forces comiss + jbe branches.",
+  "body": "Unlike MSVC 17.00 (which lowered `if (v < lo) v = lo; if (v > hi) v = hi;` with `comiss` and conditional branches), MSVC 19.29 `/O2` lowers a pure two-sided float clamp branchlessly to `maxss xmm1, xmm0; minss xmm2, xmm1; movaps xmm0, xmm2; ret 0`. Recording a clamp flag to memory inside the `if` bodies disables if-conversion and emits two `comiss` + `jbe` branches with zero `minss`/`maxss`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "extern \"C\" float probe_fn(float v, float lo, float hi) {\n    if (v < lo) v = lo;\n    if (v > hi) v = hi;\n    return v;\n}\n",
+    "source_b": "extern \"C\" float probe_fn(float v, float lo, float hi, int* clamped) {\n    if (v < lo) { v = lo; *clamped = -1; }\n    if (v > hi) { v = hi; *clamped = 1; }\n    return v;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^maxss\\s+xmm1,\\s*xmm0$",
+        "^minss\\s+xmm2,\\s*xmm1$"
+      ],
+      "a_absent": [
+        "\\bcomiss\\b",
+        "^j[a-z]+\\b"
+      ],
+      "b_contains": [
+        "^comiss\\s+",
+        "^jbe\\s+"
+      ],
+      "b_absent": [
+        "\\b(?:min|max)ss\\b"
+      ],
+      "summary": "Pure float clamp lowers branchlessly to maxss + minss; adding conditional memory stores forces comiss + jbe branches."
+    }
+  }
+}

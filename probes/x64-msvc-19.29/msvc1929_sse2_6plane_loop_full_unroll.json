@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_sse2_6plane_loop_full_unroll",
+  "title": "On MSVC 19.29 x64, /O2 fully unrolls a 6-plane SSE2 frustum-cull loop (6 cmpleps, no backedge) while /O1 keeps it rolled",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "branch-layout",
+    "frame-size",
+    "flags"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "sse2",
+    "loop-unroll"
+  ],
+  "fix": "If an MSVC 19.29 target has 6 unrolled SSE2 plane iterations with no loop backedge, ensure the trip count is a compile-time constant (p < 6u) and compiled with /O2 rather than /O1 or MSVC 19.16.",
+  "body": "MSVC 19.29 (VS 2019 16.11) raised its fixed-trip-count SIMD loop unrolling threshold relative to MSVC 17.00 and MSVC 19.16: under /O2, a 6-plane SSE2 AABB-frustum cull loop (`for (uint32_t p = 0; p < 6u; ++p)`) is completely unrolled into 6 inline `cmpleps` blocks with zero loop backedge (`jne`) and a `mov r11, rsp` prologue anchor (whereas MSVC 19.16 /O2 kept the loop rolled). Compiling the same source with /O1 keeps the loop rolled with a single `cmpleps` and a `jne` backedge.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "flags_b": "/O1 /GS- /GR-",
+    "source_a": "#include <stdint.h>\n#include <emmintrin.h>\nstruct Planes { float nx[6], ny[6], nz[6], d[6]; };\nstruct Box4 { float cx[4], cy[4], cz[4], ex[4], ey[4], ez[4]; };\nextern \"C\" uint32_t probe_fn(const Planes* __restrict fr, const Box4* __restrict b) {\n    const __m128 mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));\n    const __m128 zero = _mm_setzero_ps();\n    __m128 cx = _mm_loadu_ps(b->cx), cy = _mm_loadu_ps(b->cy), cz = _mm_loadu_ps(b->cz);\n    __m128 ex = _mm_loadu_ps(b->ex), ey = _mm_loadu_ps(b->ey), ez = _mm_loadu_ps(b->ez);\n    __m128 alive = _mm_castsi128_ps(_mm_set1_epi32(-1));\n    for (uint32_t p = 0; p < 6u; ++p) {\n        __m128 pnx = _mm_set1_ps(fr->nx[p]), pny = _mm_set1_ps(fr->ny[p]);\n        __m128 pnz = _mm_set1_ps(fr->nz[p]), pd  = _mm_set1_ps(fr->d[p]);\n        __m128 dist = _mm_add_ps(_mm_add_ps(_mm_mul_ps(cx, pnx), _mm_mul_ps(cy, pny)),\n                                 _mm_add_ps(_mm_mul_ps(cz, pnz), pd));\n        __m128 rad = _mm_add_ps(_mm_add_ps(_mm_mul_ps(ex, _mm_and_ps(pnx, mask)),\n                                           _mm_mul_ps(ey, _mm_and_ps(pny, mask))),\n                                _mm_mul_ps(ez, _mm_and_ps(pnz, mask)));\n        alive = _mm_and_ps(alive, _mm_cmpge_ps(_mm_add_ps(dist, rad), zero));\n    }\n    return (uint32_t)_mm_movemask_ps(alive);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+r11,\\s*rsp$"
+      ],
+      "a_min_count": {
+        "^cmpleps\\s+": 6
+      },
+      "a_absent": [
+        "^jne\\s+"
+      ],
+      "b_contains": [
+        "^jne\\s+"
+      ],
+      "b_max_count": {
+        "^cmpleps\\s+": 1
+      },
+      "summary": "MSVC 19.29 /O2 fully unrolls the 6-plane SSE2 loop (6 cmpleps, 0 jne); /O1 keeps it rolled (1 cmpleps, 1 jne)."
+    }
+  }
+}

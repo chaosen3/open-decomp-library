@@ -91,19 +91,127 @@ def _probe_msvc_version(cl_path: pathlib.Path) -> tuple[str, str]:
         return "", ""
 
 
-def _vc_include_dirs(cl_path: pathlib.Path) -> tuple[str, ...]:
+def _version_sort_key(name: str) -> tuple[int, ...]:
+    nums = [int(p) for p in re.findall(r"\d+", name)]
+    return tuple(nums) if nums else (0,)
+
+
+def _winsdk10_include_dirs(sdk_root: pathlib.Path) -> list[str]:
+    inc_base = sdk_root / "Include"
+    if not inc_base.is_dir():
+        return []
+    pref_ver = os.environ.get("WINSDK_VERSION", "").strip()
+    ver_dirs: list[pathlib.Path] = []
+    if pref_ver and (inc_base / pref_ver).is_dir():
+        ver_dirs.append(inc_base / pref_ver)
+    else:
+        ver_dirs = sorted(
+            (d for d in inc_base.iterdir() if d.is_dir()),
+            key=lambda d: _version_sort_key(d.name),
+            reverse=True,
+        )
+    out: list[str] = []
+    for vd in ver_dirs[:1]:
+        for sub in ("ucrt", "shared", "um"):
+            cand = vd / sub
+            if cand.is_dir():
+                out.append(str(cand))
+    return out
+
+
+def _vc_include_dirs(cl_path: pathlib.Path, *, include_ucrt: bool = False) -> tuple[str, ...]:
     """Find VC/include and adjacent SDK include dirs relative to a discovered cl.exe."""
     inc: list[str] = []
     cur = cl_path.parent
-    for _ in range(5):
-        cand = cur / "include"
-        if cand.is_dir() and str(cand) not in inc:
-            inc.append(str(cand))
-        vc_cand = cur / "VC" / "include"
-        if vc_cand.is_dir() and str(vc_cand) not in inc:
-            inc.append(str(vc_cand))
+    for _ in range(6):
+        for cand in (cur / "include", cur / "VC" / "include", cur / "SDK" / "Include"):
+            if cand.is_dir() and str(cand) not in inc:
+                inc.append(str(cand))
+        if include_ucrt:
+            wk10 = cur / "Windows Kits" / "10"
+            if wk10.is_dir():
+                for d in _winsdk10_include_dirs(wk10):
+                    if d not in inc:
+                        inc.append(d)
+        if cur.parent == cur:
+            break
         cur = cur.parent
+    if include_ucrt:
+        for env_key in ("WINSDK_ROOT", "WindowsSdkDir"):
+            raw = os.environ.get(env_key, "").strip()
+            if raw and pathlib.Path(raw).is_dir():
+                for d in _winsdk10_include_dirs(pathlib.Path(raw)):
+                    if d not in inc:
+                        inc.append(d)
     return tuple(inc)
+
+
+def _register_msvc_cl(
+    cl: pathlib.Path,
+    arch: str,
+    isa_pack: str,
+    out: dict[str, Toolchain],
+    *,
+    modern: bool = False,
+) -> None:
+    ver, banner_arch = _probe_msvc_version(cl)
+    if not ver:
+        # Skip compilers that fail to start in the current environment
+        return
+    parts = ver.split(".")
+    major_minor = ".".join(parts[:2]) if len(parts) >= 2 else ver
+    maj = int(parts[0]) if parts and parts[0].isdigit() else 0
+    minor = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else -1
+    eff_arch = (
+        "x64" if ("x64" in banner_arch or "amd64" in banner_arch)
+        else ("arm64" if "arm64" in banner_arch
+              else ("x86" if ("80x86" in banner_arch or "x86" in banner_arch) else arch))
+    )
+    eff_isa = "x64-msvc" if eff_arch == "x64" else ("x86-msvc" if eff_arch == "x86" else isa_pack)
+    tid = f"{eff_arch}/msvc-{major_minor}"
+    if tid in out:
+        return
+    aliases = [f"{eff_arch}/msvc-{ver}"]
+    if maj == 19:
+        if minor == 0:
+            aliases.extend([f"{eff_arch}/msvc-2015", f"{eff_arch}/vc14"])
+        elif 10 <= minor <= 19:
+            aliases.extend([f"{eff_arch}/msvc-2017", f"{eff_arch}/msvc-15.9", f"{eff_arch}/vc15"])
+            if major_minor != "19.16":
+                aliases.append(f"{eff_arch}/msvc-19.16")
+            if eff_arch == "x64":
+                aliases.append("msvc-2017")
+        elif 20 <= minor <= 29:
+            aliases.extend([f"{eff_arch}/msvc-2019", f"{eff_arch}/msvc-16.11", f"{eff_arch}/vc16"])
+            if major_minor != "19.29":
+                aliases.append(f"{eff_arch}/msvc-19.29")
+            if eff_arch == "x64":
+                aliases.append("msvc-2019")
+        elif minor >= 30:
+            aliases.extend([f"{eff_arch}/msvc-2022", f"{eff_arch}/vc17"])
+            if eff_arch == "x64":
+                aliases.append("msvc-2022")
+    elif major_minor == "17.00":
+        aliases.append(f"{eff_arch}/msvc-2012")
+    elif major_minor == "15.00":
+        aliases.extend([f"{eff_arch}/msvc-2008", f"{eff_arch}/msvc-2008-sp1"])
+    elif major_minor == "14.00":
+        aliases.append(f"{eff_arch}/msvc-2005")
+    elif major_minor == "13.10":
+        aliases.append(f"{eff_arch}/msvc-2003")
+    elif major_minor == "12.00":
+        aliases.extend([f"{eff_arch}/msvc-6.0", f"{eff_arch}/vc6", f"{eff_arch}/vc6pp5"])
+    dedup_aliases = tuple(dict.fromkeys(a for a in aliases if a != tid))
+    out[tid] = Toolchain(
+        id=tid,
+        driver="msvc",
+        arch=eff_arch,
+        isa_pack=eff_isa,
+        compiler=str(cl),
+        include_dirs=_vc_include_dirs(cl, include_ucrt=(modern or maj >= 19)),
+        version=ver,
+        aliases=dedup_aliases,
+    )
 
 
 def _discover_msvc_root(root: pathlib.Path, out: dict[str, Toolchain]) -> None:
@@ -136,39 +244,54 @@ def _discover_msvc_root(root: pathlib.Path, out: dict[str, Toolchain]) -> None:
             cl = base / rel
             if not cl.is_file():
                 continue
-            ver, banner_arch = _probe_msvc_version(cl)
-            if not ver:
-                # Skip compilers that fail to start in the current environment
+            _register_msvc_cl(cl, arch, isa_pack, out, modern=False)
+
+    # Modern VS 2017/2019/2022+ layout: VC/Tools/MSVC/<14.xx.*>/bin/Host{x64,x86}/{x64,x86,arm64,arm}/cl.exe
+    modern_toolsets: list[pathlib.Path] = []
+    if (root / "bin" / "Hostx64").is_dir() or (root / "bin" / "Hostx86").is_dir():
+        modern_toolsets.append(root)
+
+    edition_roots: list[pathlib.Path] = [root]
+    for ed in ("BuildTools", "Community", "Professional", "Enterprise"):
+        cand = root / ed
+        if cand.is_dir():
+            edition_roots.append(cand)
+    for yr in ("2017", "2019", "2022"):
+        yr_dir = root / yr
+        if yr_dir.is_dir():
+            for ed in ("BuildTools", "Community", "Professional", "Enterprise"):
+                cand = yr_dir / ed
+                if cand.is_dir():
+                    edition_roots.append(cand)
+
+    for er in edition_roots:
+        msvc_base = er / "VC" / "Tools" / "MSVC"
+        if not msvc_base.is_dir():
+            continue
+        for ts_dir in sorted(
+            (d for d in msvc_base.iterdir() if d.is_dir()),
+            key=lambda d: _version_sort_key(d.name),
+            reverse=True,
+        ):
+            if ts_dir not in modern_toolsets:
+                modern_toolsets.append(ts_dir)
+
+    modern_candidates = [
+        ("x64", "x64-msvc", "bin/Hostx64/x64/cl.exe"),
+        ("x64", "x64-msvc", "bin/Hostx86/x64/cl.exe"),
+        ("x86", "x86-msvc", "bin/Hostx64/x86/cl.exe"),
+        ("x86", "x86-msvc", "bin/Hostx86/x86/cl.exe"),
+        ("arm64", "base", "bin/Hostx64/arm64/cl.exe"),
+        ("arm64", "base", "bin/Hostx86/arm64/cl.exe"),
+        ("arm", "base", "bin/Hostx64/arm/cl.exe"),
+        ("arm", "base", "bin/Hostx86/arm/cl.exe"),
+    ]
+    for ts_dir in modern_toolsets:
+        for arch, isa_pack, rel in modern_candidates:
+            cl = ts_dir / rel
+            if not cl.is_file():
                 continue
-            major_minor = ".".join(ver.split(".")[:2]) if "." in ver else ver
-            eff_arch = "x64" if "x64" in banner_arch or "amd64" in banner_arch else (
-                "x86" if "80x86" in banner_arch or "x86" in banner_arch else arch
-            )
-            eff_isa = "x64-msvc" if eff_arch == "x64" else ("x86-msvc" if eff_arch == "x86" else isa_pack)
-            tid = f"{eff_arch}/msvc-{major_minor}"
-            if tid in out:
-                continue
-            aliases = [f"{eff_arch}/msvc-{ver}"]
-            if major_minor == "17.00":
-                aliases.append(f"{eff_arch}/msvc-2012")
-            elif major_minor == "15.00":
-                aliases.extend([f"{eff_arch}/msvc-2008", f"{eff_arch}/msvc-2008-sp1"])
-            elif major_minor == "14.00":
-                aliases.append(f"{eff_arch}/msvc-2005")
-            elif major_minor == "13.10":
-                aliases.append(f"{eff_arch}/msvc-2003")
-            elif major_minor == "12.00":
-                aliases.extend([f"{eff_arch}/msvc-6.0", f"{eff_arch}/vc6", f"{eff_arch}/vc6pp5"])
-            out[tid] = Toolchain(
-                id=tid,
-                driver="msvc",
-                arch=eff_arch,
-                isa_pack=eff_isa,
-                compiler=str(cl),
-                include_dirs=_vc_include_dirs(cl),
-                version=ver,
-                aliases=tuple(aliases),
-            )
+            _register_msvc_cl(cl, arch, isa_pack, out, modern=True)
 
 
 def load_config_file(path: str | pathlib.Path) -> dict[str, Toolchain]:
@@ -210,7 +333,20 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
     if env_roots:
         for part in env_roots.split(os.pathsep):
             if part.strip():
-                roots.append(pathlib.Path(part.strip()))
+                p = pathlib.Path(part.strip())
+                if p not in roots:
+                    roots.append(p)
+    for env_key in ("VCToolsInstallDir", "VCINSTALLDIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            p = pathlib.Path(raw)
+            if p.is_dir() and p not in roots:
+                roots.append(p)
+    for env_key, raw in sorted(os.environ.items()):
+        if re.fullmatch(r"MSVC_[A-Z0-9_]+_ROOT", env_key) and raw.strip():
+            p = pathlib.Path(raw.strip())
+            if p.is_dir() and p not in roots:
+                roots.append(p)
 
     # Walk CWD and up to 5 ancestor directories plus repo root/parent for conventional portable toolchain folders
     # (so running from subfolders such as work/<addr>/ still discovers project-root vs2012/ and toolchains/)
@@ -228,7 +364,11 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
             anchors.append(extra)
     for anchor in anchors:
         for folder in (
+            "vs2022", "vs2019", "vs2017", "vs2015",
+            "msvc-19.29", "msvc-19.16",
             "vs2012", "vs2008", "vc9sp1", "vs2005", "vs2003", "vc71tk", "vc6", "vc6pp5",
+            "toolchains/vs2019", "toolchains/vs2017",
+            "toolchains/msvc-19.29", "toolchains/msvc-19.16",
             "toolchains/vc9sp1", "toolchains/vc71tk", "toolchains/vc6",
             "ext/spore-decomp/work/toolchain/vc9sp1", "ext/spore-decomp/work/toolchain/vc71tk",
         ):

@@ -1,0 +1,44 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_ob2_outlines_loop_helper",
+  "title": "On MSVC 19.16 x64 /O2 (/Ob2), a multi-callsite bounded-loop helper stays outlined while __forceinline inlines all callsites",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "inlining"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "inlining",
+    "ob2"
+  ],
+  "fix": "On MSVC 19.16 /O2, medium bounded-loop helpers with multiple callsites stay outlined by default (unlike MSVC 17.00); add __forceinline if the target binary inlined all callsites.",
+  "body": "MSVC 19.16 tightened the /O2 (/Ob2) inliner cost model relative to MSVC 17.00 (VS 2012): a ~120-byte static helper containing a bounded 8-iteration loop called three times stays outlined as three `call` instructions in 19.16. Marking the helper `__forceinline` overrides the cost threshold and eliminates all three calls.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nstatic uint64_t helper_mix(const uint32_t* data, uint32_t n, uint64_t salt) {\n    uint64_t h = salt ^ 0xcbf29ce484222325ULL;\n    uint32_t limit = (n > 8u) ? 8u : n;\n    for (uint32_t i = 0; i < limit; ++i) {\n        uint64_t v = (uint64_t)data[i];\n        h ^= v;\n        h *= 0x100000001b3ULL;\n        if ((v & 15ULL) == 7ULL) h += (v << 5) ^ (uint64_t)i;\n    }\n    return h ^ (h >> 33);\n}\nextern \"C\" uint64_t probe_fn(const uint32_t* a, const uint32_t* b, uint32_t n, uint64_t seed) {\n    uint64_t t0 = helper_mix(a, n, seed);\n    uint64_t t1 = helper_mix(b, n, t0 ^ 1ULL);\n    uint64_t t2 = helper_mix(a, n >> 1, t1 ^ 2ULL);\n    return t0 ^ t1 ^ t2;\n}\n",
+    "source_b": "#include <stdint.h>\nstatic __forceinline uint64_t helper_mix(const uint32_t* data, uint32_t n, uint64_t salt) {\n    uint64_t h = salt ^ 0xcbf29ce484222325ULL;\n    uint32_t limit = (n > 8u) ? 8u : n;\n    for (uint32_t i = 0; i < limit; ++i) {\n        uint64_t v = (uint64_t)data[i];\n        h ^= v;\n        h *= 0x100000001b3ULL;\n        if ((v & 15ULL) == 7ULL) h += (v << 5) ^ (uint64_t)i;\n    }\n    return h ^ (h >> 33);\n}\nextern \"C\" uint64_t probe_fn(const uint32_t* a, const uint32_t* b, uint32_t n, uint64_t seed) {\n    uint64_t t0 = helper_mix(a, n, seed);\n    uint64_t t1 = helper_mix(b, n, t0 ^ 1ULL);\n    uint64_t t2 = helper_mix(a, n >> 1, t1 ^ 2ULL);\n    return t0 ^ t1 ^ t2;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_min_count": {
+        "^call\\s+": 3
+      },
+      "b_absent": [
+        "^call\\s+"
+      ],
+      "summary": "Plain static helper stays outlined (3 calls) under MSVC 19.16 /O2; __forceinline inlines all 3 callsites."
+    }
+  }
+}

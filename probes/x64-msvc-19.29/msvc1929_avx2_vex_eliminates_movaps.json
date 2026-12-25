@@ -1,0 +1,53 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_avx2_vex_eliminates_movaps",
+  "title": "On MSVC 19.29 x64 /O2, /arch:AVX2 emits 3-operand VEX scalar float ops and eliminates SSE2 destructive-operand movaps copies",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "flags"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "avx2",
+    "vex"
+  ],
+  "fix": "When an MSVC 19.29 x64 function uses 3-operand vmulss/vaddss/vsubss with no movaps register copies, enable /arch:AVX2 (or /arch:AVX) rather than default SSE2.",
+  "body": "Under default x64 SSE2 codegen on MSVC 19.29 `/O2`, destructive 2-operand `mulss`/`addss`/`subss` instructions require extra `movaps` copies (`movaps xmm4, xmm0` and `movaps xmm0, xmm4`) to preserve reused float inputs. Adding `/arch:AVX2` lowers the same expression to non-destructive 3-operand VEX scalar ops (`vmulss`, `vaddss`, `vsubss`) and removes every `movaps` copy.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "flags_b": "/O2 /GS- /GR- /arch:AVX2",
+    "source_a": "extern \"C\" float probe_fn(float a, float b, float c, float d) {\n    float x = a * b + c;\n    float y = a * c - d;\n    return x * y + b * d;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^movaps\\s+xmm4,\\s*xmm0$",
+        "^mulss\\s+"
+      ],
+      "a_absent": [
+        "^v(?:mul|add|sub)ss\\b"
+      ],
+      "b_contains": [
+        "^vmulss\\s+",
+        "^vaddss\\s+",
+        "^vsubss\\s+"
+      ],
+      "b_absent": [
+        "^movaps\\b"
+      ],
+      "summary": "Default SSE2 emits destructive 2-operand mulss/addss with movaps copies; /arch:AVX2 emits 3-operand VEX ops with zero movaps."
+    }
+  }
+}
