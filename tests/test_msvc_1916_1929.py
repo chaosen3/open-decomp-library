@@ -244,6 +244,33 @@ class Msvc1916And1929DetectorParityTests(unittest.TestCase):
             {"simd-move"},
             set(),
         ),
+        "fma_contraction_within_avx2": (
+            _ab(
+                "vmulss xmm0, xmm0, xmm1\nvaddss xmm0, xmm0, xmm2\nret 0",
+                "vfmadd231ss xmm2, xmm0, xmm1\nvmovaps xmm0, xmm2\nret 0",
+            ),
+            {"flags"},
+            {"simd-move"},
+            set(),
+        ),
+        "negative_imm_not_eh_frame": (
+            _ab(
+                "xor r8d, -2128831035\nadd r8d, -86135020\nret 0",
+                "xor r9d, -2128831035\nadd r9d, -86135020\nret 0",
+            ),
+            {"register-swap"},
+            set(),
+            {"eh-frame"},
+        ),
+        "genuine_eh_state_minus_two": (
+            _ab(
+                "mov qword ptr [rsp+32], -2\nret 0",
+                "xor eax, eax\nret 0",
+            ),
+            {"eh-frame"},
+            set(),
+            set(),
+        ),
         "vex_3op_commutative_swap": (
             _ab(
                 "vmulss xmm0, xmm1, xmm2\nret 0",

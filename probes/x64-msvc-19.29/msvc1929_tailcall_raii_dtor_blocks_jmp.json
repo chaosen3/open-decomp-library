@@ -1,0 +1,59 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_tailcall_raii_dtor_blocks_jmp",
+  "title": "On MSVC 19.29 x64 /O2, returning sink(*p + 1) emits sibling jmp whereas an active RAII scope guard forces call + home-slot save + ret",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "tail-call",
+    "frame-size",
+    "home-slot"
+  ],
+  "patterns": [
+    "call-target",
+    "return-shape"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "tail-call",
+    "raii",
+    "home-slot"
+  ],
+  "fix": "When MSVC 19.29 replaces a sibling jmp tail call with home-slot saves (mov [rsp+8], rbx), call, and ret 0, check for a local object with a non-trivial destructor live at the return statement; scoping the guard before the return restores the tail jmp.",
+  "body": "Under `/O2`, returning `sink(*p + 1)` directly lets MSVC 19.29 emit `mov ecx, dword ptr [rcx]; inc ecx; jmp sink` with zero stack frame. Keeping a `Scope` local whose destructor calls `cleanup(v)` alive across the return statement forces the callee's return value to be saved in `rbx` (using Win64 home slot `mov qword ptr [rsp+8], rbx`) across `call sink` and `call cleanup`, blocking tail-call optimization.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "extern \"C\" int sink(int);\nextern \"C\" int probe_fn(const int* p) {\n    return sink(*p + 1);\n}\n",
+    "source_b": "extern \"C\" int sink(int);\nextern \"C\" void cleanup(int);\nstruct Scope {\n    int v;\n    ~Scope() { cleanup(v); }\n};\nextern \"C\" int probe_fn(const int* p) {\n    Scope s{*p};\n    return sink(*p + 1);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^jmp\\s+sink$"
+      ],
+      "a_absent": [
+        "^call\\b",
+        "^sub\\s+rsp,",
+        "^ret\\b"
+      ],
+      "b_contains": [
+        "^mov\\s+qword ptr \\[rsp\\+8\\],\\s*rbx$",
+        "^call\\s+sink$",
+        "^call\\s+cleanup$",
+        "^ret\\s+0$"
+      ],
+      "b_absent": [
+        "^jmp\\s+sink$"
+      ],
+      "summary": "Direct return emits sibling jmp sink; an active RAII destructor blocks tail-call optimization and emits home-slot save + call + cleanup + ret 0."
+    }
+  }
+}

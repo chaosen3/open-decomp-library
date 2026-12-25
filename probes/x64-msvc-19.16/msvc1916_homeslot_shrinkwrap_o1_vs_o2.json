@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_homeslot_shrinkwrap_o1_vs_o2",
+  "title": "On MSVC 19.16 x64, /O1 saves rbx unconditionally in Win64 home slot [rsp+8] whereas /O2 shrink-wraps the save past the loop guard",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "home-slot",
+    "register-swap"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "home-slot",
+    "shrink-wrap",
+    "o1-vs-o2"
+  ],
+  "fix": "When a Win64 prologue omits mov qword ptr [rsp+8], rbx and instead saves rbx at [rsp+48] after an early-exit branch, check /O2 versus /O1: /O2 shrink-wraps non-volatile home-slot saves into the guarded cold path.",
+  "body": "Win64 MSVC uses the caller's 32-byte shadow space ([rsp+8..0x20]) to spill non-volatile GPRs without extra pushes. On a call loop guarded by `n <= 0`, MSVC 19.16 `/O1` saves `rbx`, `rsi`, and `rdi` unconditionally in the prologue (`mov qword ptr [rsp+8], rbx`), whereas `/O2` shrink-wraps the `rbx` save past `test edx, edx; jle` into `[rsp+48]` (after `push r14` and `sub rsp, 32`) so zero-trip calls skip saving and restoring `rbx`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O1 /GS-",
+    "flags_b": "/O2 /GS-",
+    "source_a": "extern \"C\" int step(int);\nextern \"C\" int probe_fn(int* p, int n) {\n    int sum = 0;\n    for (int i = 0; i < n; ++i) {\n        sum += step(p[i]);\n    }\n    return sum;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+qword ptr \\[rsp\\+8\\],\\s*rbx$"
+      ],
+      "a_absent": [
+        "^mov\\s+qword ptr \\[rsp\\+48\\],\\s*rbx$"
+      ],
+      "b_contains": [
+        "^mov\\s+qword ptr \\[rsp\\+48\\],\\s*rbx$"
+      ],
+      "b_absent": [
+        "^mov\\s+qword ptr \\[rsp\\+8\\],\\s*rbx$"
+      ],
+      "b_order": [
+        "^test\\s+edx,\\s*edx$",
+        "^jle\\s+",
+        "^mov\\s+qword ptr \\[rsp\\+48\\],\\s*rbx$"
+      ],
+      "summary": "/O1 saves rbx unconditionally into prologue home slot [rsp+8]; /O2 shrink-wraps the save past jle into [rsp+48]."
+    }
+  }
+}

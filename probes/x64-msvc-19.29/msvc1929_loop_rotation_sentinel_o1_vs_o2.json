@@ -1,0 +1,53 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_loop_rotation_sentinel_o1_vs_o2",
+  "title": "On MSVC 19.29 x64, /O1 enters a sentinel while (*p != 0) loop via jmp-to-test whereas /O2 rotates the loop with a pre-loaded entry guard",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "loop-rotation",
+    "branch-layout"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "loop-rotation",
+    "sentinel-loop",
+    "o1-vs-o2"
+  ],
+  "fix": "When a sentinel-terminated while (*p != 0) loop begins with jmp short into a bottom mov+test+jne rather than hoisting the initial load and test+je before the body, check /O1 versus /O2.",
+  "body": "On a zero-terminated array scan `while (*p != 0)`, MSVC 19.29 `/O1` saves code size by emitting `jmp short` directly into the bottom `mov edx, dword ptr [rcx]; test edx, edx; jne` check. Under `/O2`, the optimizer rotates the loop by hoisting an initial `mov edx, dword ptr [rcx]; xor eax, eax; test edx, edx; je` guard above the body so non-empty inputs fall straight through.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O1 /GS-",
+    "flags_b": "/O2 /GS-",
+    "source_a": "extern \"C\" int probe_fn(const int* p) {\n    int s = 0;\n    while (*p != 0) {\n        s += *p;\n        ++p;\n    }\n    return s;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^jmp\\s+short\\s+",
+        "^jne\\s+short\\s+"
+      ],
+      "a_absent": [
+        "^je\\s+short\\s+"
+      ],
+      "b_contains": [
+        "^mov\\s+edx,\\s*dword ptr \\[rcx\\]$",
+        "^je\\s+short\\s+",
+        "^jne\\s+short\\s+"
+      ],
+      "b_absent": [
+        "^jmp\\s+"
+      ],
+      "summary": "/O1 jumps into the bottom sentinel load+test via jmp short; /O2 rotates the loop with a pre-loaded entry guard and je."
+    }
+  }
+}

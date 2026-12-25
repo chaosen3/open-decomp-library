@@ -44,6 +44,7 @@
   var RE_SSE_LEGACY = /^(?:mov(?:aps|ups|apd|upd|dqa|dqu|ss|sd|lps|hps|lpd|hpd)|(?:add|sub|mul|div|min|max|and|or|xor|shuf|unpck|cmp|u?comi)[ps][sd]|p(?:add|sub|mul|and|or|xor|shuf)[a-z0-9]*)\b/;
   var RE_FMINMAX = /^v?(?:min|max)[ps][sd]\b/;
   var RE_FCOMI = /^v?u?comis[sd]\b/;
+  var RE_FMA = /^vf(?:n?m(?:add|sub))[0-9]{3}[ps][sd]\b/;
   var RE_DEC = /^dec\s+[a-z0-9]+$/;
   var RE_SUB1 = /^sub\s+[a-z0-9]+,\s*(?:1|0x1)$/;
   var RE_INC = /^inc\s+[a-z0-9]+$/;
@@ -911,7 +912,7 @@
       }
     }
     if (dets.has("eh-frame-x64")) {
-      if (low.indexOf("0xfffffffffffffffe") !== -1 || low.indexOf("cxxframehandler") !== -1 || low.indexOf("unwind") !== -1 || low.indexOf(", -2") !== -1) {
+      if (low.indexOf("0xfffffffffffffffe") !== -1 || low.indexOf("cxxframehandler") !== -1 || low.indexOf("unwind") !== -1 || /,\s*-2(?:\b|$)/.test(low)) {
         addSym("eh-frame", "Win64 exception-handling frame state or handler differs", 2);
       }
     }
@@ -1049,11 +1050,15 @@
       var simdOdd = go.filter(function (x) { return gn.indexOf(x) === -1; }).length + gn.filter(function (x) { return go.indexOf(x) === -1; }).length;
       var vexO = cnt(orig, function (r) { return RE_VEX_SIMD.test(r); }), vexN = cnt(new_, function (r) { return RE_VEX_SIMD.test(r); });
       var sseO = cnt(orig, function (r) { return RE_SSE_LEGACY.test(r); }), sseN = cnt(new_, function (r) { return RE_SSE_LEGACY.test(r); });
+      var fmaO = cnt(orig, function (r) { return RE_FMA.test(r); }), fmaN = cnt(new_, function (r) { return RE_FMA.test(r); });
       var vexMismatch = ((vexO > 0) !== (vexN > 0) && (sseO > 0 || sseN > 0)) ? Math.abs(vexO - vexN) : 0;
+      var fmaMismatch = ((fmaO > 0) !== (fmaN > 0)) ? Math.abs(fmaO - fmaN) : 0;
       if (vexMismatch > 0) {
         addSym("flags", "one side uses AVX/VEX/FMA instructions while the other uses legacy SSE (/arch:AVX2 mismatch)", vexMismatch);
+      } else if (fmaMismatch > 0) {
+        addSym("flags", "one side contracts multiply-add into FMA (vfmadd/vfmsub) while the other does not (/fp:fast or /arch:AVX2)", fmaMismatch);
       }
-      addPat("simd-move", simdOdd + vexMismatch, "different SSE/AVX move or VEX vector encodings are used");
+      addPat("simd-move", simdOdd + vexMismatch + fmaMismatch, "different SSE/AVX move or VEX/FMA vector encodings are used");
       var sseSw = pairs.filter(function (pr) { return sseRowSwap(pr[0], pr[1], pack); }).length;
       var isMemOp = function (r) { return r.indexOf("[") !== -1 || r.indexOf(" ptr ") !== -1; };
       var sseMemO = new Set(orig.filter(function (r) { return RE_SSE_COMM.test(r) && isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));

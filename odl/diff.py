@@ -779,6 +779,7 @@ _SSE_LEGACY = re.compile(
 )
 _FMINMAX_X = re.compile(r"^v?(?:min|max)[ps][sd]\b")
 _FCOMI_X = re.compile(r"^v?u?comis[sd]\b")
+_FMA_X = re.compile(r"^vf(?:n?m(?:add|sub))[0-9]{3}[ps][sd]\b")
 _DEC_X = re.compile(r"^dec\s+[a-z0-9]+$")
 _SUB1_X = re.compile(r"^sub\s+[a-z0-9]+,\s*(?:1|0x1)$")
 _INC_X = re.compile(r"^inc\s+[a-z0-9]+$")
@@ -817,7 +818,7 @@ def _det_home_slot(ctx: dict[str, Any]) -> None:
 
 def _det_eh_x64(ctx: dict[str, Any]) -> None:
     low = ctx["low"]
-    if "0xfffffffffffffffe" in low or "cxxframehandler" in low or "unwind" in low or ", -2" in low:
+    if "0xfffffffffffffffe" in low or "cxxframehandler" in low or "unwind" in low or re.search(r",\s*-2(?:\b|$)", low):
         ctx["add_sym"]("eh-frame", "Win64 exception-handling frame state or handler differs", 2)
 
 
@@ -976,10 +977,14 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     kinds = set(go) ^ set(gn)
     vex_o, vex_n = cnt(orig, _VEX_SIMD.match), cnt(new, _VEX_SIMD.match)
     sse_o, sse_n = cnt(orig, _SSE_LEGACY.match), cnt(new, _SSE_LEGACY.match)
+    fma_o, fma_n = cnt(orig, _FMA_X.match), cnt(new, _FMA_X.match)
     vex_mismatch = abs(vex_o - vex_n) if ((vex_o > 0) != (vex_n > 0) and (sse_o > 0 or sse_n > 0)) else 0
+    fma_mismatch = abs(fma_o - fma_n) if ((fma_o > 0) != (fma_n > 0)) else 0
     if vex_mismatch:
         ctx["add_sym"]("flags", "one side uses AVX/VEX/FMA instructions while the other uses legacy SSE (/arch:AVX2 mismatch)", vex_mismatch)
-    add_pat("simd-move", sum(go.count(k) + gn.count(k) for k in kinds) + vex_mismatch, "different SSE/AVX move or VEX vector encodings are used")
+    elif fma_mismatch:
+        ctx["add_sym"]("flags", "one side contracts multiply-add into FMA (vfmadd/vfmsub) while the other does not (/fp:fast or /arch:AVX2)", fma_mismatch)
+    add_pat("simd-move", sum(go.count(k) + gn.count(k) for k in kinds) + vex_mismatch + fma_mismatch, "different SSE/AVX move or VEX/FMA vector encodings are used")
     sse_sw = sum(1 for l, r in pairs if _sse_row_swap(l, r, pack))
     # Also detect memory-folded commutative SSE swaps:
     # e.g. `movaps xmm0, [m]; mulps xmm0, xmm1` vs `mulps xmm1, [m]`

@@ -1,0 +1,45 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_align_mask_imm_diff",
+  "title": "On MSVC 19.29 x64 /O2, power-of-two round-up (x + N - 1) & ~(N - 1) lowers to lea [rcx+N-1] + and rax, -N with exact immediate constants",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [],
+  "patterns": [
+    "imm-diff"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "imm-diff",
+    "alignment",
+    "bitmask"
+  ],
+  "fix": "When lea rax, [rcx+imm] and and rax, -align match in structure but differ in immediate operands (such as +15 / -16 vs +63 / -64), check the alignment constant (16-byte SIMD vs 64-byte cache line) or sizeof(T) multiplier.",
+  "body": "MSVC 19.29 lowers power-of-two address round-up `(x + (N - 1)) & ~(N - 1)` into a tight two-instruction sequence: `lea rax, qword ptr [rcx+(N-1)]` followed by `and rax, -N`. Changing the alignment boundary from 16 bytes (SSE) to 64 bytes (cache line) preserves identical instruction shape while shifting only the two immediate operands (`15`/`-16` vs `63`/`-64`).",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <stdint.h>\nextern \"C\" uint64_t probe_fn(uint64_t x) {\n    return (x + 15u) & ~15ull;\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" uint64_t probe_fn(uint64_t x) {\n    return (x + 63u) & ~63ull;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^lea\\s+rax,\\s*qword ptr \\[rcx\\+15\\]$",
+        "^and\\s+rax,\\s*-16$"
+      ],
+      "b_contains": [
+        "^lea\\s+rax,\\s*qword ptr \\[rcx\\+63\\]$",
+        "^and\\s+rax,\\s*-64$"
+      ],
+      "summary": "16-byte round-up emits lea [rcx+15] + and rax, -16; 64-byte round-up keeps identical shape with immediates +63 and -64."
+    }
+  }
+}

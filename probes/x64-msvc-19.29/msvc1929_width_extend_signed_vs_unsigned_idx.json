@@ -1,0 +1,51 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_width_extend_signed_vs_unsigned_idx",
+  "title": "On MSVC 19.29 x64 /O2, signed int32_t array index arr[idx + 1] emits movsxd + +4 displacement whereas uint32_t emits 32-bit zero-extending lea",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [],
+  "patterns": [
+    "width-extend"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "movsxd",
+    "width-extend",
+    "signedness"
+  ],
+  "fix": "When MSVC 19.29 emits movsxd rax, edx + [rcx+rax*4+4] instead of lea eax, [rdx+1] + [rcx+rax*4] (or vice versa), match the index parameter's signedness (int32_t vs uint32_t): signed overflow UB permits folding +1 into the addressing displacement.",
+  "body": "For `arr[idx + 1]` with signed `int32_t idx`, MSVC 19.29 relies on signed overflow being undefined to sign-extend `idx` once (`movsxd rax, edx`) and fold `+ 1` into the scaled displacement (`dword ptr [rcx+rax*4+4]`). For unsigned `uint32_t idx`, modulo-2^32 wraparound must occur before widening, so MSVC emits 32-bit `lea eax, dword ptr [rdx+1]` (which implicitly zero-extends into `rax` with no `movsxd`) followed by `dword ptr [rcx+rax*4]`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <stdint.h>\nextern \"C\" int probe_fn(const int* arr, int32_t idx) {\n    return arr[idx + 1];\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" int probe_fn(const int* arr, uint32_t idx) {\n    return arr[idx + 1];\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^movsxd\\s+rax,\\s*edx$",
+        "^mov\\s+eax,\\s*dword ptr \\[rcx\\+rax\\*4\\+4\\]$"
+      ],
+      "a_absent": [
+        "^lea\\b"
+      ],
+      "b_contains": [
+        "^lea\\s+eax,\\s*dword ptr \\[rdx\\+1\\]$",
+        "^mov\\s+eax,\\s*dword ptr \\[rcx\\+rax\\*4\\]$"
+      ],
+      "b_absent": [
+        "^movsxd\\b"
+      ],
+      "summary": "Signed int32_t idx emits movsxd rax, edx + [rcx+rax*4+4]; unsigned uint32_t idx emits zero-extending lea eax, [rdx+1] + [rcx+rax*4]."
+    }
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_interlocked_xadd_lock_prefix",
+  "title": "On MSVC 19.16 x64 /O2, _InterlockedExchangeAdd lowers to atomic lock xadd whereas non-atomic fetch-add emits mov + add + mov",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "dead-store"
+  ],
+  "patterns": [
+    "lock-prefix"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "lock-prefix",
+    "xadd",
+    "interlocked",
+    "atomic"
+  ],
+  "fix": "When the target binary uses lock xadd dword ptr [rcx], reg instead of separate load, add, and store instructions, replace the plain fetch-add with _InterlockedExchangeAdd (from <intrin.h>).",
+  "body": "MSVC 19.16 lowers `_InterlockedExchangeAdd(p, v)` directly to a single bus-locked `lock xadd dword ptr [rcx], edx` followed by `mov eax, edx` to return the prior value. The non-atomic equivalent `long old = *p; *p = old + v; return old;` compiles to three unlocked instructions (`mov eax, [rcx]; add edx, eax; mov [rcx], edx`) with no `lock` prefix.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <intrin.h>\nextern \"C\" long probe_fn(volatile long* p, long v) {\n    return _InterlockedExchangeAdd(p, v);\n}\n",
+    "source_b": "extern \"C\" long probe_fn(long* p, long v) {\n    long old = *p;\n    *p = old + v;\n    return old;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^lock\\s+xadd\\s+dword ptr \\[rcx\\],\\s*edx$"
+      ],
+      "a_absent": [
+        "^add\\s+"
+      ],
+      "b_contains": [
+        "^mov\\s+eax,\\s*dword ptr \\[rcx\\]$",
+        "^add\\s+edx,\\s*eax$",
+        "^mov\\s+dword ptr \\[rcx\\],\\s*edx$"
+      ],
+      "b_absent": [
+        "^lock\\b",
+        "\\bxadd\\b"
+      ],
+      "summary": "_InterlockedExchangeAdd emits atomic lock xadd dword ptr [rcx], edx; non-atomic fetch-add emits unlocked mov + add + mov."
+    }
+  }
+}
