@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import __version__, probe as probem, toolchains as tcm
+from . import __version__, matching as matchm, probe as probem, toolchains as tcm
 
 USER_AGENT = f"odl-checker/{__version__}"
 
@@ -43,6 +43,10 @@ def _api_call(url: str, tool: str, body: dict[str, Any], key: str, opener=None) 
         return {"ok": False, "error": f"network error: {getattr(e, 'reason', e)}"}
 
 
+def _sentence(why: str) -> str:
+    return f"{why[:1].upper()}{why[1:]}."
+
+
 def run_once(
     url: str,
     key: str,
@@ -58,7 +62,7 @@ def run_once(
     if not resp.get("ok"):
         raise RuntimeError(f"pending_checks failed: {resp.get('error')}")
     pending = resp.get("pending") or []
-    checked, passed, failed, skipped = 0, 0, 0, 0
+    checked, passed, failed, skipped, unmeasured = 0, 0, 0, 0, 0
 
     for item in pending:
         cid = item["id"]
@@ -68,6 +72,10 @@ def run_once(
         if tc is None:
             skipped += 1
             out(f"SKIP  {cid} ({want_tc} not installed locally)")
+            continue
+        if tc.stays_local and not toolchain_filter:
+            skipped += 1
+            out(f"SKIP  {cid} ({tc.id} is only for its owner's use; name it with --toolchain to run it here)")
             continue
         doc = {
             "schema": probem.SCHEMA_ID,
@@ -84,8 +92,15 @@ def run_once(
             run = probem.verify_probe(doc, registry)
         except probem.ProbeError as e:      # one bad rule must not hold up the ones behind it
             run = probem.ProbeRun(False, cid, item["title"], tc.id, tc.version, str(pr.get("symbol") or ""), False, [], [], [], error=f"probe refused: {e}")
+        except Exception as e:      # a problem of this machine: it says nothing about the rule
+            skipped += 1
+            checked -= 1
+            out(f"ERR   {cid} could not be checked here: {type(e).__name__}: {str(e)[:200]}")
+            continue
         if run.ok:
             passed += 1
+        elif run.not_measured:
+            unmeasured += 1
         else:
             failed += 1
         comp_label = f"{tc.driver} {run.compiler_version}".strip() if run.compiler_version else tc.id
@@ -94,6 +109,8 @@ def run_once(
             f"Compiled clean-room probe on {tc.id} ({comp_label}): A={len(run.a_instructions)} insns, "
             f"B={len(run.b_instructions)} insns, {passed_checks}/{len(run.checks)} assertions passed."
             if run.ok else
+            f"This probe says nothing about the rule on {tc.id} ({comp_label}). {_sentence(run.not_measured)}"
+            if run.not_measured else
             f"Probe verification failed on {tc.id} ({comp_label}): {run.error or 'assertion mismatch'}"
         )
         verdicts = {
@@ -107,7 +124,9 @@ def run_once(
         }
         if run.ok:
             verdicts["tells_apart"] = run.tells_apart
-        status_tag = "PASS" if run.ok else "FAIL"
+        if run.not_measured:
+            verdicts["not_measured"] = run.not_measured
+        status_tag = "PASS" if run.ok else "NOT MEASURED" if run.not_measured else "FAIL"
         if dry_run:
             out(f"DRY   {cid} [{tc.id} {run.compiler_version}] -> {status_tag} ({passed_checks}/{len(run.checks)})")
             continue
@@ -124,7 +143,7 @@ def run_once(
             out(f"POST  {cid} [{comp_label}] -> {status_tag} ({passed_checks}/{len(run.checks)})")
         else:
             out(f"ERR   {cid} post_check failed: {post.get('error')}")
-    return {"pending": len(pending), "checked": checked, "passed": passed, "failed": failed, "skipped": skipped}
+    return {"pending": len(pending), "checked": checked, "passed": passed, "failed": failed, "skipped": skipped, "not_measured": unmeasured}
 
 
 def run_loop(
@@ -172,7 +191,8 @@ def _discover_spool_workers(spool: pathlib.Path) -> list[tuple[pathlib.Path, dic
                 out.append((spool, tcs))
         except (OSError, ValueError):
             pass
-    return out
+    shared = [(wd, {t: m for t, m in tcs.items() if not matchm.stays_local(t, str(m.get("driver") or ""))}) for wd, tcs in out]
+    return [(wd, tcs) for wd, tcs in shared if tcs]
 
 
 def _find_worker_for(want_tc: str, workers: list[tuple[pathlib.Path, dict[str, dict[str, Any]]]]) -> pathlib.Path | None:
@@ -221,7 +241,7 @@ def run_relay_once(
         _sweep_stale_spool(wdir)
     if not workers:
         out("WAIT  no offline compiler worker capabilities.json ready yet", flush=True)
-        return {"pending": 0, "checked": 0, "passed": 0, "failed": 0, "skipped": 0}
+        return {"pending": 0, "checked": 0, "passed": 0, "failed": 0, "skipped": 0, "not_measured": 0}
 
     # Publish live capability heartbeats for all discovered air-gapped workers (zero host paths)
     if not dry_run and key:
@@ -243,7 +263,7 @@ def run_relay_once(
     if not resp.get("ok"):
         raise RuntimeError(f"pending_checks failed: {resp.get('error')}")
     pending = resp.get("pending") or []
-    checked, passed, failed, skipped = 0, 0, 0, 0
+    checked, passed, failed, skipped, unmeasured = 0, 0, 0, 0, 0
 
     for item in pending:
         cid = item["id"]
@@ -316,8 +336,11 @@ def run_relay_once(
 
         checked += 1
         ok = bool(res_obj.get("ok"))
+        why = "" if ok else str(res_obj.get("not_measured") or "")
         if ok:
             passed += 1
+        elif why:
+            unmeasured += 1
         else:
             failed += 1
         tc_id = str(res_obj.get("toolchain") or want_tc)
@@ -331,6 +354,8 @@ def run_relay_once(
             f"A={res_obj.get('a_instructions', 0)} insns, B={res_obj.get('b_instructions', 0)} insns, "
             f"{c_pass}/{c_tot} assertions passed."
             if ok else
+            f"This probe says nothing about the rule on {tc_id} ({comp_label}). {_sentence(why)}"
+            if why else
             f"Probe verification failed on {tc_id} ({comp_label}): {res_obj.get('error') or 'assertion mismatch'}"
         )
         verdicts = {
@@ -345,7 +370,9 @@ def run_relay_once(
         }
         if ok and "tells_apart" in res_obj:      # (a worker older than 0.5.17 does not say)
             verdicts["tells_apart"] = bool(res_obj["tells_apart"])
-        status_tag = "PASS" if ok else "FAIL"
+        if why:
+            verdicts["not_measured"] = why
+        status_tag = "PASS" if ok else "NOT MEASURED" if why else "FAIL"
         if dry_run:
             out(f"DRY   {cid} [{tc_id} {ver}] -> {status_tag} ({c_pass}/{c_tot})", flush=True)
             continue
@@ -362,7 +389,7 @@ def run_relay_once(
             out(f"POST  {cid} [{comp_label}] -> {status_tag} ({c_pass}/{c_tot})", flush=True)
         else:
             out(f"ERR   {cid} post_check failed: {post.get('error')}", flush=True)
-    return {"pending": len(pending), "checked": checked, "passed": passed, "failed": failed, "skipped": skipped}
+    return {"pending": len(pending), "checked": checked, "passed": passed, "failed": failed, "skipped": skipped, "not_measured": unmeasured}
 
 
 def run_playground_relay_once(

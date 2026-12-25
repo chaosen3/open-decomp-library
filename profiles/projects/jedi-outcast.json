@@ -1,7 +1,7 @@
 {
   "id": "jedi-outcast",
   "title": "Jedi Knight II: Jedi Outcast (1.04) Shelf",
-  "subtitle": "Official GPLv2 Source Reference (Raven Software, 2013) — Win32 VC++ 6.0 SP5 & Mac PowerPC CodeWarrior (PEF/MSL) · id Tech 3 / Ghoul2",
+  "subtitle": "Official GPLv2 Source Reference (Raven Software, 2013) — Win32 VC++ 6.0 SP5 + Processor Pack & Mac PowerPC CodeWarrior (PEF/MSL) · id Tech 3 / Ghoul2",
   "mode": "project",
   "public_read": true,
   "default_isa": "x86-msvc",
@@ -12,10 +12,10 @@
   "source_status": "Official GPLv2 source released (Raven Software, 2013)",
   "sections": [
     {"slug": "x86/msvc", "kind": "toolchain", "title": "Win32 x86 MSVC", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
-    {"slug": "x86/msvc-6.0", "kind": "toolchain", "title": "MSVC 6.0 SP5 x86 (cl 12.00.9044)", "arch": "x86", "compiler": "msvc", "version": "12.00.9044", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc"},
+    {"slug": "x86/msvc-6.0", "kind": "toolchain", "title": "MSVC 6.0 SP5 + Processor Pack x86 (cl 12.00.8804, C2 build 9044)", "arch": "x86", "compiler": "msvc", "version": "12.00.8804", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc"},
     {"slug": "mw/idtech3", "kind": "middleware", "title": "id Tech 3 / Raven Ghoul2 Engine", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
     {"slug": "mw/dinkumware", "kind": "middleware", "title": "Dinkumware VC6 STL", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
-    {"slug": "proj/jedi-outcast", "kind": "project", "title": "Jedi Knight II: Jedi Outcast (Source Reference)", "arch": "x86", "compiler": "msvc", "version": "12.00.9044", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc-6.0"}
+    {"slug": "proj/jedi-outcast", "kind": "project", "title": "Jedi Knight II: Jedi Outcast (Source Reference)", "arch": "x86", "compiler": "msvc", "version": "12.00.8804", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc-6.0"}
   ],
   "flag_variants": {
     "default": "/O2 /Ob2 /Oi /Ot /G6 /GA /GF /ML",
@@ -29,9 +29,9 @@
   },
   "rubric": {
     "version": "jedi-outcast-ref-v1",
-    "summary": "Ground-truth compiler-behavior reference profile for Star Wars Jedi Knight II: Jedi Outcast (official GPLv2 source released by Raven Software in 2013; built with VC++ 6.0 SP5 cl 12.00.9044).",
+    "summary": "Ground-truth compiler-behavior reference profile for Star Wars Jedi Knight II: Jedi Outcast (official GPLv2 source released by Raven Software in 2013; built with VC++ 6.0 SP5 with the Processor Pack, x86/msvc-6.0-sp5pp).",
     "checks": [
-      {"id": "JK2-1", "severity": "blocker", "title": "VC++ 6.0 SP5 codegen reference", "rule": "Use clean-room synthetic probes to characterize VC6 x87 FPU (/Op vs default), /Ob1 vs /Ob2, and __cdecl/__thiscall conventions."},
+      {"id": "JK2-1", "severity": "blocker", "title": "VC++ 6.0 SP5 + Processor Pack codegen reference", "rule": "Use clean-room synthetic probes on x86/msvc-6.0-sp5pp to characterize VC6 x87 FPU (/Op vs default), /Ob1 vs /Ob2, and __cdecl/__thiscall conventions."},
       {"id": "JK2-2", "severity": "blocker", "title": "Clean-room licensing boundary", "rule": "Never paste GPLv2 source code, retail binary bytes, or disassembly into ODL; express compiler findings as minimal clean-room synthetic probes."}
     ]
   }

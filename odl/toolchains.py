@@ -14,14 +14,18 @@ import pathlib
 import platform
 import re
 import shutil
+import struct
 import subprocess
+import sys
 from typing import Any
+
+from . import matching as matchm
 
 
 @dataclasses.dataclass(frozen=True)
 class Toolchain:
     id: str                         # e.g. 'x64/msvc-17.00', 'x86/msvc-2008-sp1', 'ppc/mwcc-2.4.7', 'mips/ido-5.3'
-    driver: str                     # 'msvc' | 'gcc' | 'clang' | 'mwcc' | 'ido' | 'command'
+    driver: str                     # 'msvc' | 'gcc' | 'clang' | 'mwcc' | 'ido' | 'borland' | 'command'
     arch: str                       # 'x64' | 'x86' | 'arm' | 'arm64' | 'ppc' | 'mips'
     isa_pack: str                   # 'x64-msvc' | 'x86-msvc' | 'ppc-mwcc' | 'mips-ido' | 'base'
     compiler: str                   # executable path
@@ -34,6 +38,12 @@ class Toolchain:
     disassembler: str = ""          # optional objdump / llvm-objdump path for ELF object drivers (ido/mwcc/gcc/clang)
     parser: str = ""                # optional ASM parser override: 'msvc' | 'gnu' | 'mwcc' | 'objdump'
     extra_flags: tuple[str, ...] = ()  # always prepended compiler flags (e.g. '--target=x86_64-linux-gnu')
+    private: bool = False           # keep any compiler to yourself, as `stays_local` does for Borland's
+
+    @property
+    def stays_local(self) -> bool:
+        """Whether this compiler is not for other people's probes (see `matching.stays_local`)."""
+        return self.private or any(matchm.stays_local(name, kind) for name in (self.id, *self.aliases) for kind in (self.driver, self.parser))
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -54,7 +64,14 @@ class Toolchain:
             d["parser"] = self.parser
         if self.extra_flags:
             d["extra_flags"] = list(self.extra_flags)
+        if self.stays_local:
+            d["stays_local"] = True
         return d
+
+
+def shareable(registry: dict[str, Toolchain]) -> dict[str, Toolchain]:
+    """The compilers of a registry that may run other people's probes."""
+    return {tid: tc for tid, tc in registry.items() if not tc.stays_local}
 
 
 def _probe_gnu_version(exe: str) -> str:
@@ -91,6 +108,85 @@ def _probe_msvc_version(cl_path: pathlib.Path) -> tuple[str, str]:
         return "", ""
 
 
+def _file_build(path: pathlib.Path) -> str:
+    """The version of a Windows program file as cl writes it (12.00.8966), from the file's version block."""
+    try:
+        data = path.read_bytes()
+        at = data.index(b"\xbd\x04\xef\xfe")       # VS_FIXEDFILEINFO: signature, structure version, file version
+        minor, major, _revision, build = struct.unpack_from("<4H", data, at + 8)
+    except (OSError, ValueError, struct.error):
+        return ""
+    return f"{major}.{minor:02d}.{build}"
+
+
+def _vc6_edition(cl_path: pathlib.Path) -> tuple[str, str]:
+    """(edition, C2 version) of a Visual C++ 6.0, such as ("sp5", "12.00.8966"); "" for what the files do not say."""
+    try:
+        c2 = next(p for p in sorted(cl_path.parent.iterdir()) if p.name.lower() in ("c2.exe", "c2.dll"))
+    except (OSError, StopIteration):
+        return "", ""
+    build = _file_build(c2)
+    return matchm.VC6_EDITIONS.get(build.rpartition(".")[2], ""), build
+
+
+def _with_vc6_edition(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """An entry of a toolchains file, with the build of its C2 in the version if it is a Visual C++ 6.0. None, and a
+    message, if it goes by the name of another edition: its results would be stored under the wrong compiler."""
+    edition, c2 = _vc6_edition(pathlib.Path(entry["compiler"]))
+    if not (edition or c2.startswith("12.00.")):        # the C2 of the Processor Pack calls itself 13.00
+        return entry
+    cl = str(entry.get("version") or _file_build(pathlib.Path(entry["compiler"])) or "12.00")
+    version = f"{cl.split(' (C2')[0]} (C2 {c2})"
+    try:
+        matchm.recorded_id(entry["id"], version)
+    except ValueError as e:
+        print(f"toolchains file: {entry['id']} is left out: {e}", file=sys.stderr)
+        return None
+    return {**entry, "version": version}
+
+
+# Editions of Visual C++ 6.0 that gave the same code for every rule of the library. The first one found stands for the
+# others of its line. The first line also answers to the plain names, which mean SP5.
+_VC6_SAME = (("sp5", "sp6", "sp4"), ("rtm", "sp3"))
+
+
+def _name_vc6(out: dict[str, Toolchain]) -> None:
+    """Give the names of Visual C++ 6.0 that no compiler has yet to the one that stands for them."""
+    taken = {n.lower() for tc in out.values() for n in (tc.id, *tc.aliases)}
+    for line in _VC6_SAME:
+        names = [f"x86/msvc-6.0-{e}" for e in line]
+        ids = list(names)
+        if line[0] == "sp5":
+            ids.append("x86/msvc-12.00")        # an edition ODL does not know
+            names = [*(names if any(n in out for n in names) else ()), "x86/msvc-6.0", "x86/vc6", "x86/msvc-12.00", "x86/msvc-12.00.8804"]
+        tc = next((out[i] for i in ids if i in out), None)
+        if tc:
+            out[tc.id] = dataclasses.replace(tc, aliases=(*tc.aliases, *(n for n in names if n not in taken)))
+
+
+def _probe_borland_version(cmd: list[str]) -> str:
+    """The version `bcc32` prints when it is started without a file. Borland C++ 5.02 prints 5.2, and is called 5.02 here."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"Borland C\+\+ (\d+\.\d+(?:\.\d+)?)", (p.stdout or "") + (p.stderr or ""))
+    return "" if not m else "5.02" if m.group(1) == "5.2" else m.group(1)
+
+
+def _discover_borland_root(root: pathlib.Path, out: dict[str, Toolchain]) -> None:
+    """Borland C++ in a folder laid out as on its disc: BIN and INCLUDE."""
+    found = {p.name.lower(): p for p in root.iterdir()} if root.is_dir() else {}
+    exe = next((p for p in found["bin"].iterdir() if p.name.lower() == "bcc32.exe"), None) if "bin" in found else None
+    ver = _probe_borland_version([str(exe)]) if exe else ""
+    if ver and f"x86/borland-{ver}" not in out:
+        out[f"x86/borland-{ver}"] = Toolchain(
+            id=f"x86/borland-{ver}", driver="borland", arch="x86", isa_pack="x86-borland", compiler=str(exe), version=ver,
+            include_dirs=(str(found["include"]),) if "include" in found else (),
+            aliases=("x86/borland-5.2", "x86/borland", "x86/bcc32") if ver == "5.02" else (),
+        )
+
+
 def _version_sort_key(name: str) -> tuple[int, ...]:
     nums = [int(p) for p in re.findall(r"\d+", name)]
     return tuple(nums) if nums else (0,)
@@ -124,8 +220,8 @@ def _vc_include_dirs(cl_path: pathlib.Path, *, include_ucrt: bool = False) -> tu
     inc: list[str] = []
     cur = cl_path.parent
     for _ in range(6):
-        for cand in (cur / "include", cur / "VC" / "include", cur / "SDK" / "Include"):
-            if cand.is_dir() and str(cand) not in inc:
+        for cand in (cur / "include", cur / "Include", cur / "VC" / "include", cur / "SDK" / "Include"):
+            if cand.is_dir() and str(cand).lower() not in (i.lower() for i in inc):
                 inc.append(str(cand))
         if cur.parent == cur:
             break
@@ -167,9 +263,14 @@ def _register_msvc_cl(
     )
     eff_isa = "x64-msvc" if eff_arch == "x64" else ("x86-msvc" if eff_arch == "x86" else isa_pack)
     tid = f"{eff_arch}/msvc-{major_minor}"
+    aliases = [f"{eff_arch}/msvc-{ver}"]
+    if tid == "x86/msvc-12.00":
+        edition, c2 = _vc6_edition(cl)
+        tid = f"x86/msvc-6.0-{edition}" if edition else tid
+        ver += f" (C2 {c2})" if c2 else ""
+        aliases = ["x86/vc6pp5"] if edition == "sp5pp" else []      # the other names: _name_vc6
     if tid in out:
         return
-    aliases = [f"{eff_arch}/msvc-{ver}"]
     if maj == 19:
         if minor == 0:
             aliases.extend([f"{eff_arch}/msvc-2015", f"{eff_arch}/vc14"])
@@ -193,8 +294,6 @@ def _register_msvc_cl(
         aliases.append(f"{eff_arch}/msvc-2005")
     elif major_minor == "13.10":
         aliases.append(f"{eff_arch}/msvc-2003")
-    elif major_minor == "12.00":
-        aliases.extend([f"{eff_arch}/msvc-6.0", f"{eff_arch}/vc6", f"{eff_arch}/vc6pp5"])
     dedup_aliases = tuple(dict.fromkeys(a for a in aliases if a != tid))
     out[tid] = Toolchain(
         id=tid,
@@ -208,10 +307,15 @@ def _register_msvc_cl(
     )
 
 
+def _find_cl(cl: pathlib.Path) -> pathlib.Path | None:
+    """`cl`, or the same file as CL.EXE: Visual C++ 6.0 has it in capitals, and Linux tells the two apart."""
+    return next((p for p in (cl, cl.with_name("CL.EXE")) if p.is_file()), None)
+
+
 def _discover_msvc_root(root: pathlib.Path, out: dict[str, Toolchain]) -> None:
     if not root.is_dir():
         return
-    # Standard VC/bin layouts across VC 2003 Toolkit..VS2015
+    # Standard VC/bin layouts across Visual C++ 6.0, the VC 2003 Toolkit..VS2015
     candidates = [
         ("x64", "x64-msvc", "VC/bin/x86_amd64/cl.exe"),
         ("x64", "x64-msvc", "VC/bin/amd64/cl.exe"),
@@ -220,6 +324,8 @@ def _discover_msvc_root(root: pathlib.Path, out: dict[str, Toolchain]) -> None:
         ("x86", "x86-msvc", "VC/Bin/cl.exe"),
         ("x86", "x86-msvc", "bin/cl.exe"),
         ("x86", "x86-msvc", "Bin/cl.exe"),
+        ("x86", "x86-msvc", "VC98/bin/cl.exe"),
+        ("x86", "x86-msvc", "VC98/Bin/cl.exe"),
         ("arm", "base", "VC/bin/x86_arm/cl.exe"),
     ]
     vc_bases = [root]
@@ -235,10 +341,8 @@ def _discover_msvc_root(root: pathlib.Path, out: dict[str, Toolchain]) -> None:
 
     for base in vc_bases:
         for arch, isa_pack, rel in candidates:
-            cl = base / rel
-            if not cl.is_file():
-                continue
-            _register_msvc_cl(cl, arch, isa_pack, out, modern=False)
+            if cl := _find_cl(base / rel):
+                _register_msvc_cl(cl, arch, isa_pack, out, modern=False)
 
     # Modern VS 2017/2019/2022+ layout: VC/Tools/MSVC/<14.xx.*>/bin/Host{x64,x86}/{x64,x86,arm64,arm}/cl.exe
     modern_toolsets: list[pathlib.Path] = []
@@ -293,6 +397,12 @@ def load_config_file(path: str | pathlib.Path) -> dict[str, Toolchain]:
     items = raw.get("toolchains", raw) if isinstance(raw, dict) else raw
     out: dict[str, Toolchain] = {}
     for entry in items:
+        if entry["driver"] == "borland" and not entry.get("version"):
+            entry = {**entry, "version": _probe_borland_version([*(entry.get("wrapper") or ()), entry["compiler"]])}
+        if entry["driver"] == "msvc" and (entry.get("version") or "12.00").startswith("12.00") and matchm.compiler_id(entry["id"]).startswith("x86/msvc-"):
+            entry = _with_vc6_edition(entry)
+            if entry is None:
+                continue
         tc = Toolchain(
             id=entry["id"],
             driver=entry["driver"],
@@ -308,6 +418,7 @@ def load_config_file(path: str | pathlib.Path) -> dict[str, Toolchain]:
             disassembler=entry.get("disassembler", ""),
             parser=entry.get("parser", ""),
             extra_flags=tuple(entry.get("extra_flags") or ()),
+            private=bool(entry.get("private")),
         )
         out[tc.id] = tc
     return out
@@ -360,10 +471,11 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
         for folder in (
             "vs2022", "vs2019", "vs2017", "vs2015",
             "msvc-19.29", "msvc-19.16",
-            "vs2012", "vs2008", "vc9sp1", "vs2005", "vs2003", "vc71tk", "vc6", "vc6pp5",
+            "vs2012", "vs2008", "vc9sp1", "vs2005", "vs2003", "vc71tk",
             "toolchains/vs2019", "toolchains/vs2017",
             "toolchains/msvc-19.29", "toolchains/msvc-19.16",
-            "toolchains/vc9sp1", "toolchains/vc71tk", "toolchains/vc6",
+            "toolchains/vc9sp1", "toolchains/vc71tk",
+            *(f"{place}vc6{e}" for place in ("", "toolchains/") for e in ("", "pp5", "rtm", "sp3", "sp4", "sp5", "sp5pp", "sp6")),
             "ext/spore-decomp/work/toolchain/vc9sp1", "ext/spore-decomp/work/toolchain/vc71tk",
         ):
             cand = anchor / folder
@@ -441,6 +553,11 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
 
     for r in roots:
         _discover_msvc_root(r, out)
+    _name_vc6(out)
+
+    named = os.environ.get("BORLAND_ROOT", "").strip()
+    for r in [*([pathlib.Path(named)] if named else []), *(a / "toolchains" / "borland-5.02" for a in anchors)]:
+        _discover_borland_root(r, out)
 
     # Check PATH for cross-compilers and native GCC/Clang (works on both arm64 Pi 5 checker and x86_64 hosts)
     llvm_obj = shutil.which("llvm-objdump") or ""

@@ -278,7 +278,7 @@ class StoreTests(Base):
 
     def test_names_that_can_be_posted_can_be_asked_for(self):
         for name, version, want in (
-            ("x86/vc6pp5", "12.00.8804", "x86/msvc-12.00"), ("x86/msvc-6", "12.00.8804", "x86/msvc-12.00"), ("x86/vs6", "12.00.8804", "x86/msvc-12.00"),
+            ("x86/vc6pp5", "12.00.8804", "x86/msvc-6.0-sp5pp"), ("x86/msvc-6", "12.00.8804", "x86/msvc-12.00"), ("x86/vs6", "12.00.8804", "x86/msvc-12.00"),
             ("x64/vc12", "18.00.40629", "x64/msvc-18.00"), ("x64/vc15", "19.16.27054", "x64/msvc-19.16"), ("x64/msvc-1929", VERSION, DST),
             ("x86/msvc-2008sp1", "15.00.30729.01", "x86/msvc-2008-sp1"),
         ):
@@ -470,7 +470,7 @@ class StoreTests(Base):
         with mock.patch.object(pathlib.Path, "cwd", return_value=root), mock.patch.object(toolchains, "_discover_msvc_root"), \
                 mock.patch.object(toolchains.shutil, "which", side_effect=lambda exe: exe), \
                 mock.patch.object(toolchains, "_probe_gnu_version", return_value="13.2.0"), \
-                mock.patch.dict(os.environ, {"ODL_TOOLCHAINS": "", "ODL_MSVC_ROOTS": ""}):
+                mock.patch.dict(os.environ, {"ODL_TOOLCHAINS": "", "ODL_MSVC_ROOTS": "", "BORLAND_ROOT": ""}):
             found.update(toolchains.discover_toolchains())
         self.assertEqual(len(found), 28)  # everything discovery knows
         ids = {own: self.claim(f"Invented rule of {own}", probe("neg eax|ret 0", "ret 0", toolchain=own), toolchain=own) for own in (SRC, DST)}

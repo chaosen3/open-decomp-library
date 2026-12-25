@@ -2,6 +2,66 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.20] — 2026-12-25
+
+**This version closes a hole in the check of probe sources; please upgrade** (see Security). Visual C++ 6.0 joins as a compiler, in three editions. A flag that a compiler ignores no longer counts as tested. **Upgrade the server, the relay and the checker workers together:** an older server or relay shows "not measured" as a failed check, and an older worker does not notice ignored flags.
+
+Borland C++ 5.02 can be used on your own machine. **No farm runs it, so rules for it are only checked on somebody's own PC.**
+
+### Security
+- **A probe's source could name a file on the machine that compiles it.** The check that allows only a short list of headers could be got around, in 0.5.19 and earlier, on every compiler. Parts of a text file that the compiler was allowed to read could then show up in the result. This concerns the machine of anyone who runs `odl checker`, `odl cross-check`, `odl probe verify` or a compiler worker on rules or Playground requests from other people. The workers in ODL's compose file run in a container without network, keys or the library's database.
+- The check no longer tries to tell where a comment or a string starts, because the compilers do not agree on that. A `#` counts as the start of a directive whenever only blanks stand between it and the last line end or end of a comment. Refused as well: control characters, the trigraphs for `#` and the backslash, `__pragma` and `_Pragma` (write `#pragma`), `__has_include`, line markers (`# 1 "file"`, also with a macro), pragmas outside a list, and `##` where the source has the parts of one of these words. Every rule of the library passes as it is.
+- Where a compiler's output goes through an assembler, that output is searched for directives that read a file, repeat text or define a macro, and exactly the text that was searched is assembled.
+- **A slow pattern in `expect` is stopped after 10 seconds everywhere.** Until now this worked on Linux and Mac only, and not in `odl cross-check`, which uses threads.
+- **A rule that takes too long to compile no longer holds up the rules behind it** in `odl checker`. It is "not measured". A problem of the machine, such as a full disk, is reported and says nothing about the rule.
+- GCC and Clang may use 2 GB of memory at most (Linux and Mac).
+
+### Compilers
+- **Visual C++ 6.0** can check rules, in cross-checks, in the Playground, and with `odl prove`. Three editions are offered: the first release (`x86/msvc-6.0-rtm`), SP5 (`x86/msvc-6.0-sp5`) and SP5 with the Processor Pack (`x86/msvc-6.0-sp5pp`), which has another code generator.
+- Plain `x86/msvc-6.0` and `x86/vc6` mean SP5. SP3 made the same code as the first release for all 983 rules for 32-bit Visual C++ in the library, and SP4 and SP6 the same as SP5, so each of the two stands for the others when they are not installed.
+- **Each edition keeps its own results.** `cl` prints one version for several editions, so `odl` reads the build of the code generator (`C2`) and refuses a result under the wrong edition. An entry of `toolchains.json` that gives an edition the name of another is left out, with a message. `x86/vc6pp5` now means SP5 with the Processor Pack. Results stored as `x86/msvc-12.00` stay readable as "Visual C++ 6.0, edition not known".
+- A question about plain Visual C++ 6.0 goes by the result on SP5 where there is one.
+- Discovery finds `CL.EXE` in capitals on Linux, the `VC98` folder, and folders such as `vc6sp5` and `vc6sp5pp`.
+- Of the 983 rules, 312 hold on the first release, 312 on SP5 and 358 on SP5 with the Processor Pack.
+- New flags are accepted for MSVC: `/Ow`, `/Gd`, `/Ge`, `/Gf`, `/Gh`, `/Gz`, `/GZ`, `/Gs<n>`, `/Zp<n>` and `/QIfdiv`.
+
+### Checker
+- **A flag the compiler ignores is reported.** `cl` only warns about a flag it does not know, and compiles without it. The probe then passed or failed as if the flag had been tested. Now the result is "not measured" and names the flag, in checks, cross-checks, `odl probe verify`, the Playground, `odl fingerprint` and `odl bisect`; `odl prove` refuses such a rule. Flags that change nothing when they are ignored are let through: `/GS-`, `/Zc:threadSafeInit-` (Visual C++ 6.0 refuses that one), `/fp:precise`, `/arch:IA32` on x86, `/arch:SSE2` on x64, and those that are only about messages.
+- Visual C++ 2003 reads `/GS-` as `/GS` and adds buffer checks. A probe whose code gets such a check is "not measured" there.
+- No rule of the library changes its result on its own compiler. Cross-checks that change to "not measured": 29 of 983 on Visual C++ 2003 (mostly `/fp:fast`), one on 2005 and later (`/Op`), and on x64 24 on 2005 and 2008, 50 on 2012, 43 on 2015 and 43 on 2017 (mostly `/Ob3`, which came with 2019).
+- **A cross-check whose source needs something the compiler does not have** (`long long`, a `__declspec` word, `__m128`) is "not measured", like a missing header. It used to be a compile error of the rule. The same goes for flags that the compiler refuses, and for a compiler that stops without a message.
+- The last line of `odl checker` and `odl checker-relay` counts the checks that were not measured.
+- **Old listings are read with today's names.** `__real@4@3fff8000000000000000` becomes `__real@3f800000`, `_?s@?1??f@@` becomes `?s@?1??f@@`, `fs:__except_list` becomes `fs:0`, `OFFSET FLAT:` becomes `OFFSET` in 32-bit code, and the numbers of `$L12` labels do not make a difference. On Visual C++ 2003 five more rules hold because of this.
+- The compiler's temporary files go into the folder of the job, which is deleted.
+
+### Web pages
+- Rules, the catalog, the wall and the list of recent checks show "not measured" apart from "failed". Such a check certifies nothing, and the rule leaves the queue.
+- The Playground has a starter example for each of the three editions and a matrix that compares them. The flag search offers only flags that Visual C++ 6.0 knows.
+- decomp.me's names for Visual C++ 6.0 (`msvc6.0` to `msvc6.6`, `msvc6.5pp`) lead to the matching edition.
+- The library has a section for Visual C++ 6.0.
+- The Jedi Outcast page named the compiler "SP5"; it is SP5 with the Processor Pack.
+
+### Borland C++ 5.02 (`x86/borland-5.02`)
+- **`odl prove --local`, `odl probe verify` and `odl bisect --offline` can use `bcc32`.** Set `BORLAND_ROOT` to the folder that holds `BIN` and `INCLUDE`, put that folder at `toolchains/borland-5.02`, or name it in `toolchains.json` with the driver `borland`. ODL does not come with the compiler and does not download it.
+- `x86/bcc32` and `x86/borland` mean the same compiler, and so does `x86/borland-5.2`: the compiler calls itself 5.2.
+- ODL reads the listing that `bcc32 -S` writes. It was compared with the object file for 165 functions under 18 sets of flags: the same instructions, jump targets, tables and constants each time. Two things are not in the listing: which of two encodings an instruction has, and, with `-O1` and `-Od`, how many bytes of padding come before the constants of a function.
+- "Same code" also compares what a function uses and nobody else sees: its constants, jump tables, strings, static variables and exception tables. Names that the compiler makes up do not count.
+- Flags are checked against a list, as for the other compilers. Flags that name a file or a folder, define a macro or start another program are refused, and so are pragmas that set flags.
+- It has its own ISA pack, `x86-borland`, a section, a starter template on the page for a new rule, and a flag set for `odl bisect`.
+
+### Compilers that stay with their owner
+- **The licence of Borland C++ lets one person use a copy, so ODL does not share it.** The Playground refuses it, on the server too, and says what to do instead. A compiler worker does not offer it, the relay ignores it if an older worker does, and the server does not list it as part of a farm.
+- `pending_checks` leaves out rules for such a compiler unless you ask for that compiler, and `odl checker` runs them only with `--toolchain`.
+- `"private": true` in `toolchains.json` keeps any other compiler to yourself in the same way.
+- If your licence does allow sharing, name the compiler in `ODL_SHARED_COMPILERS` on the server, the relay and the worker.
+
+### Known limits
+- Results of cross-checks that were stored before stay as they are, also where the new version would say "not measured".
+- Six of the 983 rules (seven with the Processor Pack) name label numbers (`$LN5@f`), which Visual C++ 6.0 writes in another way. They do not hold there for that reason alone.
+- Editions SP1 and SP2, and SP6 with the Processor Pack, were not tried.
+- Of Borland C++, only version 5.02 was tested.
+- `odl cross-check` cannot run rules of another compiler on Borland C++, because the flags have other names.
+
 ## [0.5.19] — 2026-12-25
 
 Mirrors drop the rules that the library has dropped. **Both sides need this version:** the library that is copied has to send the new list, and the mirror has to read it. With an older one on either side everything works as in 0.5.18.

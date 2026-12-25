@@ -11,7 +11,7 @@ import pathlib
 import sqlite3
 from typing import Any
 
-from . import facts as factsm, profiles as profm, store
+from . import facts as factsm, matching as matchm, profiles as profm, store
 
 MAX_MANY = 20
 MAX_CLAIMS = 5
@@ -23,6 +23,8 @@ MAX_NAME_CHARS = 200            # of the other names, other projects' names and 
 
 def _isa_from_toolchain(toolchain: str, fallback: str) -> str:
     tc = (toolchain or "").lower()
+    if matchm.parse_toolchain(tc).family == "borland":
+        return "x86-borland"
     if tc.startswith("x86/"):
         return "x86-msvc"
     if tc.startswith("x64/gcc") or tc.startswith("x64/clang") or tc.startswith("x64/linux"):

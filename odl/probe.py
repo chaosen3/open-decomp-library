@@ -6,9 +6,11 @@ No copyrighted game binaries or listings are ever needed or allowed.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import json
+import math
 import os
 import pathlib
 import re
@@ -18,9 +20,10 @@ import struct
 import subprocess
 import tempfile
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Iterable
 
-from . import guard, isa as isam, toolchains as tcm
+from . import guard, isa as isam, matching as matchm, patterns, toolchains as tcm
 
 SCHEMA_ID = "odl.probe.v1"
 MAX_SOURCE_BYTES = 16 * 1024
@@ -33,21 +36,37 @@ SAFE_SYSTEM_HEADERS = frozenset({
     "stdint.h", "stddef.h", "stdbool.h", "limits.h", "float.h",
     "intrin.h", "xmmintrin.h", "emmintrin.h", "immintrin.h",
 })
-_FORBIDDEN_DIRECTIVE = re.compile(
-    r"^\s*#\s*(?:include_next|import|embed|line|ident|sccs)\b",
-    re.I | re.M,
-)
-_ANY_INCLUDE = re.compile(r"^\s*#\s*include\b(.*)$", re.I | re.M)
-_SAFE_ANGLE_INCLUDE = re.compile(r"^\s*<([a-z0-9_]+\.h)>\s*(?://.*)?$", re.I)
-_FORBIDDEN_PRAGMA = re.compile(
-    r"^\s*#\s*pragma\s+(?:comment|include_alias|GCC\s+system_header|clang\s+module)\b",
-    re.I | re.M,
-)
+_FORBIDDEN_DIRECTIVES = frozenset({"include_next", "import", "using", "embed", "line", "ident", "sccs"})
+_SAFE_ANGLE_INCLUDE = re.compile(r"[ \t]*<([a-z0-9_]+\.h)>[ \t]*(?://.*|/\*(?:[^*]|\*(?!/))*\*/[ \t]*)?", re.I)
+_FORBIDDEN_PRAGMAS = frozenset({"comment", "hdrstop", "hdrfile", "precompile_target", "start_map_region", "stop_map_region"})
+#: For Visual C++, also for the Xbox 360. Its other pragmas could name a file, or do nothing for a listing.
+_MSVC_SAFE_PRAGMAS = frozenset({
+    "alloc_text", "auto_inline", "bitfield_order", "bss_seg", "check_stack", "code_seg", "conform", "const_seg", "data_seg", "detect_mismatch",
+    "endregion", "execution_character_set", "fenv_access", "float_control", "fp_contract", "function", "init_seg", "inline_depth",
+    "inline_recursion", "intrinsic", "loop", "message", "ms_struct", "omp", "once", "optimize", "pack", "pointers_to_members", "pop_macro",
+    "push_macro", "region", "runtime_checks", "section", "stdc", "strict_gs_check", "vtordisp", "warning",
+})
+_SAFE_VENDOR_PRAGMAS = {
+    "gcc": frozenset({"optimize", "push_options", "pop_options", "reset_options", "target", "diagnostic", "ivdep", "unroll", "visibility"}),
+    "clang": frozenset({"optimize", "loop", "diagnostic", "fp", "attribute"}),
+}
+#: Words that let a source name a file, or ask whether one exists, wherever they stand (also inside a macro).
+_FORBIDDEN_WORDS = re.compile(r"\b(?:include_alias|pch_preprocess|system_header|__has_include\w*|__has_embed|_Pragma|__pragma)\b|\.inc(?:bin|lude)\b", re.I)
+#: Of these, the words that ## could put together from parts.
+_PASTED_WORDS = ("include_alias", "pch_preprocess", "system_header", "__has_include", "__has_include_next", "__has_embed", "_pragma", "__pragma")
+#: A character of the ordinary alphabet written as \\u005f or \\N{LOW LINE}.
+_SPELLED_OUT = re.compile(r"\\(?:u00[0-9][0-9a-f]|U000000[0-9][0-9a-f]|[ux]\{|N\{)", re.I)
+_LINE_PARTS = re.compile(r"[\r\n]|\*/|#|%:|[!-~]")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+_ASCII_WORD = re.compile(r"\w+", re.A)
+#: Assembler directives that read a file, repeat text, or can put another directive together from parts.
+_ASM_READS_FILE = re.compile(r"\.(?:incbin|include|macro|altmacro|irpc?|irepc?|rept?|mri)\b", re.I)
+_ASM_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|/\*|\S')
 _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|root|home)\b", re.I)
 _MSVC_SAFE_FLAG = re.compile(
-    r"^/(?:O[12abdgipstxy0-9-]+|G[RrFASLYXyw34567B]-?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
+    r"^/(?:O[12abdgipstwxy0-9-]+|G[RrFASLYXyw34567BdefhzZ]-?|Gs\d{0,7}|Zp(?:1|2|4|8|16)?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
     r"|arch:(?:IA32|SSE|SSE2|AVX|AVX2)|Zc:[a-zA-Z0-9_-]+|J|W[0-4]|Za|Ze|TP|TC|favor:(?:blend|AMD64|INTEL64)"
-    r"|Q(?:VMX128|fast_transcendentals|presched|nopresched|Ifist))$"
+    r"|Q(?:VMX128|fast_transcendentals|presched|nopresched|Ifist|Ifdiv-?))$"
 )
 _GNU_SAFE_FLAG = re.compile(
     r"^-(?:O[0123szg]|g0|std=[a-z0-9+]+|G[0-9]{0,3}"
@@ -74,26 +93,124 @@ _AGBCC_SAFE_FLAG = re.compile(
     r"^-(?:O[0-2]?|g0|mthumb-interwork|mthumb|f(?:hex-asm|short-enums|signed-char|unsigned-char"
     r"|(?:no-)?(?:omit-frame-pointer|peephole|unroll-loops|cse-follow-jumps|strength-reduce))|W[a-z-]+)$"
 )
+# Switches of bcc32 5.02. Left out: all that name a file, folder, macro, segment or program, or start the assembler.
+_BORLAND_SAFE_FLAG = re.compile(
+    r"^-(?:[3-6]|O(?:[12dxst]|-?[abcegilmpvzSTW])?|a(?:-|1|2|4|8|16)?|(?:[bdfkpvyNKAPG]|ff|vi|RT|x[dp]?)-?|fp|r[-d]?|p[crs]|A[TKU]"
+    r"|V(?:[01FCacdeptv]|m[vpmsd])?|Jgd?x?|w(?:-|pro|-?[a-z]{3})?|t?W[MEC]?)$"
+)
+#: `#pragma option`, `hdrfile`, `inline` and others set such switches from the source, so only these are let through.
+_BORLAND_SAFE_PRAGMA = frozenset({"pack", "warn", "argsused", "intrinsic", "saveregs", "message", "anon_struct"})
 _SAFE_SYMBOL = re.compile(r"^[A-Za-z_][A-Za-z0-9_:~<>]{0,127}$")
 
 
+def _next_word(text: str, at: int) -> tuple[str, int]:
+    """The word after `at` on this line, past comments and everything else that is no word, and where it ends."""
+    while at < len(text) and text[at] not in "\n#" and not text.startswith("%:", at):
+        if text.startswith("/*", at):
+            at = text.find("*/", at + 2) + 2
+            if at < 2:
+                break
+        elif m := _ASCII_WORD.match(text, at):
+            return m[0], m.end()
+        else:
+            at += 1
+    return "", at
+
+
+def _readings(src: str) -> list[str]:
+    """The source in each way a compiler may read a line that ends in a backslash: not joined, joined, or (Borland C++)
+    with a gap between the words; with spaces after the backslash or not; with a lone CR as a line end or not."""
+    ends = (r"\\\r?\n", r"\\(?:\r\n?|\n)", r"\\[ \t\f\v]*\r?\n", r"\\[ \t\f\v]*(?:\r\n?|\n)")
+    return list(dict.fromkeys((src, *(re.sub(end, gap, src) for end in ends for gap in ("", " ")))))
+
+
+def _directives(src: str) -> list[tuple[str, str, int]]:
+    """(word after a `#`, the reading it stands in, where it ends) for all that some compiler may take as a directive.
+
+    Where a comment or a string starts depends on what came before, and the compilers do not agree on that. So this does
+    not ask: a `#` counts if there is nothing but blanks between it and the last line end, or the last end of a comment."""
+    found = []
+    for text in _readings(src):
+        first = True        # nothing on this line yet
+        for m in _LINE_PARTS.finditer(text):
+            if m[0] in ("#", "%:") and first:
+                word, end = _next_word(text, m.end())
+                if word:
+                    found.append((word, text, end))
+            first = m[0] in ("\r", "\n", "*/")
+    return found
+
+
+def _can_be_pasted(word: str, parts: set[str]) -> bool:
+    """Whether ## can make `word` out of two or more of `parts`."""
+    ends = {0}
+    for at in range(1, len(word) + 1):
+        if any(word[start:at] in parts for start in ends if at - start < len(word)):
+            ends.add(at)
+    return len(word) in ends
+
+
 def validate_probe_source(src: str, field: str = "source") -> None:
-    """Enforce standalone clean-room probe source restrictions (blocks arbitrary #include/#embed)."""
+    """Enforce standalone clean-room probe source restrictions: nothing in a source may name a file, but for the listed headers."""
     text = str(src or "")
     if len(text.encode("utf-8")) > MAX_SOURCE_BYTES:
         raise ProbeError(f"{field} exceeds maximum {MAX_SOURCE_BYTES} bytes")
-    if _FORBIDDEN_DIRECTIVE.search(text):
-        raise ProbeError(f"{field} contains a forbidden preprocessor directive (#embed/#import/#include_next/#line)")
-    if _FORBIDDEN_PRAGMA.search(text):
-        raise ProbeError(f"{field} contains a forbidden #pragma directive")
-    for m in _ANY_INCLUDE.finditer(text):
-        rest = m.group(1)
-        sm = _SAFE_ANGLE_INCLUDE.match(rest)
-        if not sm or sm.group(1).lower() not in SAFE_SYSTEM_HEADERS:
-            raise ProbeError(
-                f"{field} may only #include allowlisted standard/intrinsic headers "
-                f"({', '.join(sorted(SAFE_SYSTEM_HEADERS))}); got #include{rest.strip()[:40]!r}"
-            )
+    if _CONTROL_CHARS.search(text):
+        raise ProbeError(f"{field} contains a control character")
+    if "??=" in text or "??/" in text:
+        raise ProbeError(f"{field} contains a trigraph for '#' or a backslash; write the character itself")
+    directives = _directives(text)
+    for reading in _readings(text):
+        if m := _FORBIDDEN_WORDS.search(reading):
+            raise ProbeError(f"{field} may not contain {m[0]!r}, which can name a file"
+                             + ("; write #pragma instead" if m[0].lower().endswith("pragma") else ""))
+    defined = {_next_word(t, end)[0] for word, t, end in directives if word == "define"}
+    if _SPELLED_OUT.search(text):
+        raise ProbeError(f"{field} spells out an ordinary character by its number or name; write the character itself")
+    if "##" in text or "%:%:" in text:
+        parts = {w.lower() for reading in _readings(text) for w in _ASCII_WORD.findall(reading)}
+        if made := next((w for w in _PASTED_WORDS if _can_be_pasted(w, parts)), ""):
+            raise ProbeError(f"{field} has ## and the parts of {made!r}, which can name a file; rename one of the parts")
+    for word, reading, end in directives:
+        name = word.lower()
+        rest = re.split(r"[\r\n]", reading[end:], maxsplit=1)[0]
+        if name in _FORBIDDEN_DIRECTIVES:
+            raise ProbeError(f"{field} contains a forbidden preprocessor directive (#{word})")
+        if name[0].isdigit():       # GCC and CodeWarrior print lines of the file that such a line names
+            raise ProbeError(f"{field} has a line that starts with '#{word}', which a compiler can read as a #line directive")
+        if name == "pragma":
+            first, at = _next_word(reading, end)
+            second = _next_word(reading, at)[0].lower()
+            safe = _SAFE_VENDOR_PRAGMAS.get(first.lower())
+            if first in defined or first.lower() in _FORBIDDEN_PRAGMAS or (safe is not None and second not in safe):
+                raise ProbeError(f"{field} contains a forbidden #pragma directive ({first} {second})".replace(" )", ")"))
+        if name == "include":
+            sm = _SAFE_ANGLE_INCLUDE.fullmatch(rest)
+            if not sm or sm.group(1).lower() not in SAFE_SYSTEM_HEADERS:
+                raise ProbeError(
+                    f"{field} may only #include allowlisted standard/intrinsic headers "
+                    f"({', '.join(sorted(SAFE_SYSTEM_HEADERS))}); got #include{rest.strip()[:40]!r}"
+                )
+
+
+def _refuse_asm_files(asm_text: str) -> None:
+    """Refuse compiler output that would make the assembler read a file. Inline assembly, section names and labels get
+    into it as they are.
+
+    The GNU assembler also takes a directive's name in quotes, and joins strings that follow each other. So a string may
+    only stand where an operand does. Outside strings, `\\`, `'` and `/*` are refused: they could hide where one starts."""
+    if m := _ASM_READS_FILE.search(asm_text):
+        raise ProbeError(f"the assembler directive {m[0]!r} is not allowed in a probe")
+    for line in re.split(r"[\r\n]", asm_text):
+        if '"' not in line and "\\" not in line and "'" not in line and "/*" not in line:
+            continue
+        before = ""
+        for m in _ASM_TOKENS.finditer(line):
+            token = m[0]
+            operand, label = before.isalnum() or before in tuple("_,(="), line[m.end():m.end() + 1] == ":"
+            if token in ('"', "\\", "'", "/*") or (len(token) > 1 and not (operand or label)):
+                raise ProbeError(f"assembly with {token[:40]!r} in this place is not allowed in a probe: {line.strip()[:80]!r}")
+            before = token[-1]
 
 
 def validate_probe_flags(flags: str, toolchain: str, field: str = "flags") -> list[str]:
@@ -105,10 +222,11 @@ def validate_probe_flags(flags: str, toolchain: str, field: str = "flags") -> li
         raise ProbeError(f"{field} exceeds maximum {MAX_FLAGS_LEN} characters")
     if _FORBIDDEN_FLAG_CHARS.search(raw):
         raise ProbeError(f"{field} contains forbidden characters or path references")
-    is_msvc = "msvc" in (toolchain or "").lower()
+    is_msvc = bool(re.search(r"msvc|(?:^|/)v[cs]\d", (toolchain or "").lower()))      # x86/vc6 as well
     is_mwcc = "mwcc" in (toolchain or "").lower()
     is_ido = "ido" in (toolchain or "").lower()
     is_agbcc = "agbcc" in (toolchain or "").lower()
+    is_borland = matchm.parse_toolchain(toolchain).family == "borland"
     try:
         tokens = shlex.split(raw, posix=(not is_msvc))
     except ValueError as e:
@@ -132,6 +250,9 @@ def validate_probe_flags(flags: str, toolchain: str, field: str = "flags") -> li
         elif is_agbcc:
             if not _AGBCC_SAFE_FLAG.match(tok):
                 raise ProbeError(f"{field} rejected non-allowlisted agbcc flag {tok!r}")
+        elif is_borland:
+            if not _BORLAND_SAFE_FLAG.match(tok):
+                raise ProbeError(f"{field} rejected non-allowlisted Borland C++ flag {tok!r}")
         else:
             if not (_GNU_SAFE_FLAG.match(tok) or (prev == "-G" and re.fullmatch(r"[0-9]{1,3}", tok))):
                 raise ProbeError(f"{field} rejected non-allowlisted GCC/Clang flag {tok!r}")
@@ -148,6 +269,14 @@ def validate_probe_sandbox(pr: dict[str, Any]) -> None:
     validate_probe_source(str(pr.get("source_a") or ""), "probe.source_a")
     if pr.get("source_b") is not None:
         validate_probe_source(str(pr.get("source_b") or ""), "probe.source_b")
+    family = matchm.parse_toolchain(tc).family
+    safe = {"borland": _BORLAND_SAFE_PRAGMA, "msvc": _MSVC_SAFE_PRAGMAS, "xenon": _MSVC_SAFE_PRAGMAS}.get(family)
+    for side in ("source_a", "source_b") if safe else ():
+        for word, text, end in _directives(str(pr.get(side) or "")):
+            name = _next_word(text, end)[0] if word.lower() == "pragma" else "pack"
+            if (name if family == "borland" else name.lower()) not in safe:
+                raise ProbeError(f"probe.{side}: #pragma {name} is not allowed for " + (
+                    "Borland C++; put compiler switches in the flags" if family == "borland" else f"Visual C++. Allowed: {', '.join(sorted(safe))}"))
     validate_probe_flags(str(pr.get("flags") or ""), tc, "probe.flags")
     if pr.get("flags_b"):
         validate_probe_flags(str(pr.get("flags_b") or ""), tc, "probe.flags_b")
@@ -180,8 +309,10 @@ def _posix_rlimit_preexec(tc: Any = None):
         return None
 
     def _apply() -> None:
-        # Cap CPU time (25s), max output file size (16 MB), and open file descriptors (128)
+        # Cap CPU time (25s), max output file size (16 MB), open file descriptors (128), and memory where no emulator needs it
+        native = getattr(tc, "driver", "") in ("gcc", "clang", "agbcc") and not tc.wrapper
         for lim, soft, hard in (
+            *(((resource.RLIMIT_AS, 2 << 30, 2 << 30),) if native else ()),
             (resource.RLIMIT_CPU, 25, 28),
             (resource.RLIMIT_FSIZE, 16 * 1024 * 1024, 16 * 1024 * 1024),
             (resource.RLIMIT_NOFILE, 128, 128),
@@ -233,6 +364,8 @@ _MWCC_DIS_INSN = re.compile(r"^[0-9a-fA-F]{8}:\s+[0-9a-fA-F]{8}\s+(.+?)\s*$")
 class ProbeError(ValueError):
     """Raised when a synthetic probe JSON fails schema or clean-room validation."""
 
+    ignored: tuple[str, ...] = ()       # on a failed compile: flags that matter and that the compiler dropped
+
 
 @dataclasses.dataclass
 class CompiledAsm:
@@ -242,6 +375,7 @@ class CompiledAsm:
     full_text: str
     compare: list[str] | None = None    # the rows `same_code` compares: the function, its handlers and their tables
     uncompared: str = ""                # a part that belongs to the function but is not in `compare`
+    ignored: tuple[str, ...] = ()       # flags that matter and that the compiler dropped (see `_lost_flags`)
 
 
 @dataclasses.dataclass
@@ -267,6 +401,7 @@ class ProbeRun:
     a_asm: CompiledAsm | None = None  # full listings, for callers in this process only (never in to_dict)
     b_asm: CompiledAsm | None = None
     tells_apart: bool = False         # the test passed, and fails with A and B swapped (see tells_apart())
+    not_measured: str = ""            # why this run says nothing about the probe: neither a pass nor a failure (`ok` is False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -281,6 +416,7 @@ class ProbeRun:
             "b_count": len(self.b_instructions),
             "checks": [dataclasses.asdict(c) for c in self.checks],
             "error": self.error,
+            "not_measured": self.not_measured,
         }
 
 
@@ -626,8 +762,37 @@ def _msvc_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
     return out, f"`{missing[0]}`" if missing else ""
 
 
+_OLD_REAL = re.compile(r"__real@([48])@([0-9a-f]{4})([0-9a-f]{16})(?![0-9a-z])", re.I)
+_OLD_STATIC = re.compile(r"(?<![\w$@?])_(?=\?[\w$]+@\?(?:\d|[A-P]+@)\?\?)")
+
+
+def _new_real(m: re.Match[str]) -> str:
+    """The later name of a Visual C++ 6.0 constant. Its old name is the size and the value as an 80-bit number."""
+    size, top, mantissa = int(m[1]), int(m[2], 16), int(m[3], 16)
+    exponent = top & 0x7FFF
+    try:
+        value = math.inf if exponent == 0x7FFF and not mantissa << 1 & (1 << 64) - 1 else math.ldexp(mantissa, exponent - 16383 - 63)
+        raw = struct.pack(">f" if size == 4 else ">d", -value if top & 0x8000 else value)
+    except OverflowError:       # not a number of this size: leave it as it is
+        return m[0]
+    return "__real@" + raw.hex()
+
+
+def _new_spelling(asm_text: str) -> str:
+    """An old listing with the names later compilers use for the same things, so that one rule can be read on both.
+
+    `__real@4@3fff8000000000000000` is `__real@3f800000`, a local static `_?s@?1??f@@4HA` is `?s@?1??f@@4HA`,
+    `fs:__except_list` is `fs:0`, and x86 code has `OFFSET x` for `OFFSET FLAT:x`. Each name still stands for one thing
+    only: a float and a double constant, or two statics, keep different names."""
+    text = _OLD_STATIC.sub("", _OLD_REAL.sub(_new_real, asm_text)).replace("fs:__except_list", "fs:0")
+    if "OFFSET FLAT:" in text and re.search(r"^\s*\.[3-6]86P?\s*$", text, re.M):      # (x64 compilers still write FLAT)
+        text = text.replace("OFFSET FLAT:", "OFFSET ")
+    return text
+
+
 def extract_msvc_proc(asm_text: str, symbol: str) -> CompiledAsm:
     """Extract normalized instructions for `symbol` from an MSVC `/FA` listing."""
+    asm_text = _new_spelling(asm_text)
     lines = asm_text.replace("\r\n", "\n").splitlines()
     in_proc = False
     found_name = ""
@@ -871,6 +1036,102 @@ def extract_mwcc_proc(asm_text: str, symbol: str) -> CompiledAsm:
     return CompiledAsm(found_name, instrs, "\n".join(raw_block), asm_text, _compare_form(rows, labels), uncompared)
 
 
+# Borland C++ `bcc32 -S` listing parser. On 5.02 the listing was compared with the object file for 165 functions under 18
+# sets of flags: same instructions, operands, jump targets, tables and constants. Not in the listing: which of two
+# encodings an instruction has, and, under -O1 and -Od, how many bytes `align` adds before the constants of a function.
+_BORLAND_PROC = re.compile(r"^(\S+) (proc|endp)\b")
+_BORLAND_ITEM = re.compile(r"^(\S+) (label|segment|ends)\b")
+_BORLAND_LABEL = re.compile(r"^(@\d+):$")
+_BORLAND_DATA = re.compile(r"^(?:d[bwdqt]|align)\b")
+_BORLAND_PRIVATE = re.compile(r"^(?:\$[a-z]{8}$|@_\$)")       # $ilhkcaia: a static of a function; @_$ECTF$@fn: its handler tables
+_BORLAND_STRING = re.compile(r"(?<![\w@$])s@(?:\+(\d+))?(?![\w@$])")
+
+
+def _borland_name(proc: str) -> str:
+    """`V::f` for `@V@f$qqri`, `V::V` for `@V@$bctr$qv`, and the plain name of an extern "C" function. No parameters."""
+    if "$" not in proc and not proc.startswith("@@"):
+        return proc[1:] if proc[:1] in ("_", "@") else proc     # _f: __cdecl; @f: __fastcall; f: __stdcall and __pascal
+    path = re.split(r"\$[xw]*q", proc, maxsplit=1, flags=re.I)[0].strip("@").split("@")
+    if len(path) > 1 and path[-1] in ("$bctr", "$bdtr"):
+        path[-1] = ("~" if path[-1] == "$bdtr" else "") + path[-2]
+    return "::".join(path)
+
+
+def _borland_strings(rows: list[str]) -> bytes:
+    """The bytes of the string pool. A quote is never inside quotes there; the compiler writes it as 34."""
+    out = bytearray()
+    for text, number in re.findall(r'"([^"]*)"|(\d+)', "\n".join(r[2:] for r in rows if r.startswith("db"))):
+        out += bytes([int(number) % 256]) if number else text.encode("latin-1", "replace")
+    return bytes(out)
+
+
+def extract_borland_proc(asm_text: str, symbol: str) -> CompiledAsm:
+    """Extract normalized instructions for `symbol` from a Borland C++ `-S` listing.
+
+    The compiler copies the source into the listing as comments, and the time of the source file. Both are left out, also of
+    the text that `a_file_contains` and the like read. Lines end at a line feed only: a form feed can be source text."""
+    lines = [ln.rstrip() for ln in asm_text.split("\n")]
+    lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith((";", "?"))]
+    blocks: dict[str, _Block] = {}
+    cur: _Block | None = None
+    for raw in lines:
+        code = _outside_quotes(_norm_row, raw)
+        if m := _BORLAND_PROC.match(code):
+            cur = blocks.setdefault(m[1], _Block(m[1], is_code=True)) if m[2] == "proc" else None
+        elif (m := _BORLAND_ITEM.match(code)) and not (cur and cur.is_code):
+            cur = blocks.setdefault(m[1], _Block(m[1])) if m[2] == "label" else None
+        elif cur and (m := _BORLAND_LABEL.match(code)):
+            cur.labels[m[1]] = len(cur.rows)
+        elif cur and (cur.is_code or not code.startswith("align")):
+            cur.rows.append(code)
+
+    procs = {b.name: _borland_name(b.name) for b in blocks.values() if b.is_code}
+    found = (next((p for p, name in procs.items() if symbol in (p, name)), "")
+             or next((p for p, name in procs.items() if f"::{name}".endswith(f"::{symbol}")), "")
+             or next((p for p, name in procs.items() if name == symbol.upper()), ""))      # __pascal
+    if not found:
+        raise ProbeError(f"symbol {symbol!r} not found in Borland C++ -S listing (found: {list(procs.values())[:10]})")
+
+    queue = [found]
+    owner = {label: b.name for b in blocks.values() for label in b.labels}
+    pool = _borland_strings(blocks["s@"].rows) if "s@" in blocks else b""
+    starts = {int(m[1] or 0) for ln in lines for m in _BORLAND_STRING.finditer(ln)}
+    missing: list[str] = []
+
+    def place(m: re.Match[str]) -> str:
+        """A label, a table or a static of the function by its place, so that made-up names do not count."""
+        name = m[0]
+        home = owner.get(name, name)
+        if home not in blocks or not (home in queue or _BORLAND_PRIVATE.match(home)):
+            if name in owner or re.fullmatch(r"@\d+", name) or _BORLAND_PRIVATE.match(name):
+                missing.append(name)
+            return name
+        if home not in queue:
+            queue.append(home)
+        return f"&{queue.index(home)}.{blocks[home].labels.get(name, 0)}"
+
+    def string(m: re.Match[str]) -> str:
+        """The text at this place of the pool: up to a zero byte with another string, or nothing, after it."""
+        at = int(m[1] or 0)
+        end = next((e for e in sorted(starts) if e > at and pool[e - 1] == 0), len(pool))
+        return f"string {pool[at:end]!r}"
+
+    compare: list[str] = []
+    for name in queue:      # grows while references are followed
+        compare.append("-- code" if blocks[name].is_code else "-- data")
+        compare += [_BORLAND_STRING.sub(string, _NAME_TOKEN.sub(place, r)) for r in blocks[name].rows]
+
+    number: dict[str, str] = {}     # labels are numbered through the file; here from @1 in each function
+    begin = next(i for i, ln in enumerate(lines) if ln.split()[:2] == [found, "proc"])
+    end = next(i for i, ln in enumerate(lines) if i > begin and ln.split()[1:2] == ["endp"])
+    return CompiledAsm(
+        found,
+        [re.sub(r"(?<![\w@$])@\d+(?![\w@$])", lambda m: number.setdefault(m[0], f"@{len(number) + 1}"), r).lower()
+         for r in blocks[found].rows if not _BORLAND_DATA.match(r)],
+        "\n".join(lines[begin:end + 1]), "\n".join(lines), compare, f"`{missing[0]}`" if missing else "",
+    )
+
+
 def _extract_by_parser(parser_name: str, asm_text: str, symbol: str) -> CompiledAsm:
     p = (parser_name or "gnu").lower()
     if p == "msvc":
@@ -879,6 +1140,8 @@ def _extract_by_parser(parser_name: str, asm_text: str, symbol: str) -> Compiled
         return extract_objdump_proc(asm_text, symbol)
     if p == "mwcc":
         return extract_mwcc_proc(asm_text, symbol)
+    if p == "borland":
+        return extract_borland_proc(asm_text, symbol)
     return extract_gnu_proc(asm_text, symbol)
 
 
@@ -977,6 +1240,81 @@ def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     return asm
 
 
+# cl compiles without a flag it does not know, and without one it cannot use here: "warning D9002 : ignoring unknown option
+# '/Op'", "warning D9007 : '/Gm' requires '/Zi'; option ignored". Visual C++ 2003 and older call these D4002 and D4007.
+_IGNORED_FLAG = re.compile(r"\bD[49]00[27]\b[^\n]*?(?<![\w/-])([/-][^\s'\"\u00ab\u00bb\u201c\u201d\u201e]+)")
+
+
+# An error of cl, in any language. Under wibo some errors of Visual C++ 6.0's C2 end the compile and are never printed.
+_MSVC_ERROR = re.compile(r"\b(?:C[1237]\d{3}|D[28]\d{3})\b")
+NO_REASON = "the compiler stopped and gave no reason"
+
+
+def _nothing_lost(flag: str, arch: str) -> bool:
+    """Whether a compiler that does not know `flag` makes the same code without it."""
+    return (
+        flag == "/GS-"                      # no buffer checks: a compiler without the flag cannot make any
+        or flag == "/Zc:threadSafeInit-"    # no locks around local statics: the same
+        or flag == "/fp:precise"            # the default of every compiler that knows it; a probe without it is measured too
+        or (flag == "/arch:IA32" and arch == "x86")     # x87 code: what every compiler before 2012 makes by default
+        or (flag == "/arch:SSE2" and arch == "x64")     # x64 code always uses SSE2
+        or bool(re.fullmatch(r"/(?:nologo|wd\d+|diagnostics:\w+|errorReport:\w+)", flag))      # about messages only
+    )
+
+
+def _lost_flags(printed: str, flags: list[str], arch: str, listing: str) -> tuple[str, ...]:
+    """Those of `flags` that matter and that the compiler dropped, from what it printed.
+
+    Visual C++ 2003 and older read some flags letter by letter. They report `/arch:IA32` as `/arch:I`, `/arch:A`, `/arch:3`
+    and `/arch:2`; a letter that is an option of its own is obeyed and not reported. So a flag is dropped whole only if all
+    its letters are reported. 2003 reads `/GS-` as `/GS` and an unknown `/G-`: that turns the buffer checks on."""
+    said = collections.Counter("/" + m[1][1:] for m in _IGNORED_FLAG.finditer(printed))
+    if not said:
+        return ()
+    given = collections.Counter("/" + f[1:] for f in flags if f[:1] in ("/", "-"))
+    whole: dict[str, bool] = {}
+
+    def letters(flag: str) -> list[collections.Counter[str]]:
+        """What the compiler would report for `flag` read by letters, for each place where that may start."""
+        starts = {len(r) - 1 for r in said if len(r) < len(flag) and flag.startswith(r[:-1]) and r[-1] in flag[len(r) - 1:]}
+        return [collections.Counter([flag[:n] + c for c in flag[n:]] * given[flag]) for n in sorted(starts, reverse=True)]
+
+    for f in given:
+        if said[f]:
+            whole[f] = True
+            said -= {f: said[f]}
+    for f in given:
+        for want in letters(f) if f not in whole else ():
+            if all(said[r] >= n for r, n in want.items()):
+                whole[f] = True
+                said -= want
+                break
+    # Every version knows /GR-, so a /G- that is left belongs to another flag.
+    for f in sorted(given, key=lambda f: {"/GS-": 0, "/GR-": 2}.get(f, 1)):
+        for want in letters(f) if f not in whole else ():
+            if want & said:
+                whole[f] = False
+                said -= want
+                break
+    lost = [f for f in given if f in whole and not (whole[f] and _nothing_lost(f, arch))]
+    if whole.get("/GS-") is False and "__security_cookie" not in listing:
+        lost.remove("/GS-")
+    return (*lost, *(r for r in said if not _nothing_lost(r, arch)))
+
+
+def _why_not_measured(tc: tcm.Toolchain, ignored: Iterable[str]) -> str:
+    """The reason in words, for flags `_lost_flags` gave; "" for none."""
+    flags = list(dict.fromkeys(ignored))
+    said = ["reads /GS- as /GS and added buffer checks"] if "/GS-" in flags else []
+    other = [f for f in flags if f != "/GS-"]
+    said += [f"does not know {', '.join(other)} and compiled without {'it' if len(other) == 1 else 'them'}"] if other else []
+    return f"not measured: {tc.id} {' and '.join(said)}" if said else ""
+
+
+def _too_long(tc: tcm.Toolchain, e: subprocess.TimeoutExpired) -> str:
+    return f"not measured: {tc.id} took longer than {e.timeout:g} seconds"
+
+
 def _compile_side(
     tc: tcm.Toolchain,
     source: str,
@@ -1025,6 +1363,7 @@ def _compile_side(
             prev = env.get("INCLUDE", "")
             # Always use Windows ';' separator so cl.exe works under wibo/Wine on Linux too
             env["INCLUDE"] = ";".join(list(tc.include_dirs) + ([prev] if prev else []))
+        env["TMP"] = str(work)      # wibo leaves cl's temporary files behind when a header is missing
         # Pass relative paths (cwd=work) so cl.exe under wibo/Wine on Linux never mistakes '/tmp/...' for a flag
         cmd = [
             *wrap, tc.compiler, "/nologo", "/c", "/FA",
@@ -1033,17 +1372,29 @@ def _compile_side(
             src_path.name,
         ]
         p = subprocess.run(cmd, **run_kw)
-        if p.returncode != 0 or not asm_path.is_file():
-            msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
-            raise ProbeError(f"MSVC compile failed for {tag} (exit {p.returncode}): {msg}")
-        return extract_msvc_proc(asm_path.read_text(encoding="utf-8", errors="replace"), symbol)
+        printed = (p.stdout or "") + "\n" + (p.stderr or "")
+        listing = ""
+        try:
+            if p.returncode != 0 or not asm_path.is_file():
+                why = "" if _MSVC_ERROR.search(printed) else f" ({NO_REASON})"
+                raise ProbeError(f"MSVC compile failed for {tag} (exit {p.returncode}): {_sanitize_error(printed, work)}{why}")
+            listing = asm_path.read_text(encoding="utf-8", errors="replace")
+            asm = extract_msvc_proc(listing, symbol)
+        except ProbeError as e:
+            e.ignored = _lost_flags(printed, flag_tokens, tc.id.split("/")[0], listing)
+            raise
+        asm.ignored = _lost_flags(printed, flag_tokens, tc.id.split("/")[0], listing)
+        return asm
 
     if tc.driver in ("gcc", "clang"):
         if tc.parser == "objdump":
             dis = _find_disassembler(tc)
             if dis:
-                cmd = [*wrap, tc.compiler, "-c", *flag_tokens, "-o", obj_path.name, src_path.name]
-                p = subprocess.run(cmd, **run_kw)
+                p = subprocess.run([*wrap, tc.compiler, "-S", *flag_tokens, "-o", asm_path.name, src_path.name], **run_kw)
+                if p.returncode == 0 and asm_path.is_file():
+                    # Assemble the text that was looked at: with __TIME__ in the source a second compile can give another.
+                    _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"))
+                    p = subprocess.run([*wrap, tc.compiler, "-c", *flag_tokens, "-o", obj_path.name, "-x", "assembler", asm_path.name], **run_kw)
                 if p.returncode != 0 or not obj_path.is_file():
                     msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
                     raise ProbeError(f"{tc.driver} compile failed for {tag} (exit {p.returncode}): {msg}")
@@ -1095,6 +1446,7 @@ def _compile_side(
         arm_as = tcm.shutil.which("arm-none-eabi-as")
         dis = _find_disassembler(tc)
         if arm_as and dis:
+            _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"))
             ap = subprocess.run([arm_as, "-mcpu=arm7tdmi", "-mthumb-interwork", asm_path.name, "-o", obj_path.name], **run_kw)
             if ap.returncode != 0 or not obj_path.is_file():
                 msg = _sanitize_error((ap.stdout or "") + "\n" + (ap.stderr or ""), work)
@@ -1120,6 +1472,14 @@ def _compile_side(
             raise ProbeError(f"IDO disassemble failed for {tag}: {_sanitize_error(dp.stderr or dp.stdout, work)[:400]}")
         return _add_object_data(extract_objdump_proc(dp.stdout, symbol), obj_path)
 
+    if tc.driver == "borland":
+        cmd = [*wrap, tc.compiler, "-S", *(f"-I{d}" for d in tc.include_dirs), *flag_tokens, f"-o{asm_path.name}", src_path.name]
+        p = subprocess.run(cmd, **run_kw)       # it prints its messages on stdout
+        if p.returncode != 0 or not asm_path.is_file():
+            msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
+            raise ProbeError(f"Borland C++ compile failed for {tag} (exit {p.returncode}): {msg}")
+        return extract_borland_proc(asm_path.read_bytes().decode("latin-1"), symbol)
+
     if tc.driver == "command":
         if not tc.command_template:
             raise ProbeError(f"toolchain {tc.id!r} uses driver='command' without command_template")
@@ -1133,21 +1493,27 @@ def _compile_side(
         )
         cmd = shlex.split(rendered, posix=(os.name != "nt"))
         p = subprocess.run(cmd, **run_kw)
-        if p.returncode != 0:
-            msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
-            raise ProbeError(f"command driver failed for {tag} (exit {p.returncode}): {msg}")
         text = asm_path.read_text(encoding="utf-8", errors="replace") if asm_path.is_file() else (p.stdout or "")
-        asm = _extract_by_parser(tc.parser or "objdump", text, symbol)
+        ignored = _lost_flags(f"{p.stdout}\n{p.stderr}", flag_tokens, tc.id.split("/")[0], text) if tc.parser == "msvc" else ()
+        try:
+            if p.returncode != 0:
+                msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
+                raise ProbeError(f"command driver failed for {tag} (exit {p.returncode}): {msg}")
+            asm = _extract_by_parser(tc.parser or "objdump", text, symbol)
+        except ProbeError as e:
+            e.ignored = ignored
+            raise
+        asm.ignored = ignored
         return _add_object_data(asm, obj_path) if (tc.parser or "objdump") in ("objdump", "mwcc") else asm
 
     raise ProbeError(f"unsupported toolchain driver {tc.driver!r}")
 
 
-_MSVC_LABEL_REF = re.compile(r"\$[A-Za-z]+\d+@[A-Za-z0-9_@?$]+")
+_MSVC_LABEL_REF = re.compile(r"\$[A-Za-z]+\d+@[A-Za-z0-9_@?$]+|\$L\d+\b")
 
 
 def _neutral_labels(instructions: list[str]) -> list[str]:
-    """Rename MSVC `$LN12@fn` labels by first use, so an extra inlined call cannot fake a difference."""
+    """Rename MSVC labels (`$LN12@fn`, before 2005 `$L12`) by first use, so an extra inlined call cannot fake a difference."""
     seen: dict[str, str] = {}
     return [_MSVC_LABEL_REF.sub(lambda m: seen.setdefault(m.group(0), f"$L{len(seen)}"), i) for i in instructions]
 
@@ -1183,15 +1549,37 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
 _same_code = same_code      # the name before it was public
 
 
+_LIMIT = threading.local()
+_TOO_SLOW = f"the conditions of probe.expect took longer than {EXPECT_SECONDS:g} seconds; use simpler patterns"
+
+
+def _match(kind: str, pattern: str, text: str) -> int:
+    """`patterns.match` within the time that `_time_limit` set for this thread, if it did."""
+    until = getattr(_LIMIT, "until", None)
+    if until is None or patterns.is_cheap(pattern, text):
+        return patterns.match(kind, pattern, text)
+    try:
+        return patterns.match_apart(kind, pattern, text, until - time.monotonic())
+    except subprocess.TimeoutExpired as e:
+        raise ProbeError(_TOO_SLOW) from e
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise ProbeError(f"the pattern {pattern[:80]!r} of probe.expect could not be matched: {type(e).__name__}") from e
+
+
 @contextlib.contextmanager
 def _time_limit(seconds: float):
-    """Stop the block after `seconds`, where the system can: the farm's Linux workers, and any Linux or Mac main thread."""
+    """Stop the matches of the block after `seconds`: with an alarm, in the main thread on Linux and Mac; elsewhere by
+    matching what could take long in a process of its own (see `_match`)."""
     if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
-        yield
+        _LIMIT.until = time.monotonic() + seconds
+        try:
+            yield
+        finally:
+            _LIMIT.until = None
         return
 
     def stop(signum, frame):
-        raise ProbeError(f"the conditions of probe.expect took longer than {seconds:g} seconds; use simpler patterns")
+        raise ProbeError(_TOO_SLOW)
 
     old = signal.signal(signal.SIGALRM, stop)
     signal.setitimer(signal.ITIMER_REAL, seconds)
@@ -1234,8 +1622,7 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
 
     def check_patterns(side_name: str, text: str, patterns: list[str], want_present: bool) -> None:
         for pat in patterns:
-            rx = re.compile(pat, re.I | re.M)
-            hit = bool(rx.search(text))
+            hit = _match("find", pat, text) >= 0
             ok = hit if want_present else (not hit)
             op = "contains" if want_present else "absent"
             checks.append(CheckResult(
@@ -1263,7 +1650,7 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
         ("b_max_count", b_text, "max"),
     ):
         for pat, bound in (expect.get(key) or {}).items():
-            n = len(re.findall(pat, text, re.I | re.M))
+            n = _match("count", pat, text)
             ok = (n >= bound) if mode == "min" else (n <= bound)
             checks.append(CheckResult(f"{key}:{pat}", ok, f"count={n}, bound={bound}"))
 
@@ -1283,12 +1670,12 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
             ok = True
             positions = []
             for pat in seq:
-                m = re.search(pat, text[pos + 1:], re.I | re.M)
-                if not m:
+                at = _match("find", pat, text[pos + 1:])
+                if at < 0:
                     ok = False
                     positions.append(-1)
                     break
-                pos = pos + 1 + m.start()
+                pos = pos + 1 + at
                 positions.append(pos)
             checks.append(CheckResult(f"{key}", ok, f"offsets={positions}"))
 
@@ -1297,7 +1684,9 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
 
 
 def verify_probe(doc: dict[str, Any], registry: dict[str, tcm.Toolchain]) -> ProbeRun:
-    """Validate, compile both A and B sides cleanly in a temp directory, and evaluate assertions."""
+    """Validate, compile both A and B sides cleanly in a temp directory, and evaluate assertions.
+
+    When the compiler dropped a flag that matters, the result is `not_measured`: it compiled something else than was asked."""
     validate_probe_doc(doc)
     pr = doc["probe"]
     tc_name = str(pr["toolchain"])
@@ -1329,7 +1718,14 @@ def verify_probe(doc: dict[str, Any], registry: dict[str, tcm.Toolchain]) -> Pro
             work = pathlib.Path(td)
             a_asm = _compile_side(tc, src_a, flags_a, symbol, "side_a", work, lang=lang)
             b_asm = _compile_side(tc, src_b, flags_b, symbol, "side_b", work, lang=lang)
+        why = _why_not_measured(tc, a_asm.ignored + b_asm.ignored)
+        error = why
+    except subprocess.TimeoutExpired as e:
+        why = error = _too_long(tc, e)
     except ProbeError as e:
+        why = _why_not_measured(tc, e.ignored)
+        error = why or str(e)
+    if error:
         return ProbeRun(
             ok=False,
             probe_id=doc["id"],
@@ -1341,7 +1737,8 @@ def verify_probe(doc: dict[str, Any], registry: dict[str, tcm.Toolchain]) -> Pro
             a_instructions=[],
             b_instructions=[],
             checks=[],
-            error=str(e),
+            error=error,
+            not_measured=why,
         )
 
     try:
@@ -1423,7 +1820,8 @@ def compile_ab_preview(
                 b_asm = a_asm
             else:
                 b_asm = _compile_side(tc, src_b, flags_b, symbol, "side_b", work, lang=lang)
-    except ProbeError as e:
+    except (ProbeError, subprocess.TimeoutExpired) as e:
+        slow = _too_long(tc, e) if isinstance(e, subprocess.TimeoutExpired) else ""
         return {
             "ok": False,
             "toolchain": tc.id,
@@ -1438,7 +1836,8 @@ def compile_ab_preview(
             "a_truncated": False,
             "b_truncated": False,
             "elapsed_ms": int((_time.monotonic() - t0) * 1000),
-            "error": _sanitize_error(str(e)),
+            "error": slow or _sanitize_error(str(e)),
+            "not_measured": slow or _why_not_measured(tc, e.ignored),
         }
 
     a_clean = [ln[:180] for ln in a_asm.instructions[:max_instructions]]
@@ -1459,6 +1858,7 @@ def compile_ab_preview(
         "b_truncated": len(b_asm.instructions) > max_instructions,
         "elapsed_ms": int((_time.monotonic() - t0) * 1000),
         "error": "",
+        "not_measured": _why_not_measured(tc, a_asm.ignored + b_asm.ignored),
     }
 
 

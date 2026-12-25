@@ -1,0 +1,32 @@
+{
+  "id": "x86-borland",
+  "extends": "x86-msvc",
+  "arch": "x86",
+  "description": "Win32 x86 Borland C++ (bcc32 5.02): x87 floats, __fastcall in eax/edx/ecx with -pr, constants stored behind the function.",
+  "symptoms": [
+    {
+      "id": "calling-conv",
+      "help": "calling convention differs (-pr: arguments in eax, edx, ecx and ret N; -p: __pascal; default: __cdecl on the stack)",
+      "title_keywords": ["\\bregister[\\s_.-]*(?:convention|arguments?)\\b", "__pascal"],
+      "body_keywords": ["register[\\s_.-]*convention", "__pascal"]
+    },
+    {
+      "id": "x87-fpu-stack",
+      "help": "x87 instructions (fld/fstp/fxch/fmulp) in another number, order or operand width"
+    },
+    {
+      "id": "ebp-frame",
+      "help": "frame-pointer setup (push ebp; mov ebp, esp) on one side only (-k / -k-)",
+      "title_keywords": ["\\s-k-?(?=[\\s,.;:)]|$)"],
+      "body_keywords": ["standard[\\s_.-]*stack[\\s_.-]*frame"]
+    },
+    {
+      "id": "eh-frame",
+      "help": "Borland C++ exception frame (__InitExceptBlockLDTC, fs:[0]) or its tables differ (-x / -x-)"
+    }
+  ],
+  "patterns": [],
+  "asm": {
+    "const_load": "(?:(?:dword|qword|tbyte) ptr \\[@\\d+\\]|offset s@)"
+  }
+}

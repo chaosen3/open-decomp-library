@@ -564,18 +564,22 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     if args.probe_action == "verify":
         reg = tcm.discover_toolchains(config_path=args.toolchains)
         results = []
-        failed = 0
+        failed = unmeasured = 0
         for p in paths:
             doc = json.loads(p.read_text(encoding="utf-8"))
             run = probem.verify_probe(doc, reg)
             results.append(run)
-            if not run.ok:
+            if run.not_measured:
+                unmeasured += 1
+            elif not run.ok:
                 failed += 1
             if not args.json:
-                status = "PASS" if run.ok else "FAIL"
+                status = "PASS" if run.ok else "NOT MEASURED" if run.not_measured else "FAIL"
                 ver = f" v{run.compiler_version}" if run.compiler_version else ""
                 print(f"{status}  {run.probe_id:<36} [{run.toolchain}{ver}]  A={len(run.a_instructions)} B={len(run.b_instructions)}")
-                if run.error:
+                if run.not_measured:
+                    print(f"      {run.not_measured}")
+                elif run.error:
                     print(f"      error: {run.error}")
                 for c in run.checks:
                     if not c.passed or args.verbose:
@@ -589,11 +593,12 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                     for ln in run.b_instructions:
                         print("        " + ln)
         if args.json:
-            print(json.dumps({"passed": len(results) - failed, "failed": failed,
+            print(json.dumps({"passed": len(results) - failed - unmeasured, "failed": failed, "not_measured": unmeasured,
                               "runs": [r.to_dict() for r in results]}, indent=2))
         else:
-            print(f"\nVerified {len(results)} probe(s): {len(results) - failed} passed, {failed} failed.")
-        return 1 if failed else 0
+            print(f"\nVerified {len(results)} probe(s): {len(results) - failed - unmeasured} passed, {failed} failed"
+                  + (f", {unmeasured} not measured." if unmeasured else "."))
+        return 1 if failed or unmeasured else 0
     return 2
 
 
@@ -937,7 +942,7 @@ def _cmd_checker(args: argparse.Namespace) -> int:
         return 2
     if args.once:
         res = checkerm.run_once(url, key, reg, dry_run=args.dry_run, toolchain_filter=args.toolchain or "")
-        print(f"done: pending={res['pending']} checked={res['checked']} passed={res['passed']} failed={res['failed']} skipped={res['skipped']}")
+        print(f"done: pending={res['pending']} checked={res['checked']} passed={res['passed']} failed={res['failed']} not_measured={res['not_measured']} skipped={res['skipped']}")
         return 1 if res["failed"] else 0
     checkerm.run_loop(url, key, reg, interval=args.interval, dry_run=args.dry_run, toolchain_filter=args.toolchain or "")
     return 0
@@ -966,7 +971,8 @@ def _cmd_cross_check(args: argparse.Namespace) -> int:
                 print(f"toolchain {args.target!r} not found locally (available: {', '.join(sorted(reg)) or 'none'}).", file=sys.stderr)
                 return 2
             tc = crossm.target(tc)
-            if any(matchm.own_compiler(args.source, name, tc.version) for name in (tc.id, *tc.aliases)):
+            names = [tc.id, *(a for a in tc.aliases if matchm.compiler_id(a) != matchm.VC6_UNKNOWN)]    # that one fits any edition
+            if any(matchm.own_compiler(args.source, name, tc.version) for name in names):
                 print("--from and --to name the same compiler here; use odl checker for a claim's own compiler. If they are two "
                       "compilers, give the target its own entry in a toolchains file.", file=sys.stderr)
                 return 2
@@ -993,7 +999,7 @@ def _cmd_checker_relay(args: argparse.Namespace) -> int:
         return 2
     if args.once:
         res = checkerm.run_relay_once(url, key, args.spool, dry_run=args.dry_run, toolchain_filter=args.toolchain or "")
-        print(f"done: pending={res['pending']} checked={res['checked']} passed={res['passed']} failed={res['failed']} skipped={res['skipped']}")
+        print(f"done: pending={res['pending']} checked={res['checked']} passed={res['passed']} failed={res['failed']} not_measured={res['not_measured']} skipped={res['skipped']}")
         return 1 if res["failed"] else 0
     iv = args.interval if args.interval is not None else int(os.environ.get("ODL_CHECKER_INTERVAL") or "30")
     checkerm.run_relay_loop(url, key, args.spool, interval=iv, dry_run=args.dry_run, toolchain_filter=args.toolchain or "")

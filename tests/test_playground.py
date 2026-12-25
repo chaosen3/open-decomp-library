@@ -63,7 +63,7 @@ class PlaygroundTests(unittest.TestCase):
             return e.code, json.loads(e.read().decode("utf-8"))
 
     def test_all_20_presets_validate_and_sandbox_rejects_bad_inputs(self):
-        self.assertEqual(len(playground.PLAYGROUND_PRESETS), 28)
+        self.assertEqual(len(playground.PLAYGROUND_PRESETS), 31)
         for p in playground.PLAYGROUND_PRESETS:
             norm = playground.validate_playground_request(p)
             self.assertEqual(norm["toolchain"], p["toolchain"])
@@ -108,7 +108,7 @@ class PlaygroundTests(unittest.TestCase):
         self.assertEqual(st, 200)
         pre_doc = json.loads(raw_pre)
         self.assertTrue(pre_doc["ok"])
-        self.assertEqual(len(pre_doc["presets"]), 28)
+        self.assertEqual(len(pre_doc["presets"]), 31)
         self.assertIn("x86/msvc-2005", pre_doc["online_compilers"])
 
         # 3. Worker endpoints enforce checker-key auth

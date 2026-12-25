@@ -19,7 +19,7 @@ import shlex
 import sys
 from typing import Any
 
-from . import fingerprint as fpm, guard as guardm, playground as pgm, probe as probem, toolchains as tcm
+from . import fingerprint as fpm, guard as guardm, matching as matchm, playground as pgm, probe as probem, toolchains as tcm
 
 # Curated mutually-exclusive switch groups per compiler family
 BISECT_PROFILES: dict[str, dict[str, Any]] = {
@@ -62,6 +62,18 @@ BISECT_PROFILES: dict[str, dict[str, Any]] = {
             ("arch", ["", "/arch:AVX", "/arch:AVX2"]),
         ],
     },
+    "x86-msvc-6.0": {
+        "isa": "x86-msvc",
+        "base_flags": "/O2 /Oy /GR-",
+        "groups": [
+            ("opt", ["/O2", "/O1", "/Ox", "/Od"]),
+            ("frame", ["/Oy", "/Oy-"]),
+            ("fp", ["", "/Op"]),
+            ("cpu", ["", "/G5", "/G6"]),
+            ("inline", ["/Ob2", "/Ob1", "/Ob0"]),
+            ("eh", ["", "/EHsc"]),
+        ],
+    },
     "x86-msvc-2003": {
         "isa": "x86-msvc",
         "base_flags": "/O2 /GS- /Oy /GR-",
@@ -86,6 +98,20 @@ BISECT_PROFILES: dict[str, dict[str, Any]] = {
             ("inline", ["/Ob2", "/Ob1", "/Ob0"]),
             ("gs", ["/GS-", "/GS"]),
             ("eh", ["", "/EHsc"]),
+        ],
+    },
+    "x86-borland": {
+        "isa": "x86-borland",
+        "base_flags": "-5 -O2 -k- -x- -pr -ff -a4",
+        "groups": [
+            ("opt", ["-O2", "-O1", "-Od"]),
+            ("cpu", ["-5", "-6", "-4", "-3"]),
+            ("call", ["-pr", "-pc", "-p", "-ps"]),
+            ("frame", ["-k-", "-k"]),
+            ("fp", ["-ff", "-ff-"]),
+            ("eh", ["-x-", "-x"]),
+            ("align", ["-a4", "-a1", "-a2", "-a8"]),
+            ("register", ["", "-r-"]),
         ],
     },
     "ppc-msvc-x360": {
@@ -154,10 +180,14 @@ def resolve_bisect_profile(toolchain: str, isa_override: str = "") -> dict[str, 
             prof = dict(BISECT_PROFILES["x64-msvc-19.16"])
         else:
             prof = dict(BISECT_PROFILES["x64-msvc"])
+    elif matchm.compiler_id(tc).startswith(("x86/msvc-6.0", matchm.VC6_UNKNOWN)):
+        prof = dict(BISECT_PROFILES["x86-msvc-6.0"])
     elif tc == "x86/msvc-2003":
         prof = dict(BISECT_PROFILES["x86-msvc-2003"])
     elif tc.startswith("x86/msvc"):
         prof = dict(BISECT_PROFILES["x86-msvc"])
+    elif tc.startswith(("x86/borland", "x86/bcc32")):
+        prof = dict(BISECT_PROFILES["x86-borland"])
     elif tc.startswith("ppc/msvc"):
         prof = dict(BISECT_PROFILES["ppc-msvc-x360"])
     elif tc.startswith("ppc/mwcc"):
@@ -346,17 +376,18 @@ def run_bisect(
                 nfl = _norm_flags(item.get("flags", ""))
                 res = item.get("result") or {}
                 insns = res.get("a_instructions") or res.get("instructions") or []
-                err = str(res.get("error") or "")
-                if item.get("status") != "done" or not insns:
+                unmeasured = str(res.get("not_measured") or "")     # a flag was dropped: this is the code of other flags
+                err = str(res.get("error") or unmeasured)
+                if item.get("status") != "done" or not insns or unmeasured:
                     cache[nfl] = {
                         "flags": nfl,
-                        "status": item.get("status", "error"),
+                        "status": "error" if unmeasured else item.get("status", "error"),
                         "error": err or f"status={item.get('status')}",
                         "score": 0.0,
                         "exact_pct": 0.0,
                         "mnemonic_pct": 0.0,
                         "diff_rows": len(target_insns),
-                        "verdict": "COMPILE ERROR",
+                        "verdict": "NOT MEASURED" if unmeasured else "COMPILE ERROR",
                         "instructions": [],
                     }
                 else:

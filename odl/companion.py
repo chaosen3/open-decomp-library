@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import __version__, bisect as bisectm, diff as diffm, fingerprint as fpm, isa as isam, matching as matchm
+from . import __version__, bisect as bisectm, diff as diffm, fingerprint as fpm, isa as isam, matching as matchm, playground as pgm
 
 DEFAULT_ODL_URL = "https://odl.hashemlabs.com"
 DEFAULT_DECOMPME_API = "https://decomp.me/api"
@@ -78,7 +78,9 @@ def map_decompme_target(platform: str, compiler: str) -> tuple[str, str]:
         return "x64-msvc", "x64/msvc-17.00"
     if any(k in both for k in ("win32", "msvc", "vc6", "vc7", "vc8", "vc9", "vc10", "vc11")):
         if any(k in c for k in ("6.0", "vc6", "12.00")):
-            return "x86-msvc", "x86/msvc-6.0"
+            # decomp.me's own names: msvc6.0 is the first release, msvc6.5pp is SP5 with the Processor Pack
+            name = "x86/msvc-6.0-rtm" if c == "msvc6.0" else matchm.compiler_id(f"{c} x86")
+            return "x86-msvc", pgm.TOOLCHAIN_ALIASES.get(name, name) if name.startswith("x86/msvc-6.0-") else "x86/msvc-6.0"
         if any(k in c for k in ("7.1", "71", "2003", "13.10")):
             return "x86-msvc", "x86/msvc-2003"
         if any(k in c for k in ("8.0", "80", "2005", "14.00")):

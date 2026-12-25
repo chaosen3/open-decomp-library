@@ -51,10 +51,11 @@ Align shared **Gamebryo, Havok, Scaleform, Creation Engine, Dolphin SDK, Nintend
 
 ## Supported Architectures, Toolchains & Profiles
 
-- **11 Declarative ISA Packs (`profiles/isa/`):** `base`, `x64-msvc`, `x86-msvc`, `ppc-mwcc`, `mips-ido`, `arm-gcc`, `mips-gcc`, `x64-gcc`, `aarch64-gcc`, `sh4-gcc`, `m68k-gcc`.
+- **12 Declarative ISA Packs (`profiles/isa/`):** `base`, `x64-msvc`, `x86-msvc`, `x86-borland`, `ppc-mwcc`, `mips-ido`, `arm-gcc`, `mips-gcc`, `x64-gcc`, `aarch64-gcc`, `sh4-gcc`, `m68k-gcc`.
 - **26 Live Compilers Across 9 Architectures:**
   - **x64:** `x64/msvc-17.00`, `x64/gcc`, `x64/clang`
-  - **x86:** `x86/msvc-13.10` (VC 2003), `x86/msvc-14.00` (VS 2005 SP1), `x86/msvc-15.00` (VS 2008 SP1), `x86/msvc-17.00` (VS 2012), `x86/mingw-gcc`, `x86/gcc` (IA-32 ELF) *(plus drop-in discovery for `x86/msvc-6.0`)*
+  - **x86:** `x86/msvc-13.10` (VC 2003), `x86/msvc-14.00` (VS 2005 SP1), `x86/msvc-15.00` (VS 2008 SP1), `x86/msvc-17.00` (VS 2012), `x86/mingw-gcc`, `x86/gcc` (IA-32 ELF) *(plus drop-in discovery for Visual C++ 6.0: `x86/msvc-6.0-rtm`, `x86/msvc-6.0-sp5`, `x86/msvc-6.0-sp5pp` with the Processor Pack; plain `x86/msvc-6.0` means SP5)*
+  - **x86, on your own machine only:** `x86/borland-5.02` (Borland C++ 5.02, `bcc32`). Its licence lets one person use a copy, so no compiler farm runs it and the Playground does not offer it. If you have it, set `BORLAND_ROOT` to the folder that holds `BIN` and `INCLUDE`, and use `odl prove --local`.
   - **PowerPC (GameCube / Wii / Xbox 360 / Linux):** `ppc/mwcc-1.2.5n` (GC 2.3.3 · Melee), `ppc/mwcc-2.4.7` (GC · Zelda TP/TWW), `ppc/mwcc-wii-1.7` (Wii 4.3 · Mario Galaxy / MKWii), `ppc/gcc` (PPC32 BE GCC), `ppc/msvc-x360` (Xbox 360 Xenon MSVC 16.00), `ppc/msvc-x360-14.00` (Xbox 360 Launch MSVC 14.00)
   - **ARM / ARM64:** `arm/agbcc` & `arm/old-agbcc` (authentic GBA `pret/agbcc` GCC 2.95 · Pokémon/Zelda), `arm/gcc` (GBA/NDS/Embedded), `aarch64/clang` & `aarch64/gcc` (Nintendo Switch / ARM64) *(plus drop-in discovery for `arm/mwccarm`)*
   - **MIPS:** `mips/ido-5.3` (N64 · SM64), `mips/ido-6.2` (N64 · Mid-Era IRIX), `mips/ido-7.1` (N64 · OoT / Majora's Mask), `mips/gcc` (PS1/PS2/PSP)

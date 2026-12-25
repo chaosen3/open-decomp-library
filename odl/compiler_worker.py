@@ -62,7 +62,7 @@ def write_capabilities(
                 "version": tc.version,
                 "aliases": list(tc.aliases),
             }
-            for tid, tc in sorted(registry.items())
+            for tid, tc in sorted(tcm.shareable(registry).items())
         },
     }
     _atomic_write_json(root / "capabilities.json", caps)
@@ -71,6 +71,7 @@ def write_capabilities(
 
 def process_one_job(job_path: pathlib.Path, outbox: pathlib.Path, registry: dict[str, tcm.Toolchain]) -> dict[str, Any]:
     """Execute one air-gapped probe job from `inbox/` and write its sanitized result to `outbox/`."""
+    registry = tcm.shareable(registry)
     job_id = job_path.stem
     if job_path.is_symlink() or not _SAFE_JOB_ID.match(job_id):
         job_path.unlink(missing_ok=True)
@@ -104,6 +105,7 @@ def process_one_job(job_path: pathlib.Path, outbox: pathlib.Path, registry: dict
                 "checks_total": len(run.checks),
                 "tells_apart": bool(run.tells_apart),
                 "error": (run.error or "")[:400],
+                "not_measured": run.not_measured[:400],
             }
     except Exception as e:
         result = {
@@ -151,7 +153,7 @@ def run_worker_once(
             continue
         res = process_one_job(jp, outbox, registry)
         done += 1
-        tag = "PASS" if res.get("ok") else "FAIL"
+        tag = "PASS" if res.get("ok") else "NOT MEASURED" if res.get("not_measured") else "FAIL"
         if res.get("kind") == "playground":
             out(
                 f"PLAY  {jp.stem} [{res.get('toolchain')} {res.get('compiler_version')}] "

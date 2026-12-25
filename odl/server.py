@@ -1627,6 +1627,8 @@ class LibraryApp:
             if mc:
                 if mc["agrees"]:
                     mc_pill = f' <span class="pill cert">Verified · {ui.esc(_short_kit(mc["kit_version"]))}</span>'
+                elif store.not_measured(mc.get("verdicts")):
+                    mc_pill = ' <span class="pill">Not measured</span>'
                 else:
                     mc_pill = ' <span class="pill bad">Check failed</span>'
             rows_html.append(
@@ -1895,8 +1897,15 @@ class LibraryApp:
             and pr.get("mode") == "synthetic"
             and rev_mc is None
         )
-        if is_pending_synth:
-            tc_slug = str(pr.get("toolchain") or "compiler")
+        tc_slug = str(pr.get("toolchain") or "compiler") if is_pending_synth else ""
+        if is_pending_synth and matchm.stays_local(tc_slug):
+            mc_banner = (
+                '<div class="pending-banner"><div>'
+                f'<div class="vhead">Not machine-checked yet · <span class="mono">{ui.esc(tc_slug)}</span></div>'
+                '<div class="small muted">Its licence keeps this compiler off the shared workers. If you have a copy, run '
+                f'<code class="mono">odl checker --toolchain {ui.esc(tc_slug)}</code>.</div></div></div>'
+            )
+        elif is_pending_synth:
             mc_banner = (
                 f'<div class="pending-banner" id="odl-poll-banner" data-poll-claim="{ui.esc(c["id"])}" data-poll-rev="{cur_rev}">'
                 f'<div><div class="vhead" id="odl-poll-head">Queued for live compiler verification · <span class="mono">{ui.esc(tc_slug)}</span></div>'
@@ -1924,6 +1933,12 @@ class LibraryApp:
                     f'<div><div class="vhead">Verified by compiler · <span class="mono">{ui.esc(mc["kit_version"] or "checker")}</span></div>'
                     f'<div class="small muted">{ui.esc(detail_str)}</div>{weak}</div>'
                     f'<div class="small muted">Checked by <span class="mono">{ui.esc(mc["by"])}</span> · {ui.uk_date(mc["created_at"])}</div>'
+                    '</div>'
+                )
+            elif store.not_measured(vd):
+                mc_banner = (
+                    '<div class="notice warn">'
+                    f'<strong>Not measured ({ui.esc(mc["kit_version"] or "checker")}):</strong> {ui.esc(mc.get("note") or vd["not_measured"])}'
                     '</div>'
                 )
             else:
@@ -1962,8 +1977,9 @@ class LibraryApp:
                 '<div class="card"><header><h2>Clean-Room Synthetic Compiler Probe</h2>'
                 '<span class="c2-hit-tags">'
                 f'<span class="pill sec">{ui.esc(pr.get("toolchain", ""))}</span>'
-                f'<a class="btn sm" href="/playground?claim={ui.esc(c["id"])}">Open in Playground &rarr;</a>'
-                '</span></header><div class="body">'
+                + ("" if matchm.stays_local(str(pr.get("toolchain") or "")) else
+                   f'<a class="btn sm" href="/playground?claim={ui.esc(c["id"])}">Open in Playground &rarr;</a>')
+                + '</span></header><div class="body">'
                 f'<p class="small muted">Symbol: <code class="mono">{ui.esc(pr.get("symbol",""))}</code> · {ui.esc(summary)}</p>'
                 '<div class="probe-grid">'
                 f'<div><div class="small muted"><strong>Side A</strong> · <code class="mono">{ui.esc(fl_a)}</code></div><pre><code class="lang-cpp">{ui.esc(src_a)}</code></pre></div>'
@@ -2365,7 +2381,9 @@ class LibraryApp:
                 ("x86/msvc-2008-sp1", "MSVC 2008 SP1"),
                 ("x86/msvc-2005", "MSVC 2005"),
                 ("x86/msvc-2003", "VC 2003"),
+                ("x86/msvc-6.0-sp5", "VC 6.0 SP5"),
                 ("x86/mingw-gcc", "MinGW x86"),
+                ("x86/borland-5.02", "Borland C++ 5.02"),
                 ("ppc/mwcc-1.2.5n", "MWCC GC 1.2.5n"),
                 ("ppc/mwcc-2.4.7", "MWCC GC 2.4.7"),
                 ("ppc/mwcc-wii-1.7", "MWCC Wii 1.7"),
@@ -2520,7 +2538,8 @@ class LibraryApp:
         rc_rows = []
         for rc in info["recent_checks"]:
             vd = rc.get("verdicts") or {}
-            badge = '<span class="pill cert">PASS</span>' if rc["agrees"] else '<span class="pill bad">FAIL</span>'
+            badge = ('<span class="pill cert">PASS</span>' if rc["agrees"] else '<span class="pill">NOT MEASURED</span>' if store.not_measured(vd)
+                     else '<span class="pill bad">FAIL</span>')
             score = f"{vd['checks_passed']}/{vd['checks_total']}" if "checks_passed" in vd and "checks_total" in vd else "—"
             rc_rows.append(
                 f'<tr><td class="mono"><a href="/claim/{ui.esc(rc["claim_id"])}"><strong>{ui.esc(rc["claim_id"])}</strong></a></td>'
@@ -2914,7 +2933,7 @@ class LibraryApp:
             '<button type="button" id="pg-tab-matrix" class="pg-tab" role="tab" aria-selected="false" data-pg-mode="matrix">Multi-Compiler Matrix</button>'
             '<button type="button" id="pg-tab-bisect" class="pg-tab" role="tab" aria-selected="false" data-pg-mode="bisect">Zero-Leak Flag Bisector</button>'
             '</div>'
-            '<div id="pg-ab-panel" class="card"><header><h2>Quick-Start Compiler Presets</h2><span class="small muted">26 verified clean-room A/B templates</span></header><div class="body">'
+            '<div id="pg-ab-panel" class="card"><header><h2>Quick-Start Compiler Presets</h2><span class="small muted">' + str(len(pgm.PLAYGROUND_PRESETS)) + ' verified clean-room A/B templates</span></header><div class="body">'
             '<div id="pg-presets" class="pg-presets"><span class="small muted">Loading presets...</span></div>'
             '<div class="pg-toolbar">'
             '<label class="fld pg-tc-fld">Toolchain<select id="pg-toolchain"></select></label>'

@@ -1424,6 +1424,18 @@ def post_claim(
     return _hydrate_claim(conn, row, full=True)
 
 
+def not_measured(verdicts: Any) -> str:
+    """Why a machine check measured nothing, from its verdicts (an object or its JSON); "" for a pass or a failure.
+
+    The check is kept, so that the claim leaves the queue, with `agrees` false: it certifies nothing."""
+    if isinstance(verdicts, str):
+        try:
+            verdicts = json.loads(verdicts)
+        except ValueError:
+            return ""
+    return str(verdicts.get("not_measured") or "") if isinstance(verdicts, dict) else ""
+
+
 def confirm_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *, is_machine: bool = False) -> dict[str, Any]:
     cid = resolve_claim_id(conn, str(data.get("id") or ""))
     row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
@@ -1433,7 +1445,7 @@ def confirm_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], 
         raise StoreError(403, "you cannot confirm your own claim; a second trusted member must confirm it")
     note = _check_clean("note", data.get("note", ""))
     verdicts = data.get("verdicts")
-    agrees = 1 if data.get("agrees", True) else 0
+    agrees = 1 if data.get("agrees", True) and not (is_machine and not_measured(verdicts)) else 0
     conn.execute(
         "INSERT INTO confirmations(claim_id, claim_revision, member_id, model, harness, note, verdicts, kit_version, is_machine, agrees, created_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -1535,13 +1547,16 @@ def post_cross_check(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any
 
 def _cross_spelling(conn: sqlite3.Connection, toolchain: str) -> str:
     """The library's spelling of a compiler: the one earlier results use (they cannot be renamed), then a section's slug
-    (x86/msvc-2003 for x86/msvc-13.10), then the name given."""
+    (x86/msvc-2003 for x86/msvc-13.10), then the name given. A Visual C++ 6.0 whose edition is not known does not take the
+    slug x86/msvc-6.0: as the name of a compiler that means SP5."""
     want = matchm.compiler_id(toolchain)
     for sql in ("SELECT DISTINCT toolchain FROM cross_checks ORDER BY toolchain",
                 "SELECT LOWER(slug) FROM sections WHERE kind = 'toolchain' ORDER BY slug"):
         same = [r[0] for r in conn.execute(sql) if matchm.compiler_id(r[0]) == want]
         if same:
             return toolchain if toolchain in same else same[0]
+        if want == matchm.VC6_UNKNOWN:
+            break
     return toolchain
 
 
@@ -1653,8 +1668,12 @@ def _cross_held(conn: sqlite3.Connection, toolchain: str, isa: str = "") -> dict
         return not isa or bool(asked.arch) or f"{matchm.isa_for(matchm.parse_toolchain(have))}-".startswith(isa + "-")
 
     keep = ("written_for", "toolchain", "compiler_version", "outcome", "claim_revision", "stale", "created_at")
-    return {x["claim_id"]: {k: x[k] for k in keep}
-            for x in newest_cross_checks(conn, toolchain=toolchain) if x["outcome"] == "holds" and fits(x["toolchain"])}
+    rows = newest_cross_checks(conn, toolchain=toolchain)
+    if matchm.compiler_id(toolchain).endswith(matchm.VC6_UNKNOWN.split("/")[1]):
+        # Plain Visual C++ 6.0 means SP5: the other editions only speak for a rule that was not run there.
+        sp5 = {x["claim_id"] for x in rows if x["toolchain"] == matchm.VC6_PLAIN}
+        rows = [x for x in rows if x["toolchain"] == matchm.VC6_PLAIN or x["claim_id"] not in sp5]
+    return {x["claim_id"]: {k: x[k] for k in keep} for x in rows if x["outcome"] == "holds" and fits(x["toolchain"])}
 
 
 def _add_cross_checked(
@@ -2804,6 +2823,12 @@ def _note_toolchain(out: dict[str, Any], toolchain: str, tcid: matchm.ToolchainI
     return out
 
 
+def _asked_compiler(toolchain: str) -> str:
+    """One name for a compiler, where plain Visual C++ 6.0 means SP5."""
+    name = matchm.compiler_id(toolchain)
+    return matchm.compiler_id(matchm.VC6_PLAIN) if name == matchm.VC6_UNKNOWN else name
+
+
 def pending_checks(conn: sqlite3.Connection, toolchain: str = "", limit: int = 50) -> list[dict[str, Any]]:
     """Measured synthetic claims that have no machine check for their current revision yet."""
     tc_f = (toolchain or "").strip().lower()
@@ -2816,8 +2841,10 @@ def pending_checks(conn: sqlite3.Connection, toolchain: str = "", limit: int = 5
         pr = json.loads(r["probe"])
         if not isinstance(pr, dict) or pr.get("mode") != "synthetic":
             continue
-        if tc_f and str(pr.get("toolchain") or "").lower() != tc_f:
+        if tc_f and _asked_compiler(str(pr.get("toolchain") or "")) != _asked_compiler(tc_f):
             continue
+        if not tc_f and matchm.stays_local(str(pr.get("toolchain") or "")):
+            continue        # no farm has it; its owner asks for it by name
         checked = conn.execute(
             "SELECT 1 FROM confirmations WHERE claim_id = ? AND claim_revision = ? AND is_machine = 1 LIMIT 1",
             (r["id"], r["revision"]),
@@ -3262,7 +3289,7 @@ def record_worker_heartbeat(conn: sqlite3.Connection, actor: Actor, data: dict[s
         if not isinstance(meta, dict):
             continue
         slug = str(meta.get("id") or tid).strip().lower()[:64]
-        if not slug:
+        if not slug or matchm.stays_local(slug, str(meta.get("driver") or "")):
             continue
         clean_tcs[slug] = {
             "id": slug,
@@ -3440,7 +3467,8 @@ def claim_verification_status(conn: sqlite3.Connection, cid: str) -> dict[str, A
     # Match latest machine check on current revision (so amended probes re-poll until re-checked!)
     latest_cur = latest_machine_check_for_revision(c)
     verified = bool(latest_cur and latest_cur.get("agrees"))
-    failed = bool(latest_cur and not latest_cur.get("agrees"))
+    unmeasured = bool(latest_cur and not verified and not_measured(latest_cur.get("verdicts")))
+    failed = bool(latest_cur and not verified and not unmeasured)
     return {
         "ok": True,
         "id": c["id"],
@@ -3450,6 +3478,7 @@ def claim_verification_status(conn: sqlite3.Connection, cid: str) -> dict[str, A
         "toolchain": str(pr.get("toolchain") or ""),
         "machine_verified": verified,
         "machine_failed": failed,
+        "machine_not_measured": unmeasured,
         "pending": bool(is_synth and latest_cur is None),
         "latest_machine_check": latest_cur,
     }
@@ -3506,6 +3535,9 @@ def submit_playground_job(
     _expire_stale_playground_jobs(conn)
     ckey = str(pg_req["cache_key"])
     want_tc = str(pg_req["toolchain"]).strip().lower()
+    if matchm.stays_local(want_tc):
+        raise StoreError(403, f"{want_tc} is not in the Playground, because its licence does not let one copy serve other people. "
+                              "With a copy of your own, run `odl prove --local`.")
 
     if not skip_cache:
         week_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -3609,6 +3641,8 @@ def complete_playground_job(conn: sqlite3.Connection, job_id: str, result: dict[
     }
     if "asm_same" in result:    # an older worker does not measure it
         clean_res["asm_same"] = bool(result["asm_same"])
+    if result.get("not_measured"):      # the compiler dropped a flag: this is not the code that was asked for
+        clean_res["not_measured"] = str(result["not_measured"])[:400]
     ts = utc_now()
     conn.execute(
         "UPDATE playground_jobs SET status = ?, result_json = ?, updated_at = ? WHERE id = ?",

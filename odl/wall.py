@@ -12,7 +12,7 @@ import json
 import sqlite3
 from typing import Any, Callable
 
-from . import ui
+from . import store, ui
 
 _NOT_DUP = "NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)"
 
@@ -36,7 +36,7 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
 
     Keys: id, title, fix, status, isa_pack, sections, symptoms, verified, check, kit.
     `verified` means at least one agreeing machine check, the same test the page footer counts. `check` is what
-    the newest machine check said ("ok", "failed", or "" for none): what the claim's own page and the catalog show.
+    the newest machine check said ("ok", "failed", or "" for none or one that measured nothing): what the claim's own page and the catalog show.
     `kit` is the compiler of that newest check when it agreed.
 
     With detail=True each dict also has tags, patterns and latest_machine_check ({"agrees",
@@ -48,10 +48,12 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
         secs.setdefault(cid, []).append(slug)
     agreed: set[str] = set()
     latest: dict[str, dict[str, Any]] = {}
-    for cid, agrees, kit in conn.execute(
-        "SELECT claim_id, agrees, kit_version FROM confirmations WHERE is_machine = 1 ORDER BY id"
+    unmeasured: set[str] = set()
+    for cid, agrees, kit, verdicts in conn.execute(
+        "SELECT claim_id, agrees, kit_version, CASE WHEN agrees = 0 THEN verdicts END FROM confirmations WHERE is_machine = 1 ORDER BY id"
     ):
         latest[cid] = {"agrees": bool(agrees), "kit_version": kit or ""}
+        (unmeasured.add if store.not_measured(verdicts) else unmeasured.discard)(cid)
         if agrees:
             agreed.add(cid)
     tags: dict[str, list[str]] = {}
@@ -74,7 +76,7 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
             "sections": secs.get(cid, []),
             "symptoms": syms,
             "verified": cid in agreed,
-            "check": "" if last is None else ("ok" if last["agrees"] else "failed"),
+            "check": "" if last is None or cid in unmeasured else ("ok" if last["agrees"] else "failed"),
             "kit": last["kit_version"] if last and last["agrees"] else "",
         })
         if detail:

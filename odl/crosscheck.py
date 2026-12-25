@@ -49,7 +49,14 @@ _LABEL_DEF = re.compile(r"^([\w.$?@]+)::?$")
 _LABEL_WORD = re.compile(r"[\w.$?@]+")
 _PADDING = re.compile(r"^(?:npad|align|\.p2align|\.balign|\.align)\b", re.I)
 # The local setup is at fault, not the rule
-_SETUP_ERROR = re.compile(r"\bC1083\b|No such file or directory|file not found|disassemble failed|requires objdump", re.I)
+_SETUP_ERROR = re.compile(
+    r"\bC1083\b|No such file or directory|file not found|disassemble failed|requires objdump"
+    r"|\bD[28]\d{3}\b|\bC1007\b"               # flags that this compiler refuses
+    r"|" + re.escape(probem.NO_REASON), re.I)
+
+# The source uses something this compiler does not have at all: `long long`, a `__declspec` word, `__m128`. The rule itself
+# was never put to the test.
+_MISSING_FEATURE = re.compile(r"error C2632: 'long' followed by 'long'[^\n]*|error C2485: [^\n]*|error C1600: [^\n]*")
 
 
 class CrossCheckError(RuntimeError):
@@ -96,7 +103,11 @@ def _layout(listing: str) -> list[tuple[int, str]]:
 def _file_differs(expect: dict[str, Any], a: str, b: str) -> bool:
     """Whether a whole-file expectation (unwind or handler data) tells the two files apart."""
     pats = [p for side in "ab" for op in ("contains", "absent") for p in expect.get(f"{side}_file_{op}") or []]
-    return any(bool(re.search(p, a, re.I | re.M)) != bool(re.search(p, b, re.I | re.M)) for p in pats)
+    try:
+        with probem._time_limit(probem.EXPECT_SECONDS):
+            return any((probem._match("find", p, a) < 0) != (probem._match("find", p, b) < 0) for p in pats)
+    except probem.ProbeError as e:
+        raise NotMeasured(str(e)) from e
 
 
 def _same_code(run: probem.ProbeRun, expect: dict[str, Any]) -> bool:
@@ -118,7 +129,11 @@ def _same_code(run: probem.ProbeRun, expect: dict[str, Any]) -> bool:
 
 def classify(probe: dict[str, Any], run: probem.ProbeRun) -> dict[str, Any]:
     """Outcome and display counts of one verified probe run."""
+    if run.not_measured:
+        raise NotMeasured(run.not_measured[:300])
     if run.error:
+        if m := _MISSING_FEATURE.search(run.error):
+            raise NotMeasured(f"language feature missing: {m.group(0)}"[:300])
         if _SETUP_ERROR.search(run.error):
             raise NotMeasured(run.error[:300])
         return {"outcome": "compile_error", **dict.fromkeys(COUNT_FIELDS), "error": run.error[:400]}

@@ -416,7 +416,8 @@ def run_fingerprint(
     ranked: list[dict[str, Any]] = []
     for c in compiled:
         res = c.get("result") or {}
-        if c.get("status") == "done" and res.get("ok"):
+        unmeasured = str(res.get("not_measured") or "")      # a flag was dropped: this is the code of other flags
+        if c.get("status") == "done" and res.get("ok") and not unmeasured:
             cand_insns = list(res.get("a_instructions") or [])
             sc = score_asm_similarity(target_insns, cand_insns, eff_isa)
             ranked.append({
@@ -442,8 +443,8 @@ def run_fingerprint(
                 "mnemonic_pct": 0.0,
                 "length_pct": 0.0,
                 "diff_rows": len(target_insns),
-                "verdict": "ERROR",
-                "error": str(res.get("error") or "compile failed"),
+                "verdict": "NOT MEASURED" if unmeasured else "ERROR",
+                "error": str(res.get("error") or unmeasured or "compile failed"),
             })
 
     ranked.sort(key=lambda r: (-r["score"], r["diff_rows"], r["label"]))
@@ -471,7 +472,7 @@ def format_fingerprint_report(res: dict[str, Any], *, top: int = 10, show_diff: 
     cands = (res.get("candidates") or [])[:max(1, top)]
     for i, c in enumerate(cands, 1):
         if c["status"] != "done":
-            lines.append(f"  #{i:<4}    ERR       -       -     -  {'ERROR':<12}  {c['label']} ({c.get('error','')[:50]})")
+            lines.append(f"  #{i:<4}    ERR       -       -     -  {c['verdict']:<12}  {c['label']} ({c.get('error','')[:90]})")
             continue
         ver = f" {c['compiler_version']}" if c.get("compiler_version") else ""
         lines.append(

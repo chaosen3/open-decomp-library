@@ -16,7 +16,7 @@ import json
 import re
 from typing import Any
 
-from . import diff as diffm, guard, isa as isam, probe as probem
+from . import diff as diffm, guard, isa as isam, matching as matchm, probe as probem
 
 PLAYGROUND_MAX_SOURCE = 4096
 PLAYGROUND_MAX_INSTRUCTIONS = 200
@@ -89,7 +89,14 @@ TOOLCHAIN_ALIASES: dict[str, str] = {
     "x86/msvc-13.10": "x86/msvc-2003",
     "x86/msvc-14.00": "x86/msvc-2005",
     "x86/msvc-15.00": "x86/msvc-2008-sp1",
-    "x86/msvc-12.00": "x86/msvc-6.0",
+    # Visual C++ 6.0: the farm runs three editions. SP3 compiles as the first release does, SP4 and SP6 as SP5 does.
+    "x86/msvc-6.0": "x86/msvc-6.0-sp5",
+    "x86/msvc-12.00": "x86/msvc-6.0-sp5",
+    "x86/vc6": "x86/msvc-6.0-sp5",
+    "x86/msvc-6.0-sp3": "x86/msvc-6.0-rtm",
+    "x86/msvc-6.0-sp4": "x86/msvc-6.0-sp5",
+    "x86/msvc-6.0-sp6": "x86/msvc-6.0-sp5",
+    "x86/vc6pp5": "x86/msvc-6.0-sp5pp",
     "ppc/mwcc-4.3": "ppc/mwcc-wii-1.7",
     "ppc/mwcc-wii": "ppc/mwcc-wii-1.7",
     "ppc/mwcc-2.3.3": "ppc/mwcc-1.2.5n",
@@ -106,6 +113,9 @@ TOOLCHAIN_ALIASES: dict[str, str] = {
     "arm/gba-old-agbcc": "arm/old-agbcc",
     "ppc/powerpc-gcc": "ppc/gcc",
     "x86/i686-gcc": "x86/gcc",
+    "x86/bcc32": "x86/borland-5.02",
+    "x86/borland": "x86/borland-5.02",
+    "x86/borland-5.2": "x86/borland-5.02",
 }
 
 # Verified clean-room starter presets covering all 20 live air-gapped compilers on the Pi 5 farm
@@ -200,6 +210,45 @@ PLAYGROUND_PRESETS: tuple[dict[str, Any], ...] = (
         "summary": "/arch:SSE emits scalar mulss into float* out while default uses x87 fld/fmul.",
         "source_a": "void probe_fn(float* out, float a, float b) {\n    *out = a * b;\n}\n",
         "source_b": "",
+    },
+    {
+        "toolchain": "x86/msvc-6.0-rtm",
+        "label": "VC 6.0 (first release, SP3)",
+        "group": "Windows MSVC",
+        "isa": "x86-msvc",
+        "sections": ["x86/msvc-6.0", "x86/msvc"],
+        "symbol": "probe_fn",
+        "flags": "/O2",
+        "flags_b": "/O2",
+        "summary": "Joining two bytes with | loads them straight into cl and ch; joining them with + gives a shl and an add.",
+        "source_a": "int probe_fn(unsigned char* p) {\n    return p[0] | (p[1] << 8);\n}\n",
+        "source_b": "int probe_fn(unsigned char* p) {\n    return p[0] + (p[1] << 8);\n}\n",
+    },
+    {
+        "toolchain": "x86/msvc-6.0-sp5",
+        "label": "VC 6.0 SP5 (also SP4, SP6)",
+        "group": "Windows MSVC",
+        "isa": "x86-msvc",
+        "sections": ["x86/msvc-6.0", "x86/msvc"],
+        "symbol": "probe_fn",
+        "flags": "/O2 /Op",
+        "flags_b": "/O2",
+        "summary": "/Op stores a float local and loads it again (fstp / fld); without /Op the value stays on the x87 stack.",
+        "source_a": "void probe_fn(float* out, float a, float b, float c) {\n    float t = a * b;\n    *out = t + c;\n}\n",
+        "source_b": "",
+    },
+    {
+        "toolchain": "x86/msvc-6.0-sp5pp",
+        "label": "VC 6.0 SP5 + Processor Pack",
+        "group": "Windows MSVC",
+        "isa": "x86-msvc",
+        "sections": ["x86/msvc-6.0", "x86/msvc"],
+        "symbol": "probe_fn",
+        "flags": "/O2",
+        "flags_b": "/O2",
+        "summary": "Choosing between 7 and 9 gives setne and a scaled lea; between 7 and 12 it gives neg, sbb, and, add. VC 6.0 without the Processor Pack uses neg / sbb for both.",
+        "source_a": "int probe_fn(int x) {\n    return x == 0 ? 7 : 9;\n}\n",
+        "source_b": "int probe_fn(int x) {\n    return x == 0 ? 7 : 12;\n}\n",
     },
     {
         "toolchain": "x86/mingw-gcc",
@@ -487,6 +536,8 @@ def isa_for_toolchain(toolchain: str) -> str:
         return TOOLCHAIN_ISA_MAP[low]
     if low.startswith("x64/msvc"):
         return "x64-msvc"
+    if matchm.parse_toolchain(low).family == "borland":
+        return "x86-borland"
     if low.startswith("x86/"):
         return "x86-msvc"
     if low.startswith("ppc/"):
@@ -564,7 +615,7 @@ def validate_playground_request(data: dict[str, Any]) -> dict[str, Any]:
     isa_id = isa_req if (isa_req and isa_req in isam.list_packs()) else isa_for_toolchain(toolchain)
 
     canon = json.dumps(probe_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    cache_key = hashlib.sha256(canon).hexdigest()[:32]
+    cache_key = hashlib.sha256(b"2:" + canon).hexdigest()[:32]      # raise the number when results come to say more
     return {
         "toolchain": toolchain,
         "isa_pack": isa_id,
@@ -682,6 +733,21 @@ MATRIX_PRESETS: tuple[dict[str, Any], ...] = (
             {"label": "MSVC 2005 SP1", "toolchain": "x86/msvc-2005", "flags": "/O2 /GS- /Oy /GR-"},
             {"label": "MSVC 2008 SP1", "toolchain": "x86/msvc-2008-sp1", "flags": "/O2 /GS- /Oy /GR-"},
             {"label": "MSVC 2012 x86", "toolchain": "x86/msvc-17.00", "flags": "/O2 /GS- /Oy /GR-"},
+        ],
+    },
+    {
+        "id": "msvc-6.0-editions",
+        "label": "VC 6.0 Editions (first release, SP5, Processor Pack)",
+        "kind": "compiler-matrix",
+        "description": "The Processor Pack replaces the code generator of VC 6.0. Compare it with plain SP5, with the first release and with VC .NET 2003.",
+        "symbol": "probe_fn",
+        "lang": "cpp",
+        "source": "int probe_fn(int x) {\n    return x == 0 ? 7 : 9;\n}\n",
+        "cells": [
+            {"label": "VC 6.0", "toolchain": "x86/msvc-6.0-rtm", "flags": "/O2"},
+            {"label": "VC 6.0 SP5", "toolchain": "x86/msvc-6.0-sp5", "flags": "/O2"},
+            {"label": "VC 6.0 SP5 + PP", "toolchain": "x86/msvc-6.0-sp5pp", "flags": "/O2"},
+            {"label": "VC .NET 2003", "toolchain": "x86/msvc-2003", "flags": "/O2"},
         ],
     },
     {

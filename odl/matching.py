@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import os
 import re
 from typing import Any, Iterable
 
@@ -147,6 +148,7 @@ _FAMILY = (
     ("old-agbcc", r"old[-_]agbcc"),
     ("agbcc", r"agbcc"),
     ("mingw", r"mingw\w*"),
+    ("borland", r"borland|bcc32"),
     ("clang", r"clang|llvm"),
     ("msvc", r"msvc\d*|cl|visual ?(?:c\+\+|studio)|vc\+\+|vc\d+|vs ?\d+"),
     ("gcc", r"gcc|g\+\+|gnu"),
@@ -163,6 +165,20 @@ _MSVC_VERSION = (
     ("13.10", r"13\.1\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2003|vc7\.?1?"),
     ("12.00", r"12\.0\d*(?:\.\d+)*|vc6|6\.0"),
 )
+
+
+# Visual C++ 6.0 names that stand in one word: decomp.me's msvc6.5pp, and vc6pp5
+_VC6_WORDS = (
+    (re.compile(r"(?<![a-z0-9.])(?:msvc|vc)-?6\.([3-6])(pp)?(?![a-z0-9.])"), r"msvc-6.0-sp\1\2"),
+    (re.compile(r"(?<![a-z0-9.])(?:msvc|vc)6\.0(?![a-z0-9.])"), "msvc-6.0"),
+    (re.compile(r"(?<![a-z0-9.])v[cs]6-?pp5?(?![a-z0-9.])"), "msvc-6.0-sp5pp"),
+)
+
+
+def _vc6_words(t: str) -> str:
+    for rx, name in _VC6_WORDS:
+        t = rx.sub(name, t)
+    return t
 
 
 def _word(rx: str) -> str:
@@ -182,7 +198,7 @@ class ToolchainId:
 @functools.lru_cache(maxsize=1024)
 def parse_toolchain(text: str) -> ToolchainId:
     """Read arch / compiler family / version from a section slug or free text ("msvc 17.00 x64", "VS2012 x64")."""
-    t = (text or "").strip().lower()
+    t = _vc6_words((text or "").strip().lower())
     if not t or t.startswith("mw/"):
         return ToolchainId()
     arch = next((a for a, rx in _ARCH if re.search(_word(rx), t)), "")
@@ -195,7 +211,23 @@ def parse_toolchain(text: str) -> ToolchainId:
         rest = re.sub(_word("|".join(rx for _a, rx in _ARCH)), " ", t)
         m = re.search(r"(?<![a-z0-9.])(\d{4}|\d+(?:\.\d+)+[a-z]?)(?![0-9.])", rest)
         ver = m.group(1) if m else ""
+    if fam == "borland":
+        arch, ver = arch or "x86", "5.02" if ver == "5.2" else ver      # the compiler of Borland C++ 5.02 calls itself 5.2
     return ToolchainId(arch, fam, ver)
+
+
+#: Compilers whose licence lets one person use a copy, and not share it with others.
+_LOCAL_FAMILIES = frozenset({"borland"})
+
+
+def stays_local(toolchain: str, driver: str = "") -> bool:
+    """Whether a compiler is only for the person who owns it: ODL then does not offer it in the Playground, does not list
+    it as part of a farm, and does not give it other people's probes. The server, the relay and the worker all ask here.
+
+    `ODL_SHARED_COMPILERS` (ids with commas between them) lifts this for the compilers it names, where that is set."""
+    if not _LOCAL_FAMILIES & {driver, parse_toolchain(toolchain).family}:
+        return False
+    return compiler_id(toolchain) not in {compiler_id(x) for x in os.environ.get("ODL_SHARED_COMPILERS", "").split(",")}
 
 
 def toolchain_tier(asked: ToolchainId, sections: Iterable[str]) -> int:
@@ -229,13 +261,20 @@ _MSVC_NAMES = {
 _MSVC_PRODUCTS = {"12.00": "6.0", "13.10": "2003", "14.00": "2005", "15.00": "2008", "16.00": "2010", "17.00": "2012", "18.00": "2013"}
 # Products that shipped several compiler versions: 19.<from> to 19.<to>
 _MSVC_RANGES = {"2017": (10, 19), "vc15": (10, 19), "2019": (20, 29), "vc16": (20, 29), "2022": (30, 49), "vc17": (30, 49)}
+# Editions of Visual C++ 6.0. cl prints one version for several of them, so the build of its code generator (C2) tells them
+# apart. The plain name (x86/msvc-6.0, x86/vc6) means SP5. x86/msvc-12.00 is the name of results whose edition is not known.
+VC6_EDITIONS = {"8168": "rtm", "8447": "sp3", "8799": "sp4", "8966": "sp5", "9044": "sp5pp", "9782": "sp6"}
+VC6_UNKNOWN, VC6_PLAIN = "x86/msvc-12.00", "x86/msvc-6.0-sp5"
+_VC6_CL = {"8168": ("rtm", "sp3"), "8804": ("sp4", "sp5", "sp5pp", "sp6")}
+_VC6_C2 = re.compile(r"\bC2 1[23]\.00?\.(\d+)", re.I)      # (that of the Processor Pack is 13.00.9044)
+_PROCESSOR_PACK = re.compile(r"(?<=sp\d)pp\d?(?![a-z0-9])|(?<![a-z0-9])(?:pp\d?|processor[ -]?pack)(?![a-z0-9])")
+_EDITION = re.compile(r"-(?:sp\d(?:pp)?|rtm)$")      # what a name says beyond the version
 _ARCH_NAMES = {
     "amd64": "x64", "win64": "x64", "x86_64": "x64", "x86-64": "x64", "i386": "x86", "i686": "x86", "ia32": "x86", "win32": "x86",
     "arm64": "aarch64", "powerpc": "ppc", "gc": "ppc", "wii": "ppc", "n64": "mips",
 }
 # Other names of the compilers `toolchains.discover_toolchains` finds (a test compares the two lists)
 _REGISTRY_ALIASES = {
-    "x86/vc6pp5": "x86/msvc-6.0",
     "ppc/mwcc": "ppc/mwcc-2.4.7", "ppc/mwcc-gc-2.4.7": "ppc/mwcc-2.4.7", "ppc/mwcc-2.3.3": "ppc/mwcc-1.2.5n", "ppc/mwcc-gc-1.2.5n": "ppc/mwcc-1.2.5n",
     "ppc/mwcc-4.3": "ppc/mwcc-wii-1.7", "ppc/mwcc-wii-4.3": "ppc/mwcc-wii-1.7", "ppc/mwcc-wii": "ppc/mwcc-wii-1.7",
     "arm/mwcc-nds": "arm/mwccarm",
@@ -279,9 +318,10 @@ def compiler_id(text: str) -> str:
     x64/msvc-19.29.
 
     A Visual C++ compiler is its architecture, its version (19.29, never the build number) and its service pack if named.
+    Visual C++ 6.0 also has -rtm (no service pack) and -sp5pp (with the Processor Pack, another code generator).
     For other compilers everything in the name counts, so gcc-12 and gcc-13, or gcc-2.7.2-kmc and gcc-2.7.2-sn, stay apart.
     """
-    t = re.sub(r"(?<=\d)sp(?=\d)", "-sp", (text or "").strip().lower())  # vs2008sp1
+    t = _vc6_words(re.sub(r"(?<=\d)sp(?=\d)", "-sp", (text or "").strip().lower()))  # vs2008sp1
     if not t:
         return ""
     is_id = _is_id(t)
@@ -305,9 +345,17 @@ def compiler_id(text: str) -> str:
             ver += ".00" if len(ver) == 2 else ""  # msvc-17: cl 17.00
         ver = _cl_version(ver)
         sp = re.search(r"(?<![a-z0-9])sp[ -]?(\d)(?!\d)", t)
+        if ver == "12.00":
+            pack = _PROCESSOR_PACK.search(t)
+            if pack or (sp and sp.group(1) != "0"):
+                return f"{arch}/msvc-6.0-sp{sp.group(1) if sp else 5}{'pp' if pack else ''}"
+            if sp or re.search(r"(?<![a-z0-9])rtm(?![a-z0-9])", t):
+                return f"{arch}/msvc-6.0-rtm"
         if ver and sp:
             return f"{arch}/msvc-{_MSVC_PRODUCTS.get(ver, ver)}-sp{sp.group(1)}"
         return f"{arch}/msvc" + (f"-{ver}" if ver else "")
+    if tc.family == "borland" and (not is_id or tc.version in ("", "5.02")):
+        return f"{arch or tc.arch}/borland-{tc.version or '5.02'}"
     if not is_id:
         words = re.findall(r"[^\s/_(),-]+", re.sub(_word("|".join(rx for _a, rx in _ARCH)), " ", t))
         rest = [w for w in words if w not in ("mwcc", "codewarrior", "metrowerks")]
@@ -330,7 +378,7 @@ def same_toolchain(asked: str, have: str) -> bool:
     def fits(x: str) -> bool:
         return x == a or (a.startswith("/") and x.endswith(a))
 
-    if fits(h) or fits(compiler_id(re.sub(r"-sp\d$", "", h))):
+    if fits(h) or fits(compiler_id(_EDITION.sub("", h))):
         return True
     p, q = parse_toolchain(t), parse_toolchain(h)
     if p.family != q.family or (a.split("/")[0] and p.arch != q.arch):
@@ -365,6 +413,21 @@ def _is_sp1(ver: str, build: str) -> bool | None:
     return f"{build}.".startswith(sp1 + ".")
 
 
+def _vc6_recorded(toolchain: str, name: str, build: str, version: str) -> str:
+    """`recorded_id` for a Visual C++ 6.0: `name` with its edition, from the C2 build if `version` has it ("12.00.8804 (C2
+    12.00.8966)"). Without it the edition is the one named, as far as the cl build allows, or stays unknown."""
+    arch, named = name.split("/")[0], (_EDITION.search(name) or [""])[0].lstrip("-")
+    m = _VC6_C2.search(version)
+    real = VC6_EDITIONS.get(m.group(1), "") if m else ""
+    may_be = (real,) if real else _VC6_CL.get(build, ()) if named in VC6_EDITIONS.values() else ()
+    # The C2 of the Processor Pack is one file, whichever service pack lies under it.
+    if named and may_be and named not in may_be and not (named.endswith("pp") and "sp5pp" in may_be):
+        raise ValueError(f"{toolchain} is not the compiler that reports version {version}; "
+                         f"use {' or '.join(f'{arch}/msvc-6.0-{e}' for e in may_be)}")
+    edition = named or real
+    return f"{arch}/msvc-6.0-{edition}" if edition else f"{arch}/msvc-12.00"
+
+
 def recorded_id(toolchain: str, version: str = "") -> str:
     """The one name results of a compiler are stored under, from any of its names and the version it reports.
 
@@ -389,8 +452,10 @@ def recorded_id(toolchain: str, version: str = "") -> str:
     if family == "xenon":  # ppc/msvc-x360 and ppc/xenon-msvc leave the version open
         fits = name == actual or not _cl_version(parse_toolchain(asked).version)
     else:
-        fits = rest == "msvc" or same_toolchain(toolchain, actual) or compiler_id(re.sub(r"-sp\d$", "", name)) == actual
-    sp, sp1 = re.search(r"-sp\d$", name), _is_sp1(ver, build)
+        fits = rest == "msvc" or same_toolchain(toolchain, actual) or compiler_id(_EDITION.sub("", name)) == actual
+        if fits and ver == "12.00":
+            return _vc6_recorded(toolchain, name, build, version)
+    sp, sp1 = _EDITION.search(name), _is_sp1(ver, build)
     if fits and sp1 is None:
         return name if sp else actual
     real = compiler_id(f"{arch}/msvc-{ver}-sp1") if sp1 else actual
@@ -401,11 +466,14 @@ def recorded_id(toolchain: str, version: str = "") -> str:
 
 def own_compiler(rule: str, toolchain: str, version: str = "") -> bool:
     """Whether `toolchain` (which reports `version`) is, or may be, the compiler a rule was written for: a result on it
-    says nothing new. When the build number does not tell, x86/msvc-2008 may be the compiler of an x86/msvc-2008-sp1 rule."""
+    says nothing new. When the build number does not tell, x86/msvc-2008 may be the compiler of an x86/msvc-2008-sp1 rule.
+    A rule for plain x86/msvc-6.0 was written for SP5."""
     try:
         name = recorded_id(toolchain, version)
     except ValueError:
         return False
+    if compiler_id(rule) == VC6_UNKNOWN:
+        rule = VC6_PLAIN
     ver, build = next(iter(_reported(version)), ("", ""))
     return same_toolchain(rule, name) or (_is_sp1(ver, build) is None and same_toolchain(name, rule))
 
@@ -415,7 +483,7 @@ _ISA_FOR = {
     ("x86", "gcc"): "x86-msvc", ("x86", "mingw"): "x86-msvc", ("ppc", "mwcc"): "ppc-mwcc", ("ppc", "xenon"): "ppc-mwcc",
     ("ppc", "gcc"): "ppc-mwcc", ("mips", "ido"): "mips-ido", ("mips", "gcc"): "mips-gcc", ("sh4", "gcc"): "sh4-gcc",
     ("m68k", "gcc"): "m68k-gcc", ("arm", "gcc"): "arm-gcc", ("arm", "agbcc"): "arm-gcc", ("arm", "old-agbcc"): "arm-gcc",
-    ("aarch64", "gcc"): "aarch64-gcc", ("aarch64", "clang"): "aarch64-gcc",
+    ("aarch64", "gcc"): "aarch64-gcc", ("aarch64", "clang"): "aarch64-gcc", ("x86", "borland"): "x86-borland",
 }
 
 
@@ -494,7 +562,9 @@ def confidence(claim: dict[str, Any]) -> str:
     mc = claim.get("latest_machine_check") or {}
     parts = [str(claim.get("kind") or "unrated")]
     if mc:
-        parts.append("compiler-checked" if mc.get("agrees") else "FAILED its last compiler check")
+        unmeasured = isinstance(mc.get("verdicts"), dict) and mc["verdicts"].get("not_measured")
+        parts.append("compiler-checked" if mc.get("agrees") else
+                     "not checked: its compiler ignores a flag of the test" if unmeasured else "FAILED its last compiler check")
     res = claim.get("results") or {}
     if res.get("matched"):
         parts.append(f"matched {res['matched']}x")

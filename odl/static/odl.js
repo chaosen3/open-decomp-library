@@ -665,6 +665,19 @@
         a_has: "\\bmulss\\b",
         b_has: "\\bfmul"
       },
+      "x86/borland-5.02": {
+        label: "Borland C++ 5.02 (bcc32)",
+        isa: "x86-borland",
+        sections: ["x86/borland-5.02"],
+        symbol: "probe_fn",
+        flags: "-5 -O2 -k- -x- -pr -ff -a4",
+        flags_b: "-5 -O2 -k- -x- -pr -ff -a4",
+        summary: "x < 1 decrements x and jumps on the result, whereas x <= 0 tests x.",
+        source_a: "extern void ext_call(void);\nvoid probe_fn(int x) {\n    if (x < 1) ext_call();\n}\n",
+        source_b: "extern void ext_call(void);\nvoid probe_fn(int x) {\n    if (x <= 0) ext_call();\n}\n",
+        a_has: "^dec\\b",
+        b_has: "^test\\b"
+      },
       "ppc/mwcc-1.2.5n": {
         label: "CodeWarrior GC 1.2.5n (Melee / Pikmin)",
         isa: "ppc-mwcc",
@@ -847,6 +860,19 @@
         a_has: "linkw?\\s+%fp",
         b_has: "\\brts\\b"
       },
+      "x86/msvc-6.0-sp5": {
+        label: "MSVC 6.0 SP5 x86",
+        isa: "x86-msvc",
+        sections: ["x86/msvc-6.0", "x86/msvc"],
+        symbol: "probe_fn",
+        flags: "/O2 /Op",
+        flags_b: "/O2",
+        summary: "/Op stores a float local and loads it again; without /Op the value stays on the x87 stack.",
+        source_a: "void probe_fn(float* out, float a, float b, float c) {\n    float t = a * b;\n    *out = t + c;\n}\n",
+        source_b: "",
+        a_has: "fstp\\s+dword ptr _t",
+        b_has: "fadd\\s+dword ptr _c"
+      },
       "x86/mingw-gcc": {
         label: "MinGW Win32 x86 GCC",
         isa: "x86-msvc",
@@ -863,6 +889,8 @@
     };
 
     var tplAliases = {
+      "x86/msvc-6.0": "x86/msvc-6.0-sp5",
+      "x86/vc6": "x86/msvc-6.0-sp5",
       "x86/msvc-13.10": "x86/msvc-2003",
       "x86/msvc-14.00": "x86/msvc-2005",
       "x86/msvc-15.00": "x86/msvc-2008-sp1",
@@ -964,7 +992,7 @@
       if (timer) { clearInterval(timer); timer = null; }
       // An open challenge outranks a passed check, here as in the page the server sends.
       var held = ok && !!doc.querySelector(".dispute-banner");
-      pollBanner.className = ok ? (held ? "verified-banner held" : "verified-banner") : "notice bad";
+      pollBanner.className = ok ? (held ? "verified-banner held" : "verified-banner") : ok === null ? "notice warn" : "notice bad";
       if (held) headTxt = headTxt.replace("Verified by compiler", "Compiler check passed, but challenged");
       if (pollHead) pollHead.textContent = headTxt;
       if (pollDetail) pollDetail.textContent = detailTxt;
@@ -1004,6 +1032,14 @@
               "Verified by compiler · " + (mc.kit_version || d.toolchain || "checker"),
               bits.join(" · ") || mc.note || "Compiler assertions passed.",
               "LIVE CERTIFIED (" + elapsed + "s)"
+            );
+          } else if (d.machine_not_measured && d.latest_machine_check) {
+            var nm = d.latest_machine_check;
+            finishBanner(
+              null,
+              "Not measured · " + (nm.kit_version || d.toolchain || "checker"),
+              nm.note || "The compiler ignores a flag of this test.",
+              "NOT MEASURED (" + elapsed + "s)"
             );
           } else if (d.machine_failed && d.latest_machine_check) {
             var fm = d.latest_machine_check;

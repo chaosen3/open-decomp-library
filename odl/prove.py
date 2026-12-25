@@ -606,6 +606,8 @@ def prove_probe(
             print(f"[odl prove] compiling clean-room snippet on remote farm {url}", file=sys.stderr)
         compile_res = compile_ab_remote(url, pg_req, timeout=timeout, opener=opener)
         mode = "remote"
+    if compile_res.get("not_measured"):
+        raise ValueError(f"{compile_res['not_measured']}. Leave the flag out, or use a compiler that knows it")
 
     doc, meta = build_probe_document(
         pg_req=pg_req,

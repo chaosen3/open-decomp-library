@@ -344,6 +344,7 @@
     dh.appendChild(mk("span", "small muted mono", truncBits.join(" · ") || ("ISA " + (job.isa_pack || "base"))));
     diffCard.appendChild(dh);
     var db = mk("div", "body");
+    if (res.not_measured) db.appendChild(mk("p", "notice warn", res.not_measured.charAt(0).toUpperCase() + res.not_measured.slice(1) + "."));
     db.appendChild(renderDiffTable(job.diff));
     diffCard.appendChild(db);
     outBox.appendChild(diffCard);
@@ -946,6 +947,7 @@
       if (fpScores[idx]) badges.appendChild(mk("span", "pill " + fpScores[idx].tone, fpScores[idx].label));
       if (c.status === "done" && res.ok) {
         badges.appendChild(mk("span", "pill", (res.a_count || 0) + " insns"));
+        if (res.not_measured) badges.appendChild(mk("span", "pill warn", "FLAG IGNORED"));
         var bd = baseDiffs[String(idx)];
         if (idx > 0 && bd !== undefined) {
           badges.appendChild(mk("span", "pill " + (bd === 0 ? "ok" : "warn"), bd === 0 ? "= #1" : ("Δ" + bd + " vs #1")));
@@ -965,6 +967,7 @@
       if (c.status === "done" && res.ok) {
         var insns = res.a_instructions || [];
         var pre = mk("pre", "pg-mx-asm", insns.length ? insns.join("\n") : "(empty)");
+        if (res.not_measured) card.appendChild(mk("p", "small", res.not_measured));
         card.appendChild(pre);
       } else if (c.status === "queued" || c.status === "running") {
         card.appendChild(mk("pre", "pg-mx-asm muted", "Waiting on air-gapped compiler farm..."));
@@ -1141,6 +1144,7 @@
     var t = String(tc || "").trim().toLowerCase();
     var p = null;
     if (t.indexOf("x64/msvc") === 0) p = bisectProfiles["x64-msvc"];
+    else if (/^x86\/(msvc-6\.0|msvc-12\.00|vc6)/.test(t)) p = bisectProfiles["x86-msvc-6.0"];
     else if (t === "x86/msvc-2003") p = bisectProfiles["x86-msvc-2003"];
     else if (t.indexOf("x86/msvc") === 0) p = bisectProfiles["x86-msvc"];
     else if (t.indexOf("ppc/msvc") === 0) p = bisectProfiles["ppc-msvc-x360"];
@@ -1350,7 +1354,8 @@
             (mx.cells || []).forEach(function (cell) {
               var fl = normFlags(cell.flags);
               var insns = (cell.result && cell.result.a_instructions) || [];
-              if (cell.status === "done" && insns.length) {
+              // A cell whose compiler dropped a flag holds the code of other flags: it gets no score.
+              if (cell.status === "done" && insns.length && !cell.result.not_measured) {
                 var sc = scoreTargetLocally(targetLines, insns);
                 var al = simpleAlignDiff(targetLines, insns.map(function (x) { return String(x || "").trim().toLowerCase().replace(/\s+/g, " "); }));
                 cache[fl] = { flags: fl, ok: true, pct: sc ? sc.pct : 0, diffRows: al.diff_rows, insns: insns };
