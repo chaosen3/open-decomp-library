@@ -71,6 +71,79 @@ class HealthCountTests(unittest.TestCase):
         self.assertRegex(workers, r'Verified Claims.{0,200}?>\s*1\s*<')
 
 
+class ImpactSortTests(unittest.TestCase):
+    """The catalog's impact sort ranks the whole library, not the page it happens to be on."""
+
+    def test_impact_sort_ranks_every_claim_then_pages(self):
+        # Its own library: recorded results stay, so they must not touch the shared one below.
+        old_page = server.CATALOG_PAGE
+        with tempfile.TemporaryDirectory() as td:
+            db = pathlib.Path(td) / "odl.sqlite3"
+            prof = profiles.load_profile("commons")
+            app = server.LibraryApp(db, prof)
+            conn = store.connect(str(db))
+            try:
+                m = store.ensure_member(conn, "seed", trusted=True, is_admin=True)
+                actor = store.Actor(member_id=m["id"], login="seed", is_admin=True, model="seed", harness="test")
+                user = store.Actor(member_id=store.ensure_member(conn, "someone", trusted=True)["id"], login="someone", model="m", harness="test")
+                bot = store.Actor(member_id=store.ensure_member(conn, "checker", trusted=True)["id"], login="checker", model="bot", harness="test")
+                importers.seed_synthetic_probes(conn, prof, REPO_ROOT / "probes" / "x86-mingw", actor)
+                ids = [r[0] for r in conn.execute("SELECT id FROM claims ORDER BY seq")]
+                self.assertGreaterEqual(len(ids), 5)
+                oldest, second = ids[0], ids[1]
+                # The oldest claim is the most proven: two matches by someone else. The second oldest has
+                # one match and one miss; a third has only a compiler check.
+                for tgt in ("0x00401000", "0x00401040"):
+                    store.record_applied(conn, user, {"id": oldest, "target": tgt, "verdict": "MATCH"})
+                store.record_applied(conn, user, {"id": second, "target": "0x00402000", "verdict": "MATCH"})
+                store.record_applied(conn, user, {"id": second, "target": "0x00402040", "verdict": "no effect"})
+                store.confirm_claim(conn, bot, {"id": ids[2], "agrees": True, "kit_version": "test-kit 1.0"}, is_machine=True)
+                conn.commit()
+                order = store.impact_order(conn)
+                self.assertEqual(order["ids"][:3], [oldest, second, ids[2]])
+                self.assertEqual(sorted(order["ids"]), sorted(ids))
+                self.assertEqual((order["applied"], order["matched"]), (4, 3))
+                # one page holding everything is the order the page sort always gave
+                everything = store.list_claims(conn, {"limit": 1000})
+                everything.sort(key=lambda c: (
+                    -float(c["results"]["result_weight"]), -int(c["results"]["matched"]),
+                    -int(c["results"]["applied_total"]), -int(c["machine_checks"]), c["id"],
+                ))
+                self.assertEqual(order["ids"], [c["id"] for c in everything])
+                self.assertEqual([c["id"] for c in store.claims_by_ids(conn, [second, "L9999", oldest])], [second, oldest])
+                self.assertEqual(store.claims_by_ids(conn, [oldest])[0], next(c for c in everything if c["id"] == oldest))
+                # filters narrow the ranking and its totals
+                mine = store.impact_order(conn, {"author": "nobody"})
+                self.assertEqual(mine, {"ids": [], "applied": 0, "matched": 0})
+            finally:
+                conn.close()
+            srv = server.create_server(app, "127.0.0.1", 0)
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            app.base_url = base
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            server.CATALOG_PAGE = 2
+            try:
+                _, _, plain = _get(f"{base}/catalog")
+                pages_html = [_get(f"{base}/catalog?sort=impact" + (f"&page={n}" if n > 1 else ""))[2] for n in range(1, -(-len(ids) // 2) + 1)]
+            finally:
+                server.CATALOG_PAGE = old_page
+                srv.shutdown()
+                srv.server_close()
+        row_ids = lambda html: re.findall(r"<td class='mono' data-v='(L\d+)'>", html)
+        # newest first by default: the two proven claims are on the last page, yet the button counts them
+        self.assertEqual(row_ids(plain), list(reversed(ids))[:2])
+        self.assertIn("Sort by Impact (4)", plain)
+        self.assertIn("newest first", plain)
+        # by impact: they lead page 1, and the pages together hold every claim once, in rank order
+        self.assertEqual(row_ids(pages_html[0]), [oldest, second])
+        self.assertEqual([i for h in pages_html for i in row_ids(h)], order["ids"])
+        for h in pages_html:
+            self.assertIn("4 real-world applied verdict(s) (3 MATCH)", h)
+            self.assertIn("most proven first", h)
+        self.assertIn('href="/catalog?sort=impact&amp;page=2" rel="next">Next', pages_html[0])
+        self.assertIn('rel="prev">&laquo; Previous', pages_html[1])
+
+
 class UIReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

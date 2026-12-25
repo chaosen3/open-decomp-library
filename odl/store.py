@@ -1575,7 +1575,7 @@ def submit_rubric_review(conn: sqlite3.Connection, profile: profm.ProjectProfile
 
 # ---------------------------------------------------------------------------- Read & Search Queries
 
-def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *, _count: bool = False) -> list[dict[str, Any]]:
+def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *, _count: bool = False, _ids: bool = False) -> list[dict[str, Any]]:
     d = data or {}
     where = ["1=1"]
     params: list[Any] = []
@@ -1605,6 +1605,10 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *,
         where.append("NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)")
     if _count:
         return conn.execute(f"SELECT COUNT(*) FROM claims c WHERE {' AND '.join(where)}", params).fetchone()[0]  # type: ignore[return-value]
+    if _ids:
+        return conn.execute(
+            f"SELECT c.id, c.author_id FROM claims c WHERE {' AND '.join(where)} ORDER BY c.seq DESC", params
+        ).fetchall()  # type: ignore[return-value]
     limit = min(1000, max(1, int(d.get("limit") or 50)))
     try:
         offset = max(0, int(d.get("offset") or 0))
@@ -1623,6 +1627,42 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *,
 def count_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -> int:
     """How many claims list_claims() would return for the same filters with no limit or offset."""
     return list_claims(conn, data, _count=True)  # type: ignore[return-value]
+
+
+def impact_order(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Rank every claim list_claims() would match (with no limit) by its real-world results.
+
+    Returns {"ids", "applied", "matched"}: the ids most proven first (result weight, matches,
+    applied results, agreeing machine checks, then id) and the totals over all of them. The
+    catalog's impact sort pages through `ids`, so the ranking covers the library, not one page.
+    """
+    rows = list_claims(conn, data, _ids=True)
+    has_results = {r[0] for r in conn.execute("SELECT DISTINCT claim_id FROM applied_records")}
+    checks = {r[0]: r[1] for r in conn.execute(
+        "SELECT claim_id, COUNT(*) FROM confirmations WHERE is_machine = 1 AND agrees = 1 GROUP BY claim_id"
+    )}
+    keyed: list[tuple[float, int, int, int, str]] = []
+    applied = matched = 0
+    for r in rows:
+        cid = r["id"]  # type: ignore[index]
+        # Most claims have no results yet; only the others need the per-claim count.
+        res = _result_counts(conn, cid, r["author_id"]) if cid in has_results else None  # type: ignore[index]
+        w, m, a = (res["result_weight"], res["matched"], res["applied_total"]) if res else (0.0, 0, 0)
+        applied += a
+        matched += m
+        keyed.append((-float(w), -int(m), -int(a), -int(checks.get(cid, 0)), cid))
+    keyed.sort()
+    return {"ids": [k[4] for k in keyed], "applied": applied, "matched": matched}
+
+
+def claims_by_ids(conn: sqlite3.Connection, ids: list[str]) -> list[dict[str, Any]]:
+    """The claims with these ids, in this order, shaped as list_claims() shapes them. Unknown ids are skipped."""
+    out: list[dict[str, Any]] = []
+    for cid in ids:
+        row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
+        if row is not None:
+            out.append(_hydrate_claim(conn, row, full=False))
+    return out
 
 
 def get_claim(conn: sqlite3.Connection, ref: str) -> dict[str, Any]:

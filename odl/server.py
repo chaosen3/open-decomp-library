@@ -1490,24 +1490,17 @@ class LibraryApp:
             except ValueError:
                 page = 1
             page = min(pages, max(1, page))
-            claims = store.list_claims(conn, dict(flt, limit=CATALOG_PAGE, offset=(page - 1) * CATALOG_PAGE))
+            # The impact order ranks every claim that matches the filters, then pages; the totals cover them all.
+            impact = store.impact_order(conn, flt)
+            if sort_f == "impact":
+                claims = store.claims_by_ids(conn, impact["ids"][(page - 1) * CATALOG_PAGE: page * CATALOG_PAGE])
+            else:
+                claims = store.list_claims(conn, dict(flt, limit=CATALOG_PAGE, offset=(page - 1) * CATALOG_PAGE))
             secs = store.list_sections(conn)
         finally:
             conn.close()
 
-        if sort_f == "impact":
-            claims.sort(
-                key=lambda c: (
-                    -float((c.get("results") or {}).get("result_weight") or 0.0),
-                    -int((c.get("results") or {}).get("matched") or 0),
-                    -int((c.get("results") or {}).get("applied_total") or 0),
-                    -int(c.get("machine_checks") or 0),
-                    c["id"],
-                )
-            )
-
-        tot_applied = sum(int((c.get("results") or {}).get("applied_total") or 0) for c in claims)
-        tot_matched = sum(int((c.get("results") or {}).get("matched") or 0) for c in claims)
+        tot_applied, tot_matched = impact["applied"], impact["matched"]
         impact_href_qs = "&".join(
             f"{k}={urllib.parse.quote(v)}"
             for k, v in (("section", sec_f), ("isa", isa_f), ("author", author_f))
@@ -1542,15 +1535,16 @@ class LibraryApp:
         range_txt = f"{first_n:,}–{last_n:,} of {total:,}" if total > len(claims) else f"{total:,}"
         pager_html = ""
         if pages > 1:
-            newer = f'<a class="btn sm" href="{ui.esc(page_url(page - 1))}" rel="prev">&laquo; Newer</a>' if page > 1 else '<span class="btn sm" aria-disabled="true">&laquo; Newer</span>'
-            older = f'<a class="btn sm" href="{ui.esc(page_url(page + 1))}" rel="next">Older &raquo;</a>' if page < pages else '<span class="btn sm" aria-disabled="true">Older &raquo;</span>'
+            prev_txt, next_txt, order_txt = ("Previous", "Next", "most proven first") if sort_f == "impact" else ("Newer", "Older", "newest first")
+            newer = f'<a class="btn sm" href="{ui.esc(page_url(page - 1))}" rel="prev">&laquo; {prev_txt}</a>' if page > 1 else f'<span class="btn sm" aria-disabled="true">&laquo; {prev_txt}</span>'
+            older = f'<a class="btn sm" href="{ui.esc(page_url(page + 1))}" rel="next">{next_txt} &raquo;</a>' if page < pages else f'<span class="btn sm" aria-disabled="true">{next_txt} &raquo;</span>'
             nums = "".join(
                 f'<a class="btn sm" href="{ui.esc(page_url(n))}"' + (' aria-current="page"' if n == page else "") + f'>{n}</a>'
                 for n in range(1, pages + 1)
             )
             pager_html = (
                 '<nav class="pager" aria-label="Catalog pages">'
-                f'<span class="pager-range">Claims {range_txt}, newest first</span>'
+                f'<span class="pager-range">Claims {range_txt}, {order_txt}</span>'
                 f'<span class="pager-btns">{newer}{nums}{older}</span></nav>'
             )
 
