@@ -2,6 +2,25 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.19] — 2026-12-25
+
+Mirrors drop the rules that the library has dropped. **Both sides need this version:** the library that is copied has to send the new list, and the mirror has to read it. With an older one on either side everything works as in 0.5.18.
+
+### Mirrors (`odl sync`)
+- **The export lists the rules that were retired or folded.** `/export/bundle.json` has a new list, `withdrawn`: the number of each such rule, the rule it was folded onto (if any), the reason, and a fingerprint of each text it had. The rules themselves are still left out.
+- **A mirror retires or folds them as well,** and records the reason. Until now they stayed active there for good, also when the library had found them wrong. On one real mirror that was the case for 47 rules; the next sync settles all of them. What was recorded on such a rule stays with it, and the page of the rule can still be read. An open challenge to a rule that is retired in this way is closed as upheld, and is open again if the rule comes back.
+- A row is taken for the withdrawn rule only if it says something that rule once said, under the rule's number. **A rule that was edited on the mirror stays active,** and so does one that would take another rule with it: one that the library folded onto a rule the mirror's owner has put away, or one to which a fold on the mirror leads, from a rule that is still active in the library or was made or changed on the mirror. If that becomes so only after it was retired, it comes back. The result lists all of these (`withdrawn_upstream_kept`).
+- Copies that an earlier sync had set aside under a local id go with their rule.
+- If a later export has such a rule as an active one after all, the mirror makes it active again (`active_upstream_again`). What was retired or folded on the mirror itself is never touched.
+- The result has a count, `claims_withdrawn`, and the list `withdrawn_upstream`. `claims_not_in_export` now holds only rules for which the export gives no such reason, or which stayed; rules folded on the mirror are no longer in it.
+- An export that holds no active rule, only withdrawn ones, is followed only if it names the library that the mirror follows.
+- A mirror passes the list on as it got it. A rule that only its owner has put away is not on it.
+
+### Known limits
+- A mirror that 0.5.17 or older made from a copy of the library's own database file takes the library's edits for its own, so rules that were edited there before stay active; the result lists them. Where this version makes a mirror from such a copy, what was edited in it before its first sync counts as the library's own edit, and such a rule can be retired or folded; the result names it. A rule that was already retired in the copy stays retired on the mirror, also if the library posts it again.
+- A mirror of a mirror keeps a rule that it copied in words the first mirror's owner had given it, and lists it.
+- Roadmaps that the upstream archives stay on a mirror, and `--import` does not follow retired or folded rules.
+
 ## [0.5.18] — 2026-12-25
 
 `odl sync` follows a rule however much of it was rewritten. **Both sides need this version:** the library that is copied has to send the new field, and the mirror has to read it. With an older one on either side everything works as in 0.5.17.

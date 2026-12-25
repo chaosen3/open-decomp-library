@@ -188,10 +188,31 @@ def _bundle_targets(rm: dict[str, Any]) -> frozenset[str]:
 _SAID_RE = re.compile(r"[0-9a-f]{20}")
 
 
+def _digests(raw: Any) -> frozenset[str]:
+    return frozenset(d for d in raw if isinstance(d, str) and _SAID_RE.fullmatch(d)) if isinstance(raw, list) else frozenset()
+
+
 def _earlier(c: dict[str, Any]) -> frozenset[str]:
     """What a claim of a bundle said before (`store.said_digest` values); nothing in an export of odl 0.5.17 or older."""
-    raw = c.get("earlier")
-    return frozenset(d for d in raw if isinstance(d, str) and _SAID_RE.fullmatch(d)) if isinstance(raw, list) else frozenset()
+    return _digests(c.get("earlier"))
+
+
+def _withdrawn(bundle: dict[str, Any], active: set[str]) -> dict[str, dict[str, Any]]:
+    """The rules a bundle lists as retired or folded, by id; nothing in an export of odl 0.5.18 or older. A rule that
+    the bundle also holds as an active one is active, and an entry that does not show what the rule said is no use."""
+    out: dict[str, dict[str, Any]] = {}
+    raw = bundle.get("withdrawn")
+    for w in raw if isinstance(raw, list) else []:
+        sid = _server_claim_id(w.get("id")) if isinstance(w, dict) else None
+        if sid is None or sid in active or sid in out or not (said := _digests(w.get("said"))):
+            continue
+        onto = _server_claim_id(w.get("folded_onto"))
+        try:
+            reason = store._check_clean("reason", " ".join(str(w.get("reason") or "").split())[:300])
+        except store.StoreError:      # a text this odl does not store
+            reason = ""
+        out[sid] = {"id": sid, "folded_onto": onto if onto != sid else None, "reason": reason, "said": sorted(said)}
+    return out
 
 
 def _differs(a: tuple[Any, Any], b: tuple[Any, Any]) -> bool:
@@ -399,8 +420,12 @@ def _mirror_plan(
     folded = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT claim_id, canonical_id, harness FROM claim_duplicates").fetchall()}
     # Who changed each row last. In a copy of the upstream's own file the revisions it came with are the upstream's.
     came_with = int(store.get_meta(conn, "sync_copied_revisions", "0") or 0)
+    # (that a sync made a rule active again changed nothing in it)
     last_edit = {
-        r[0]: r[1] for r in conn.execute("SELECT claim_id, harness FROM revisions WHERE id > ? ORDER BY revision", (came_with,)).fetchall()
+        r[0]: r[1] for r in conn.execute(
+            "SELECT claim_id, harness FROM revisions WHERE id > ? AND NOT (harness = ? AND reason = ?) ORDER BY revision",
+            (came_with, store.SYNC_HARNESS, store.PUT_BACK),
+        ).fetchall()
     }
     for c in claims:
         c["wrote"] = _wrote(c["harness"])
@@ -571,32 +596,115 @@ def _followed(c: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _stands_for(
+    conn: sqlite3.Connection, held: dict[str, dict[str, Any]], withdrawn: dict[str, dict[str, Any]], active: set[str]
+) -> set[str]:
+    """The claims that a folded rule leads to which must stay readable here: one made or changed here, or one that
+    someone here folded and that the upstream has not withdrawn as well. Were such a claim retired by a sync, that
+    rule would be gone from this mirror with it. `held`: the rows by their id now, as `_mirror_plan` saw them."""
+    gone = {d for w in withdrawn.values() for d in w["said"]}
+    rows = [
+        i for i, r in held.items()
+        if r["folded"] and not r["dead"] and (r["edited"] or (r["covered"] is None and (i in active or r["said"] not in gone)))
+    ]
+    dmap = store.direct_dup_map(conn) if rows else {}
+    return {store.canonical_of(conn, i, dmap) for i in rows}
+
+
+def _withdraw(
+    conn: sqlite3.Connection,
+    actor: store.Actor,
+    cid: str,
+    was: dict[str, Any],
+    needed: set[str],
+    active: set[str],
+) -> str:
+    """Retire or fold the claim `cid` here as the upstream did with the rule `was` (an entry of `withdrawn`). Returns
+    how a list names it, or "" where nothing was done, because a fold made here would then leave neither of two rules:
+    the one it would be folded onto was put away here, or it is `needed` (see `_stands_for`). `active`: the ids of the
+    bundle's active rules."""
+    onto, why = was["folded_onto"], f": {was['reason']}" if was["reason"] else ""
+    if onto not in active:
+        if cid in needed:
+            return ""
+        how = "retired upstream" if not onto else f"folded upstream onto {onto}, which the export does not have either"
+        store.retire_claim(conn, actor, {"id": cid, "reason": f"odl sync: {how}{why}"})
+        return cid
+    try:
+        store.mark_duplicate(conn, actor, {"id": cid, "duplicate_of": onto, "note": f"odl sync: folded upstream{why}"})
+    except store.StoreError:
+        return ""
+    return f"{cid} (= {onto})"
+
+
+def _follow_withdrawals(
+    conn: sqlite3.Connection,
+    actor: store.Actor,
+    held: dict[str, dict[str, Any]],
+    withdrawn: dict[str, dict[str, Any]],
+    needed: set[str],
+    active: set[str],
+) -> tuple[list[str], list[str]]:
+    """Retire or fold the rules held here that the upstream has retired or folded. A row is taken for that rule only if
+    it says what the rule once said; one that was edited here stays as it is. `held`: the rows by their id now, as
+    `_mirror_plan` saw them. Returns (what was withdrawn, the ids kept although the upstream withdrew them)."""
+    done: list[str] = []
+    kept: list[str] = []
+    for sid, was in withdrawn.items():
+        r = held.get(sid)
+        if r is None or r["dead"] or r["folded"] or not (r["edited"] or r["said"] in was["said"]):
+            continue
+        name = "" if r["edited"] else _withdraw(conn, actor, sid, was, needed, active)
+        if name:
+            done.append(name)
+        else:
+            kept.append(sid)
+    return done, kept
+
+
 def _fold_older_copies(
     conn: sqlite3.Connection,
     actor: store.Actor,
     aside: set[str],
     u_claims: list[tuple[str, dict[str, Any]]],
     earlier: dict[str, frozenset[str]],
-) -> list[str]:
+    withdrawn: dict[str, dict[str, Any]],
+    needed: set[str],
+) -> tuple[list[str], list[str], list[str]]:
     """Rows a sync set aside that turn out to be older copies: each says what one rule of the bundle, and no other, said
     before or says now, sync or seeding wrote it, and nobody has edited it here. They are folded onto that rule: readable under
-    their local id, with what points at them, and out of the way of a search. Returns `<local id> (= <upstream id>)`."""
-    if not earlier:
-        return []      # an export of odl 0.5.17 or older
+    their local id, with what points at them, and out of the way of a search. A copy of rules that are all `withdrawn`
+    upstream is withdrawn as they were. Returns both kinds, `<local id> (= <upstream id>)` or `<local id>`, and the
+    copies that `_withdraw` left as they were."""
+    if not earlier and not withdrawn:
+        return [], [], []      # an export of odl 0.5.17 or older
+    active = {sid for sid, _c in u_claims}
     of: dict[str, set[str]] = {}
     for sid, c in u_claims:
         for d in earlier.get(sid, frozenset()) | {store.said_digest(c.get("title"), _body(c.get("body"), c.get("title")))}:
             of.setdefault(d, set()).add(sid)
+    was: dict[str, list[dict[str, Any]]] = {}
+    for w in withdrawn.values():
+        for d in w["said"]:
+            was.setdefault(d, []).append(w)
     out: list[str] = []
+    gone: list[str] = []
+    kept: list[str] = []
     for i in sorted(aside, key=_num):
         row = conn.execute(
             "SELECT title, body FROM claims WHERE id = ? AND status NOT IN ('retired', 'superseded') "
             "AND id NOT IN (SELECT claim_id FROM claim_duplicates)", (i,)
         ).fetchone()
-        sids = of.get(store.said_digest(row["title"], row["body"]), set()) if row is not None else set()
-        if len(sids) != 1 or any(
+        said = store.said_digest(row["title"], row["body"]) if row is not None else ""
+        sids, past = of.get(said, set()), was.get(said, [])
+        if len(sids) > 1 or not (sids or past) or any(
             _wrote(r["harness"]) == "own" for r in conn.execute("SELECT harness FROM revisions WHERE claim_id = ?", (i,)).fetchall()
         ):
+            continue
+        if not sids:
+            if len({w["folded_onto"] for w in past}) == 1:
+                name = _withdraw(conn, actor, i, past[0], needed, active)
+                (gone if name else kept).append(name or i)
             continue
         sid = next(iter(sids))
         try:
@@ -604,7 +712,7 @@ def _fold_older_copies(
         except store.StoreError:
             continue      # that rule is retired here, or folded onto this very row: the owner's choice stands
         out.append(f"{i} (= {sid})")
-    return out
+    return out, gone, kept
 
 
 def sync_from_upstream(
@@ -625,7 +733,8 @@ def sync_from_upstream(
     own id, whatever the export leaves out, and rows made locally are numbered from `store.LOCAL_ID_BASE` up, so an
     id read off the mirror is the upstream's id or plainly not one. A database that an earlier `odl sync` numbered
     itself is converted on the spot, and a mirror whose upstream has renumbered since follows it
-    (`store.renumber_ids`). A mirror also follows the upstream's words, diff tags and probe for each claim.
+    (`store.renumber_ids`). A mirror also follows the upstream's words, diff tags and probe for each claim,
+    and retires or folds what the upstream has retired or folded, but for rules edited here (`_follow_withdrawals`).
     `mode="import"` copies the bundle into a library that keeps its own numbering; the upstream's id of a claim is
     then only its label `upstream:up-<id>`, and a roadmap's is not kept.
     With no mode the choice remembered in the database is used; a new or purely upstream database becomes a
@@ -661,6 +770,7 @@ def sync_from_upstream(
         u_claims, c_bad = _usable_rows(b_claims, _server_claim_id)
         u_rms, rm_bad = _usable_rows(b_rms, _server_roadmap_id)
     earlier = {sid: e for sid, c in u_claims if (e := _earlier(c))}
+    withdrawn = _withdrawn(bundle, {sid for sid, _c in u_claims})
     lib = str(bundle.get("library_id") or "").strip()
 
     # ---- Decide how this database is kept, before anything is written.
@@ -693,12 +803,16 @@ def sync_from_upstream(
     if force and eff != "mirror":
         raise ValueError("--force goes with a mirror only")
 
-    if marked and not (u_claims or u_rms):
+    stored_lib = store.get_meta(conn, "sync_library_id")
+    if not u_claims and not (lib and lib == stored_lib):
+        withdrawn = {}      # nothing in this bundle shows whose rules these are
+    if marked and not (u_claims or u_rms or withdrawn):
         # Nothing in it that a mirror can hold (a distilled board, ids of another system, an empty export): the
         # mirror, its records of the last export and its own export stay exactly as they were.
         return {
             "upstream": source_label, "exported_at": bundle.get("exported_at", ""), "mode": "mirror", "sections_added": 0,
-            "claims_imported": 0, "claims_updated": 0, "claims_skipped": 0, "roadmaps_imported": 0, "roadmaps_skipped": 0,
+            "claims_imported": 0, "claims_updated": 0, "claims_skipped": 0, "claims_withdrawn": 0,
+            "roadmaps_imported": 0, "roadmaps_skipped": 0,
             "renumbered": {"claims": {}, "roadmaps": {}},
             "warnings": [
                 f"this bundle holds no claim or roadmap with an id a mirror can keep ({len(b_claims)} claim(s) and "
@@ -707,7 +821,6 @@ def sync_from_upstream(
             "lists": {},
         }
 
-    stored_lib = store.get_meta(conn, "sync_library_id")
     # A mirror says in its export when its numbering last changed (`numbering_epoch`). If that differs from what this
     # mirror last saw, numbers may mean other rules now: for this sync only exact text keeps a row under its number.
     # It is remembered per kind: a bundle with roadmaps alone says nothing about which claim a number names.
@@ -839,7 +952,7 @@ def sync_from_upstream(
             raise ValueError(f"upstream section {slug} cannot be stored here: {why}. Nothing was changed; a newer odl may know it.") from e
         sec_added += 1
 
-    c_imp, c_skip, c_upd = 0, 0, 0
+    c_imp, c_skip, c_upd, c_gone = 0, 0, 0, 0
     rm_imp, rm_skip = 0, 0
     renumbered: dict[str, Any] = {"claims": {}, "roadmaps": {}}
     warnings: list[str] = []
@@ -868,10 +981,11 @@ def sync_from_upstream(
         orphans_c = [pc["map"][i] for i in pc["orphans"]]
         orphans_r = [pr["map"][i] for i in pr["orphans"]]
         orphans = orphans_c + orphans_r
-        bundle_ids = {sid for sid, _c in u_claims}
+        b_ids = {sid for sid, _c in u_claims}
+        by_sync = store.withdrawn_by_sync(conn)      # rows an earlier sync put away because the upstream had, not the owner
         revived = [
             pc["map"][i] for i in pc["orphans"]
-            if (r := pc["after"][pc["map"][i]])["claim"] in bundle_ids and (r["dead"] or r["folded"])
+            if (r := pc["after"][pc["map"][i]])["claim"] in b_ids and (r["dead"] or r["folded"]) and pc["map"][i] not in by_sync
         ]
         for table, pl in (("claims", pc), ("roadmaps", pr)):
             store.set_meta(conn, "local_high_" + table, str(pl["local_high"]))
@@ -923,6 +1037,9 @@ def sync_from_upstream(
         aside_now = {i for i in was_aside | set(orphans_c) if conn.execute("SELECT 1 FROM claims WHERE id = ?", (i,)).fetchone()}
         was_aside_rms = store.set_aside_ids(conn, "roadmaps")
         aside_rms = {i for i in was_aside_rms | set(orphans_r) if conn.execute("SELECT 1 FROM roadmaps WHERE id = ?", (i,)).fetchone()}
+        returned = [sid for sid, _c in u_claims if sid in by_sync]
+        for sid in returned:
+            store.put_back(conn, actor, sid)
         for sid, c in u_claims:
             want = _followed(c)
             digest = _digest(c)
@@ -1002,7 +1119,31 @@ def sync_from_upstream(
                     elif holder is None or holder["claim_id"] != sid:
                         lbl_bad.append(f"{team}:{label} (on {holder['claim_id']})" if holder is not None else f"{team}:{label}")
         store.set_meta(conn, "sync_seen", json.dumps(seen_now, sort_keys=True))
-        copies = _fold_older_copies(conn, actor, aside_now, u_claims, earlier)
+        needed = _stands_for(conn, pc["after"], withdrawn, b_ids)
+        put_away, kept_active = _follow_withdrawals(conn, actor, pc["after"], withdrawn, needed, b_ids)
+        copies, more, left = _fold_older_copies(conn, actor, aside_now, u_claims, earlier, withdrawn, needed)
+        put_away += more
+        kept_active += left
+        for i in sorted((needed & by_sync) - set(returned), key=_num):      # retired by an earlier sync, needed since
+            store.put_back(conn, actor, i)
+            kept_active.append(i)
+        c_gone = len(put_away)
+        if put_away:
+            warnings.append(
+                f"{len(put_away)} rule(s) were retired upstream, or folded there onto another rule, and are so here now: "
+                + _some(put_away)
+            )
+        if kept_active:
+            warnings.append(
+                f"{len(kept_active)} rule(s) were retired or folded upstream and stay active here, because they were "
+                "changed here, the rule they were folded onto is not active here, or a rule folded onto them here is "
+                f"to stay: {_some(kept_active)}"
+            )
+        if returned:
+            warnings.append(
+                f"{len(returned)} rule(s) that a sync had retired or folded here are active in this export, and so they "
+                f"are here again: {_some(returned)}"
+            )
         if copies:
             warnings.append(
                 f"{len(copies)} row(s) that a sync had set aside under local ids are older copies of rules held here, which "
@@ -1024,8 +1165,9 @@ def sync_from_upstream(
         # A bundle with no usable row of one kind (roadmaps alone, say) says nothing about that kind: on a mirror its
         # record stays, so the mirror goes on exporting those rows and following them.
         silent = []
-        if u_claims or not marked:
+        if u_claims or withdrawn or not marked:
             store.set_meta(conn, "sync_earlier", json.dumps({sid: sorted(e) for sid, e in sorted(earlier.items())}))
+            store.set_meta(conn, "sync_withdrawn", json.dumps(list(withdrawn.values())))
             store.set_meta(conn, "sync_inline_claims", json.dumps(sorted(sid for sid, _c in u_claims)))
             store.set_meta(conn, "sync_seen_epoch_claims", epoch)
         elif inline["claims"]:
@@ -1092,17 +1234,23 @@ def sync_from_upstream(
             rm_imp += 1
         if rm_differ:
             warnings.append(f"roadmaps are copied once and not updated; the upstream's title differs now for: {_some(rm_differ)}")
-        b_ids = {sid for sid, _c in u_claims}
-        gone = [r["id"] for r in conn.execute("SELECT id FROM claims WHERE seq < ? AND status NOT IN ('retired', 'superseded') ORDER BY seq", (store.LOCAL_ID_BASE,)).fetchall() if r["id"] not in b_ids]
-        if gone and u_claims:
+        gone = [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM claims WHERE seq < ? AND status NOT IN ('retired', 'superseded') "
+                "AND id NOT IN (SELECT claim_id FROM claim_duplicates) ORDER BY seq", (store.LOCAL_ID_BASE,)
+            ).fetchall() if r["id"] not in b_ids
+        ]
+        unexplained = [i for i in gone if i not in kept_active]
+        if unexplained and (u_claims or withdrawn):
             warnings.append(
-                f"{len(gone)} claim(s) held here under upstream numbers are not in this export (retired, superseded or "
-                "folded upstream since, left out of it, or left over from another numbering); they are kept as they "
-                f"were and are not part of this mirror's own export: {_some(gone)}"
+                f"{len(unexplained)} claim(s) held here under upstream numbers are not in this export, and it does not "
+                "show why (left out of it, left over from another numbering, or, where the upstream runs odl 0.5.18 or "
+                "older, retired or folded there); they are kept as they were and are not part of this mirror's own "
+                f"export: {_some(unexplained)}"
             )
         rm_ids = {sid for sid, _rm in u_rms}
         rm_gone = [r["id"] for r in conn.execute("SELECT id FROM roadmaps WHERE seq < ? AND status != 'archived' ORDER BY seq", (store.LOCAL_ID_BASE,)).fetchall() if r["id"] not in rm_ids]
-        if rm_gone and (u_rms or u_claims):
+        if rm_gone and (u_rms or u_claims or withdrawn):
             warnings.append(f"{len(rm_gone)} roadmap(s) held here are not in this export; they are kept as they were: {_some(rm_gone)}")
         if c_bad or rm_bad:
             warnings.append(
@@ -1142,7 +1290,8 @@ def sync_from_upstream(
                 "SELECT id, title, body FROM claims WHERE seq > ? AND (status = 'retired' OR id IN (SELECT claim_id FROM claim_duplicates "
                 "WHERE harness != ?)) ORDER BY seq", (store.LOCAL_ID_BASE, store.SYNC_HARNESS)
             ).fetchall()
-            if (k := (_key(r["title"]), _body(r["body"]))) in by_text and by_text[k] in copied_in and r["id"] not in pc["seed_retired_rows"]
+            if (k := (_key(r["title"]), _body(r["body"]))) in by_text and by_text[k] in copied_in
+            and r["id"] not in pc["seed_retired_rows"] and r["id"] not in by_sync
         ]
         if back:
             warnings.append(
@@ -1153,11 +1302,13 @@ def sync_from_upstream(
         # A warning names the first 20; these are the full lists.
         lists = {
             "set_aside": orphans, "updated": updated, "retitled": retitled, "retagged": retagged,
-            "claims_not_in_export": gone if u_claims else [], "roadmaps_not_in_export": rm_gone if (u_rms or u_claims) else [],
+            "claims_not_in_export": gone if (u_claims or withdrawn) else [],
+            "roadmaps_not_in_export": rm_gone if (u_rms or u_claims or withdrawn) else [],
             "labels_not_copied": lbl_bad, "labels_moved": lbl_moved, "placed_by_seed_label": list(pc["by_seed"]),
             "same_text_under_local_id": twins, "retired_here_same_text_copied_in": back,
             "seeded_and_retired_here": list(pc["seed_retired"]), "retired_here_active_upstream": revived,
-            "older_copies_folded": copies,
+            "older_copies_folded": copies, "withdrawn_upstream": put_away, "withdrawn_upstream_kept": kept_active,
+            "active_upstream_again": returned,
             "roadmaps_retitled": rm_differ, "labels_removed": list(plan["untrusted_labels"]),
         }
     elif eff == "import":
@@ -1254,6 +1405,7 @@ def sync_from_upstream(
         "claims_imported": c_imp,
         "claims_updated": c_upd,
         "claims_skipped": c_skip,
+        "claims_withdrawn": c_gone,
         "roadmaps_imported": rm_imp,
         "roadmaps_skipped": rm_skip,
         "renumbered": renumbered,

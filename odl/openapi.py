@@ -26,7 +26,7 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
         },
         "/export/bundle.json": {
             "get": {
-                "summary": "Clean-room sync bundle (sections, claims, roadmaps) for self-hosted mirrors (`odl sync`)",
+                "summary": "Clean-room sync bundle (sections, claims, withdrawn claims, roadmaps) for self-hosted mirrors (`odl sync`)",
                 "tags": ["Sync"],
                 "responses": {"200": {"description": "odl.bundle.v1 JSON"}},
             }

@@ -424,6 +424,7 @@ NO_DELETE = (
     "confirmations", "cross_checks", "challenges", "applied_records", "tried_notes",
     "match_records", "roadmaps", "rubric_reviews", "events", "audit",
 )
+_RETIRED_BY_ADMIN = "retired by admin: "      # how the reason of a retirement starts in `revisions`
 NO_UPDATE = (
     "claim_labels", "claim_duplicates", "revisions", "confirmations", "cross_checks", "tried_notes",
     "rubric_reviews", "events", "audit",
@@ -827,6 +828,58 @@ def earlier_texts(conn: sqlite3.Connection) -> dict[str, set[str]]:
             told = {}
         for cid, digests in (told.items() if isinstance(told, dict) else ()):
             out.setdefault(cid, set()).update(str(d) for d in digests)
+    return out
+
+
+def withdrawn_rules(conn: sqlite3.Connection, folds: dict[str, str], earlier: dict[str, set[str]]) -> list[dict[str, Any]]:
+    """The rules of this library that its export leaves out because they were retired, or folded onto another rule, for
+    `withdrawn` in the export. A mirror passes on what its upstream's last export listed: a rule that was put away on
+    the mirror itself is still a rule of the library. `folds` and `earlier`: `fold_map` and `earlier_texts`."""
+    if is_mirror(conn):
+        try:
+            told = json.loads(get_meta(conn, "sync_withdrawn", "[]"))
+        except (ValueError, TypeError):
+            return []
+        return told if isinstance(told, list) else []
+    if _numbered_by_an_older_sync(conn):
+        return []      # its numbers are not the library's, and what was put away in it was put away by its owner
+    why: dict[str, str] = {}
+    for sql in (
+        "SELECT claim_id, resolution FROM challenges WHERE status = 'upheld' ORDER BY id",
+        f"SELECT claim_id, substr(reason, {len(_RETIRED_BY_ADMIN) + 1}) FROM revisions WHERE reason LIKE '{_RETIRED_BY_ADMIN}%' ORDER BY id",
+    ):
+        why.update((r[0], str(r[1] or "")) for r in conn.execute(sql).fetchall())
+    notes = {r[0]: str(r[1] or "") for r in conn.execute("SELECT claim_id, note FROM claim_duplicates").fetchall()}
+    out = []
+    for r in conn.execute("SELECT id, title, body, status FROM claims WHERE seq < ? ORDER BY seq", (LOCAL_ID_BASE,)).fetchall():
+        dead = r["status"] in ("retired", "superseded")
+        if dead or r["id"] in folds:
+            out.append({
+                "id": r["id"],
+                "folded_onto": None if dead else folds[r["id"]],
+                "reason": " ".join((why if dead else notes).get(r["id"], "").split())[:300],
+                # Every text the rule had, as in `earlier`: a mirror withdraws only a row that says one of them.
+                "said": sorted(earlier.get(r["id"], set()) | {said_digest(r["title"], r["body"])}),
+            })
+    return out
+
+
+def withdrawn_by_sync(conn: sqlite3.Connection) -> set[str]:
+    """The claims of this mirror that `odl sync` itself retired or folded, because the upstream had. (A claim that was
+    folded by a sync and then retired by someone here is not among them.)"""
+    out = {
+        r[0] for r in conn.execute(
+            "SELECT d.claim_id FROM claim_duplicates d JOIN claims c ON c.id = d.claim_id "
+            "WHERE d.harness = ? AND c.status NOT IN ('retired', 'superseded')", (SYNC_HARNESS,)
+        ).fetchall()
+    }
+    for r in conn.execute(
+        "SELECT c.id, v.snapshot FROM claims c JOIN revisions v ON v.claim_id = c.id AND v.revision = c.revision "
+        "WHERE c.status = 'retired' AND v.harness = ?", (SYNC_HARNESS,)
+    ).fetchall():
+        # (an upheld challenge retires a claim without a revision: its last one is then no retirement)
+        if json.loads(r["snapshot"] or "{}").get("status") == "retired":
+            out.add(r["id"])
     return out
 
 
@@ -1666,7 +1719,7 @@ def retire_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -
     snap = json.dumps({"status": "retired", "title": row["title"], "reason": reason})
     conn.execute(
         "INSERT INTO revisions(claim_id, revision, snapshot, editor_id, model, harness, reason, created_at) VALUES(?,?,?,?,?,?,?,?)",
-        (cid, new_rev, snap, actor.member_id, actor.model, actor.harness, f"retired by admin: {reason}"[:400], ts),
+        (cid, new_rev, snap, actor.member_id, actor.model, actor.harness, f"{_RETIRED_BY_ADMIN}{reason}"[:400], ts),
     )
     _log_event(conn, "claim.retire", cid, actor, f"{cid} retired by admin {actor.login}: {reason[:160]}")
     _log_audit(conn, actor, "retire_claim", cid, True, reason[:200])
@@ -2952,6 +3005,8 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
         "numbering_epoch": _export_numbering_epoch(conn),
         "sections": secs,
         "claims": claims_out,
+        # The rules that are left out because they were retired or folded, so that a mirror can follow.
+        "withdrawn": withdrawn_rules(conn, fmap, earlier),
         "roadmaps": rms_out,
     }
 
@@ -3110,6 +3165,41 @@ def renumber_ids(
     # Audit lines up to this one name ids as they were; the audit page must not link them to today's holders.
     set_meta(conn, "sync_renumber_audit_id", str(conn.execute("SELECT COALESCE(MAX(id), 0) FROM audit").fetchone()[0]))
     return {"claims": cmap, "roadmaps": rmap}
+
+
+PUT_BACK = "odl sync: an active rule in the upstream's export again"      # the reason of the revision `put_back` writes
+
+
+def put_back(conn: sqlite3.Connection, actor: Actor, cid: str) -> None:
+    """Make a claim active again that a sync had retired or folded (for `odl sync` alone, inside its transaction, and
+    only for a claim of `withdrawn_by_sync`: the upstream's export holds it as an active rule after all). Challenges
+    that the sync closed with it are open again. The append-only guard of `claim_duplicates` is lifted for it and put
+    back."""
+    row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
+    conn.execute("DROP TRIGGER IF EXISTS claim_duplicates_no_delete")
+    try:
+        conn.execute("DELETE FROM claim_duplicates WHERE claim_id = ? AND harness = ?", (cid, SYNC_HARNESS))
+    finally:
+        for line in _triggers_sql().splitlines():
+            if " claim_duplicates_no_delete " in line:
+                conn.execute(line)
+    ts = utc_now()
+    new_rev = int(row["revision"]) + 1
+    conn.execute("UPDATE claims SET status = 'proposed', revision = ?, updated_at = ? WHERE id = ?", (new_rev, ts, cid))
+    secs = [r[0] for r in conn.execute("SELECT section_slug FROM claim_sections WHERE claim_id = ?", (cid,)).fetchall()]
+    snap = {"title": row["title"], "body": row["body"], "fix": row["fix"], "symptoms": json.loads(row["symptoms"] or "[]"),
+            "patterns": json.loads(row["patterns"] or "[]"), "sections": secs}
+    conn.execute(
+        "INSERT INTO revisions(claim_id, revision, snapshot, editor_id, model, harness, reason, created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (cid, new_rev, json.dumps(snap), actor.member_id, actor.model, actor.harness, PUT_BACK, ts),
+    )
+    conn.execute(
+        "UPDATE challenges SET status = 'open', resolved_by = NULL, resolution = NULL, resolved_at = NULL "
+        "WHERE claim_id = ? AND status = 'upheld' AND resolution LIKE 'claim retired by admin: odl sync: %'", (cid,)
+    )
+    _recompute_claim_status(conn, cid)
+    _log_event(conn, "claim.amend", cid, actor, f"{cid} rev {new_rev}: {PUT_BACK}")
+    _log_audit(conn, actor, "put_back", cid, True, PUT_BACK)
 
 
 def reset_upstream_labels(conn: sqlite3.Connection) -> int:

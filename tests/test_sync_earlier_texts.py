@@ -20,7 +20,9 @@ def _older(bundle: dict) -> dict:
     return dict(bundle, claims=[{k: v for k, v in c.items() if k != "earlier"} for c in bundle["claims"]])
 
 
-class SyncEarlierTextsTests(unittest.TestCase):
+class UpstreamCase(unittest.TestCase):
+    """An upstream library `self.up` with five rules, and mirrors made from its export."""
+
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self._td.name)
@@ -63,6 +65,8 @@ class SyncEarlierTextsTests(unittest.TestCase):
     def folds(d: _Db) -> dict[str, str]:
         return {r[0]: r[1] for r in d.conn.execute("SELECT claim_id, canonical_id FROM claim_duplicates")}
 
+
+class SyncEarlierTextsTests(UpstreamCase):
     # ------------------------------------------------------------------ the export
 
     def test_the_export_says_what_each_rule_said_before(self):
@@ -216,7 +220,8 @@ class SyncEarlierTextsTests(unittest.TestCase):
         self.amend(self.up, "L0001", "Rule 2")
         store.mark_duplicate(self.up.conn, self.up.admin, {"id": "L0002", "duplicate_of": "L0001", "note": "the same"})
         res = d.sync(self.export(), self.root)
-        self.assertEqual((res["renumbered"]["claims"], res["lists"]["claims_not_in_export"]), ({}, ["L0002"]))
+        self.assertEqual((res["renumbered"]["claims"], res["lists"]["withdrawn_upstream"]), ({}, ["L0002 (= L0001)"]))
+        self.assertEqual(self.folds(d), {"L0002": "L0001"})
         self.assertEqual(self.rows(d)["L0001"][0], "Rule 2")
         self.assertEqual(len(self.rows(d)), 5)
 
