@@ -44,12 +44,6 @@ HARNESS = f"odl-cross-check/{__version__}"
 SAVE_EVERY = 25
 COUNT_FIELDS = ("a_instructions", "b_instructions", "checks_passed", "checks_total")
 
-_INSN_ORDER = re.compile(r"^([ab])_insns_(lt|gt)_([ab])$")
-_EVALUATED = frozenset({
-    "summary", "asm_same", "asm_differs", "allow_metadata_diff",
-    *(f"{s}{f}_{op}" for s in "ab" for f in ("", "_file") for op in ("contains", "absent")),
-    *(f"{s}_{k}" for s in "ab" for k in ("min_count", "max_count", "order")),
-})
 _COMMENT = re.compile(r"(?:;|//|(?:^|\s)#(?=\s|$)).*$")
 _LABEL_DEF = re.compile(r"^([\w.$?@]+)::?$")
 _LABEL_WORD = re.compile(r"[\w.$?@]+")
@@ -133,15 +127,6 @@ def classify(probe: dict[str, Any], run: probem.ProbeRun) -> dict[str, Any]:
     same = _same_code(run, expect)
     passed = sum(1 for c in run.checks if c.passed)
     total = len(run.checks)
-    # `odl prove` writes these for A/B pairs that differ only in length; the probe verifier does not evaluate them.
-    for key, want in expect.items():
-        m = _INSN_ORDER.match(key)
-        if m and want:
-            left, right = (len(a if side == "a" else b) for side in (m.group(1), m.group(3)))
-            total += 1
-            passed += left < right if m.group(2) == "lt" else left > right
-        elif want and not m and key not in _EVALUATED:
-            raise NotMeasured(f"probe has an expectation this version cannot check: {key!r}")
     if total and passed == total:
         outcome = "holds"
     else:

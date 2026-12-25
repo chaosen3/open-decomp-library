@@ -633,11 +633,11 @@
         symbol: "probe_fn",
         flags: "/O2 /GS- /Oy /fp:fast",
         flags_b: "/O2 /GS- /Oy /fp:precise",
-        summary: "/fp:fast folds chained float multiplies while /fp:precise keeps separate fmulp.",
+        summary: "/fp:fast folds x * 2.0f * 3.0f into one multiply by a 4-byte 6.0f; /fp:precise keeps both steps and rounds the result.",
         source_a: "float probe_fn(float x) {\n    return x * 2.0f * 3.0f;\n}\n",
         source_b: "",
-        a_has: "\\bfmul",
-        b_has: "\\bfmul"
+        a_has: "\\bfmul\\s+dword ptr",
+        b_has: "\\bfmul\\s+qword ptr"
       },
       "x86/msvc-2005": {
         label: "MSVC 2005 SP1 (Fallout 3)",
@@ -645,12 +645,12 @@
         sections: ["x86/msvc-2005", "x86/msvc"],
         symbol: "probe_fn",
         flags: "/O2 /GS- /Oy",
-        flags_b: "/O2 /GS- /Oy /arch:SSE2",
-        summary: "Default x87 float math vs /arch:SSE2 scalar mulss/addss on MSVC 2005.",
+        flags_b: "/O2 /GS- /Oy /fp:fast",
+        summary: "The default /fp:precise adds an 8-byte constant and rounds the result through fstp/fld; /fp:fast uses a 4-byte constant and returns.",
         source_a: "float probe_fn(float a, float b) {\n    return a * b + 1.0f;\n}\n",
         source_b: "",
-        a_has: "\\bfmul",
-        b_has: "\\bmulss\\b"
+        a_has: "\\bfadd\\s+qword ptr",
+        b_has: "\\bfadd\\s+dword ptr"
       },
       "x86/msvc-2003": {
         label: "VC .NET 2003 (Oblivion / Spore RW4)",
@@ -672,11 +672,11 @@
         symbol: "probe_fn",
         flags: "-O4,p -fp hard",
         flags_b: "-O4,p -fp hard",
-        summary: "Signed x / 4 emits srawi + addze whereas unsigned x / 4 emits rlwinm on GC MWCC 1.2.5n.",
+        summary: "Signed x / 4 emits srawi + addze whereas unsigned x / 4 emits one shift (srwi, an rlwinm) on GC MWCC 1.2.5n.",
         source_a: "int probe_fn(int x) {\n    return x / 4;\n}\n",
         source_b: "unsigned int probe_fn(unsigned int x) {\n    return x / 4;\n}\n",
         a_has: "\\bsrawi\\b",
-        b_has: "\\brlwinm\\b"
+        b_has: "\\b(srwi|rlwinm)\\b"
       },
       "ppc/mwcc-2.4.7": {
         label: "CodeWarrior PPC 2.4.7 (GameCube)",

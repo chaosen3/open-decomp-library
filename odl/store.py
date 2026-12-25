@@ -869,12 +869,34 @@ def int_arg(data: dict[str, Any], name: str, default: int) -> int:
         raise StoreError(400, f"{name} must be a whole number.") from None
 
 
+BROKEN_CHARACTER = "has a broken character (half of a surrogate pair); remove it and send it again."
+
+
+def broken_field(value: Any, name: str = "") -> str:
+    """The first field that holds half of a surrogate pair (JSON "\\ud800"), or "". No reply that lists it could be sent as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return ""
+        except UnicodeEncodeError:
+            return name or "text"
+    if isinstance(value, dict):
+        for k, v in value.items():
+            bad = f"a name in {name or 'the request'}" if broken_field(k) else broken_field(v, f"{name}.{k}" if name else str(k))
+            if bad:
+                return bad
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            bad = broken_field(v, name)
+            if bad:
+                return bad
+    return ""
+
+
 def _check_clean(field: str, value: Any, *, words_only: bool = False) -> str:
     s = str(value or "").strip()
-    try:
-        s.encode("utf-8")
-    except UnicodeEncodeError:  # JSON can carry half of a surrogate pair, which SQLite cannot store
-        raise StoreError(400, f"{field} has a broken character (half of a surrogate pair); remove it and send it again.") from None
+    if broken_field(s):      # (SQLite cannot store it either)
+        raise StoreError(400, f"{field} {BROKEN_CHARACTER}")
     try:
         if words_only:
             guard.check_words_only(s, field)
@@ -932,9 +954,13 @@ def create_section(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any])
     return dict(conn.execute("SELECT * FROM sections WHERE slug = ?", (slug,)).fetchone())
 
 
-def _validate_probe_payload(probe_data: Any) -> dict[str, Any]:
+def _validate_probe_payload(probe_data: Any, *, counter: bool = False) -> dict[str, Any]:
+    """A probe as it may be stored. A `counter` probe (in a challenge) may be one snippet: no checker runs it."""
     if not isinstance(probe_data, dict):
         raise StoreError(400, "measured claims require a probe object")
+    bad = broken_field(probe_data, "probe")
+    if bad:      # one such rule would break every reply that lists it, the queue of the checkers included
+        raise StoreError(400, f"{bad} {BROKEN_CHARACTER}")
     mode = str(probe_data.get("mode") or "project").strip().lower()
     if mode not in ("synthetic", "project"):
         raise StoreError(400, "probe.mode must be 'synthetic' or 'project'")
@@ -946,9 +972,13 @@ def _validate_probe_payload(probe_data: Any) -> dict[str, Any]:
         _check_clean("probe.source_a", probe_data.get("source_a"))
         _check_clean("probe.source_b", probe_data.get("source_b", ""))
         try:
+            if not counter:
+                probem.validate_sides(probe_data)
             probem.validate_probe_sandbox(probe_data)
+            probem.validate_expect(probe_data["expect"])
         except probem.ProbeError as e:
             raise StoreError(400, str(e)) from e
+        _check_clean("probe.expect.summary", probe_data["expect"].get("summary"))
     else:
         tgt = probe_data.get("target") or probe_data.get("address")
         if not tgt:
@@ -1571,7 +1601,7 @@ def challenge_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]
     if row["kind"] == "measured" and not cp:
         raise StoreError(400, "challenging a measured claim requires a 'counter_probe'")
     if cp is not None:
-        cp = _validate_probe_payload(cp)
+        cp = _validate_probe_payload(cp, counter=True)
     cur = conn.execute(
         "INSERT INTO challenges(claim_id, claim_revision, member_id, model, harness, reason, counter_probe, status, created_at) "
         "VALUES(?,?,?,?,?,?,?,'open',?)",

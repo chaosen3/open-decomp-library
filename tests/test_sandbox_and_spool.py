@@ -113,7 +113,7 @@ class SandboxAndAirgappedSpoolTests(unittest.TestCase):
                         "symbol": "shift_test",
                         "source_a": "int shift_test(int x) { return x >> 2; }\n",
                         "source_b": "unsigned int shift_test(unsigned int x) { return x >> 2; }\n",
-                        "expect": {"asm_differs": True},
+                        "expect": {"asm_differs": True, "a_contains": ["^sar"]},
                     },
                 })
                 raw_key, _ = store.create_api_key(conn, "author", label="relay", is_checker=True)
@@ -150,6 +150,12 @@ class SandboxAndAirgappedSpoolTests(unittest.TestCase):
                 self.assertEqual(res["checked"], 1)
                 self.assertEqual(res["passed"], 1)
                 self.assertEqual(res["failed"], 0)
+                conn = store.connect(db_path)
+                try:
+                    cid = conn.execute("SELECT id FROM claims").fetchone()[0]
+                    self.assertIs(store.get_claim(conn, cid)["latest_machine_check"]["verdicts"]["tells_apart"], True)
+                finally:
+                    conn.close()
             finally:
                 httpd.shutdown()
                 httpd.server_close()

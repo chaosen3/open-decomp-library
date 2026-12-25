@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
@@ -365,6 +366,30 @@ class NoEffectTests(unittest.TestCase):
         for extra, words in (({}, "pass --no-effect and --local to"), ({"asm_same": True}, "pass --no-effect to")):
             with self.assertRaisesRegex(ValueError, words):
                 prove.build_probe_document(pg_req=req, compile_res={**res, **extra}, mode="remote")
+
+    def test_own_expectations_are_checked_and_written(self):
+        res = self._prove(self.A, self.OTHER, no_effect=False)
+        self.assertEqual("only shows that A and B differ" in prove.format_prove_report(res), not res["meta"]["says_how"])
+        ours, theirs = (next(r[k] for r in res["meta"]["diff"]["rows"] if r["kind"] != "same" and r[k]) for k in "ab")
+        good = {"a_contains": ["^" + re.escape(ours) + "$"], "b_contains": ["^" + re.escape(theirs) + "$"]}
+        res = self._prove(self.A, self.OTHER, no_effect=False, expect=json.dumps(good))
+        got = res["document"]["probe"]["expect"]
+        self.assertEqual({k: got[k] for k in ("asm_differs", "a_contains", "b_contains")}, {"asm_differs": True, **good})
+        self.assertTrue(res["meta"]["says_how"] and got["summary"].startswith("Checked: a_contains"))
+        self.assertTrue(probe.verify_probe(res["document"], self.registry).ok)
+        for bad, words in ((json.dumps({"a_contains": ["^no such row$"]}), "does not hold"), ("{}", "names nothing"), ("not json", "neither a JSON object"), ('["x"]', "must be an object"),
+                           ('{"a_contians": ["x"]}', "a_contians"), (json.dumps({"a_contains": ["ret"], "b_contains": ["ret"]}), "names nothing")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, words):
+                self._prove(self.A, self.OTHER, no_effect=False, expect=bad)
+        with self.assertRaisesRegex(ValueError, "leave out --expect"):
+            self._prove(self.A, self.CAST, expect=json.dumps(good))
+
+    def test_the_report_names_a_test_that_proves_little(self):
+        res = self._prove(self.A, self.OTHER, no_effect=False)
+        res["meta"]["says_how"] = False
+        self.assertIn("It would pass for any difference", prove.format_prove_report(res))
+        res["meta"]["says_how"] = True
+        self.assertNotIn("NOTE:", prove.format_prove_report(res))
 
     def test_rows_that_only_read_differently_are_no_difference(self):
         req = prove.pgm.validate_playground_request({"toolchain": self.TC, "symbol": "probe_fn", "flags": "/O2",

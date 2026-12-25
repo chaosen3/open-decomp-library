@@ -29,6 +29,17 @@ class ProbeValidationTests(unittest.TestCase):
         with self.assertRaises(probe.ProbeError):
             probe.validate_probe_doc(bad)
 
+    def test_refuses_a_condition_nobody_evaluates(self):
+        doc = {
+            "schema": probe.SCHEMA_ID, "mode": "synthetic", "id": "unknown-key", "title": "An invented rule", "isa": "x64-msvc",
+            "probe": {"toolchain": "x64/msvc-17.00", "flags": "/O2", "symbol": "f", "source_a": "int f(int x) { return x; }",
+                      "source_b": "int f(int x) { return x + 1; }", "expect": {"asm_differs": True, "a_contians": ["ret"]}},
+        }
+        with self.assertRaisesRegex(probe.ProbeError, "no condition 'a_contians'"):
+            probe.validate_probe_doc(doc)
+        doc["probe"]["expect"] = {"asm_differs": True, "b_insns_gt_a": True}
+        probe.validate_probe_doc(doc)
+
     def test_refuses_unknown_symptom_for_isa(self):
         bad = {
             "schema": probe.SCHEMA_ID,
@@ -48,6 +59,11 @@ class ProbeValidationTests(unittest.TestCase):
         }
         with self.assertRaises(probe.ProbeError):
             probe.validate_probe_doc(bad)
+
+    def test_every_shipped_test_says_how_the_sides_differ(self):
+        root = pathlib.Path(__file__).resolve().parent.parent / "probes"
+        weak = [p.name for p in sorted(root.rglob("*.json")) if not probe.says_how(json.loads(p.read_text(encoding="utf-8"))["probe"]["expect"])]
+        self.assertEqual(weak, [])      # such a test passes also when the title is wrong
 
     def test_all_shipped_probes_validate_cleanly(self):
         files = probe.load_probe_files(PROBES_DIR)
@@ -124,6 +140,7 @@ class LiveCompilerProbeTests(unittest.TestCase):
             with self.subTest(probe=doc["id"], toolchain=tc.id):
                 run = probe.verify_probe(doc, self.registry)
                 self.assertTrue(run.ok, f"{doc['id']} failed: error={run.error} checks={run.checks}")
+                self.assertTrue(run.tells_apart, f"{doc['id']}: the test also passes with A and B swapped")
                 verified += 1
         if self.registry:
             self.assertGreater(verified, 0)

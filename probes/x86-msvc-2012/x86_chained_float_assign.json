@@ -2,13 +2,13 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "x86-msvc-17-chained-float-assign-order",
-  "title": "Chained float assignment (a = b = v) stores the rightmost target first and reuses the x87 stack value, unlike separate assignments",
+  "title": "On MSVC 2012 x86, chained a = b = v stores the rightmost target first (b, then a); separate statements a = t; b = t; store in the order written",
   "sections": ["x86/msvc-17.00", "x86/msvc", "mw/renderware"],
   "isa": "x86-msvc",
   "symptoms": ["store-order", "x87-fpu-stack"],
   "patterns": [],
-  "fix": "Write chained assignment (a = b = expr) when stores occur right-to-left sharing one float register, or split into separate statements when left-to-right.",
-  "notes": "Clean-room Win32 MSVC chained assignment store-order probe.",
+  "fix": "Rightmost target stored first: write a = b = expr. Targets stored in the order of the source: write separate statements. The value is computed once either way.",
+  "notes": "Clean-room Win32 MSVC chained assignment store-order probe.\n\nMeasured besides: the same order with /arch:SSE2 (movss), without volatile, and for a plain value without arithmetic. a = v + 1.0f; b = v + 1.0f; gives the code of the separate statements.\n\nCorrection: the title used to say that only the chained form reuses the x87 stack value. Both do (fst, then fstp).",
   "probe": {
     "toolchain": "x86/msvc-17.00",
     "flags": "/O2 /GS- /Oy /GR- /arch:IA32",
@@ -18,7 +18,8 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["^fst\\s+"],
+      "a_order": ["^fst dword ptr \\[eax\\+4\\]", "^fstp dword ptr \\[eax\\]"],
+      "b_order": ["^fst dword ptr \\[eax\\]", "^fstp dword ptr \\[eax\\+4\\]"],
       "summary": "Chained p->a = p->b = v + 1.0f writes [eax+4] (b) before [eax] (a); separate statements write [eax] before [eax+4]."
     }
   }

@@ -195,6 +195,27 @@ class NullResultProbeTests(unittest.TestCase):
     def _asm(self, *ins):
         return probe.extract_msvc_proc("\n".join(["f PROC", *("\t" + i for i in ins), "$LN6@f:", "$LN90@f:", "f ENDP"]), "f")
 
+    def test_lengths_are_evaluated(self):
+        def asm(n):
+            return probe.extract_msvc_proc("f PROC\n" + "\tnop\n" * n + "\tret\t0\nf ENDP\n", "f")
+
+        for key, passes in (("a_insns_lt_b", True), ("b_insns_gt_a", True), ("a_insns_gt_b", False), ("b_insns_lt_a", False)):
+            with self.subTest(key=key):
+                ok, checks = probe._eval_expect({"asm_differs": True, key: True}, asm(1), asm(2))
+                self.assertEqual((ok, [c.name for c in checks], checks[1].detail), (passes, ["asm_differs", key], "A=2 insns, B=3 insns"))
+                self.assertFalse(probe._eval_expect({"asm_differs": False, key: True}, asm(1), asm(1))[0])      # equal is neither
+                self.assertEqual(len(probe._eval_expect({"asm_differs": True, key: False}, asm(1), asm(2))[1]), 1)
+
+    def test_whether_a_test_says_how_the_sides_differ(self):
+        for expect in ({"a_contains": ["^cmov"]}, {"a_contains": ["x"], "b_contains": ["y"]}, {"b_absent": ["x"]}, {"a_insns_lt_b": True}, {"asm_same": True, "asm_differs": False},
+                       {"a_order": ["x", "y"], "b_order": ["y", "x"]}, {"a_min_count": {"x": 2}}, {"b_file_contains": ["x"]}):
+            with self.subTest(expect=expect):
+                self.assertTrue(probe.says_how(expect))
+        for expect in ({}, {"asm_differs": True, "summary": "They differ."}, {"a_contains": ["^fmul"], "b_contains": ["^fmul"]}, {"a_contains": []}, {"a_insns_lt_b": False},
+                       {"a_order": ["x", "y"], "b_order": ["x", "y"]}, {"allow_metadata_diff": True}):
+            with self.subTest(expect=expect):
+                self.assertFalse(probe.says_how(expect))
+
     def test_a_byte_constant_with_another_sign_is_the_same_code(self):
         def asm(row):
             return probe.extract_msvc_proc(f"f PROC\n\t{row}\n\tsete\tal\n\tret\t0\nf ENDP\n", "f")

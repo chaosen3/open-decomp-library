@@ -8,7 +8,7 @@
   "symptoms": ["flags", "x87-fpu-stack", "constant-load"],
   "patterns": [],
   "fix": "If the target has an fstp/fld pair of a float temporary before ret, or fmul qword ptr with a float constant, build with /fp:precise; if both are missing, try /fp:fast.",
-  "notes": "Clean-room Win32 x87 floating-point model probe. Both settings keep the two operations: fadd st(0), st(0) for the doubling, then one fmul by 3.0. Nothing is folded into one multiply by 6.0. MSVC 2005 SP1 and 2008 SP1 give the same listing.",
+  "notes": "Clean-room Win32 x87 floating-point model probe. Both settings keep the two operations: fadd st(0), st(0) for the doubling, then one fmul by 3.0. Nothing is folded into one multiply by 6.0. The parentheses matter on 2003, 2005 and 2008: x * 2.0f * 3.0f without them is folded into one multiply by 6.0f under /fp:fast. MSVC 2012 folds neither. MSVC 2005 SP1 and 2008 SP1 give the same listing.",
   "probe": {
     "toolchain": "x86/msvc-17.00",
     "flags": "/O2 /GS- /Oy /GR- /arch:IA32 /fp:fast",

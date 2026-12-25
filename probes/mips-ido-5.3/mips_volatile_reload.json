@@ -18,9 +18,13 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["^lw\\s+"],
-      "b_contains": ["^lw\\s+"],
-      "summary": "volatile int* forces an lw inside the loop body on every iteration; plain int* hoists lw before the loop."
+      "a_min_count": {
+        "^lw \\$\\d+, 0x0\\(\\$4\\)$": 5
+      },
+      "b_max_count": {
+        "^lw \\$\\d+, 0x0\\(\\$4\\)$": 2
+      },
+      "summary": "With volatile int* every addition has its own lw, also in the loop the compiler unrolls four times; with int* there is one lw before each loop."
     }
   }
 }

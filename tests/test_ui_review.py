@@ -219,6 +219,14 @@ class ShownStateTests(unittest.TestCase):
         top = page[page.index("dispute-banner"):page.index("Finding &amp; Fix")]
         self.assertLess(len(top), 1500)
 
+    def test_a_passed_check_says_when_the_test_proves_little(self):
+        pr = {"mode": "synthetic", "toolchain": "x64/msvc-17.00", "flags": "/O2", "symbol": "f", "lang": "cpp", "source_a": "int f(){return 1;}", "source_b": "int f(){return 2;}"}
+        for expect, shown in (({"asm_differs": True}, True), ({"asm_differs": True, "a_contains": ["mov eax, 1"]}, False)):
+            with self.subTest(expect=expect):
+                cid = self.claim(f"Invented rule {shown}", kind="measured", probe={**pr, "expect": expect})
+                self.check(cid, True)
+                self.assertEqual("It does not test how they differ" in self.app.render_claim(cid, "blue", "cozy")[1].decode("utf-8"), shown)
+
     def test_a_closed_challenge_shows_how_it_was_resolved(self):
         cid = self.claim("Invented rule")
         ch = store.challenge_claim(self.conn, self.bot, {"id": cid, "reason": "Only at /O2."})["challenge_id"]

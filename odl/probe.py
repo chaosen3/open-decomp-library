@@ -6,15 +6,18 @@ No copyrighted game binaries or listings are ever needed or allowed.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
 import pathlib
 import re
 import shlex
+import signal
 import struct
 import subprocess
 import tempfile
+import threading
 from typing import Any, Callable
 
 from . import guard, isa as isam, toolchains as tcm
@@ -263,6 +266,7 @@ class ProbeRun:
     error: str = ""
     a_asm: CompiledAsm | None = None  # full listings, for callers in this process only (never in to_dict)
     b_asm: CompiledAsm | None = None
+    tells_apart: bool = False         # the test passed, and fails with A and B swapped (see tells_apart())
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -278,6 +282,19 @@ class ProbeRun:
             "checks": [dataclasses.asdict(c) for c in self.checks],
             "error": self.error,
         }
+
+
+def validate_sides(pr: dict[str, Any]) -> tuple[str, str]:
+    """The two sources of a probe. Refuses sources that are too long, and sides with the same source and flags."""
+    src_a = str(pr["source_a"])
+    src_b = str(pr.get("source_b") if pr.get("source_b") is not None else src_a)
+    flags_a = str(pr["flags"]).strip()
+    flags_b = str(pr.get("flags_b") or flags_a).strip()
+    if len(src_a.encode("utf-8")) > MAX_SOURCE_BYTES or len(src_b.encode("utf-8")) > MAX_SOURCE_BYTES:
+        raise ProbeError(f"probe sources must be at most {MAX_SOURCE_BYTES} bytes each")
+    if src_a.strip() == src_b.strip() and flags_a == flags_b:
+        raise ProbeError("probe A and B must differ in either source or compiler flags")
+    return src_a, src_b
 
 
 def validate_probe_doc(doc: dict[str, Any]) -> dict[str, Any]:
@@ -310,15 +327,8 @@ def validate_probe_doc(doc: dict[str, Any]) -> dict[str, Any]:
         if not pr.get(req):
             raise ProbeError(f"probe missing required field {req!r}")
 
-    src_a = str(pr["source_a"])
-    src_b = str(pr.get("source_b") if pr.get("source_b") is not None else src_a)
-    flags_a = str(pr["flags"]).strip()
-    flags_b = str(pr.get("flags_b") or flags_a).strip()
-
-    if len(src_a.encode("utf-8")) > MAX_SOURCE_BYTES or len(src_b.encode("utf-8")) > MAX_SOURCE_BYTES:
-        raise ProbeError(f"probe sources must be at most {MAX_SOURCE_BYTES} bytes each")
-    if src_a.strip() == src_b.strip() and flags_a == flags_b:
-        raise ProbeError("probe A and B must differ in either source or compiler flags")
+    src_a, src_b = validate_sides(pr)
+    validate_expect(pr["expect"])
 
     # Strict compiler sandbox allowlists (headers, directives, flags, symbol name)
     validate_probe_sandbox(pr)
@@ -332,19 +342,81 @@ def validate_probe_doc(doc: dict[str, Any]) -> dict[str, Any]:
         ("tags", " ".join(str(t) for t in doc.get("tags") or [])),
         ("source_a", src_a),
         ("source_b", src_b),
-        ("expect.summary", (pr.get("expect") or {}).get("summary")),
+        ("expect.summary", pr["expect"].get("summary")),
     ):
         try:
             guard.check_content(val, field)
         except guard.GuardRefusal as e:
             raise ProbeError(str(e)) from e
 
-    expect = pr["expect"]
+    return doc
+
+
+_LENGTHS = re.compile(r"^([ab])_insns_(lt|gt)_([ab])$")
+#: Every condition `expect` can hold.
+EXPECT_KEYS = frozenset({
+    "summary", "asm_same", "asm_differs", "allow_metadata_diff", "a_insns_lt_b", "a_insns_gt_b", "b_insns_lt_a", "b_insns_gt_a",
+    *(f"{s}{f}_{op}" for s in "ab" for f in ("", "_file") for op in ("contains", "absent")),
+    *(f"{s}_{k}" for s in "ab" for k in ("min_count", "max_count", "order")),
+})
+
+
+#: Limits on `expect`. The largest in 1,992 public rules: 70 characters, 17 patterns, a count of 8.
+MAX_PATTERN_CHARS, MAX_PATTERNS, MAX_COUNT = 300, 64, 1_000_000
+#: Seconds the conditions of one probe may take. A pattern such as (a+)+$ can run for years.
+EXPECT_SECONDS = 10.0
+
+
+def validate_expect(expect: Any) -> None:
+    """Refuse an `expect` that cannot be evaluated as written: an unknown condition, a value of the wrong type, a bad pattern."""
     if not isinstance(expect, dict):
         raise ProbeError("probe.expect must be an object")
+    unknown = sorted(str(k) for k in expect if k not in EXPECT_KEYS)
+    if unknown:      # a condition nobody evaluates would look like a passed one
+        raise ProbeError(f"probe.expect has no condition {', '.join(unknown)[:200]!r}. Known: {', '.join(sorted(EXPECT_KEYS))}")
+    for key, val in expect.items():
+        if key == "summary":
+            if not isinstance(val, str):
+                raise ProbeError("expect.summary must be text")
+            continue
+        if key.endswith(("_contains", "_absent", "_order")):
+            if val is not None and not isinstance(val, list):      # (text would be tested letter by letter)
+                raise ProbeError(f"expect.{key} must be a list of patterns, for example [\"^cmov\"]")
+            pats = val or []
+        elif key.endswith("_count"):
+            if val is not None and not isinstance(val, dict):
+                raise ProbeError(f"expect.{key} must be an object of pattern and number, for example {{\"^call\": 2}}")
+            pats = list(val or {})
+            if any(type(n) is not int or not 0 <= n <= MAX_COUNT for n in (val or {}).values()):
+                raise ProbeError(f"expect.{key}: every number must be a whole number from 0 to {MAX_COUNT}")
+        else:
+            if not isinstance(val, bool):
+                raise ProbeError(f"expect.{key} must be true or false")
+            continue
+        if len(pats) > MAX_PATTERNS:
+            raise ProbeError(f"expect.{key} has {len(pats)} patterns; at most {MAX_PATTERNS} are allowed")
+        for pat in pats:
+            if not isinstance(pat, str) or not pat or len(pat) > MAX_PATTERN_CHARS:
+                raise ProbeError(f"expect.{key}: every pattern must be text of 1 to {MAX_PATTERN_CHARS} characters")
+            try:
+                re.compile(pat, re.I | re.M)
+            except (re.error, OverflowError, RecursionError) as e:
+                raise ProbeError(f"expect.{key}: {pat[:80]!r} is not a valid pattern: {e}") from e
     if expect.get("asm_same") and expect.get("asm_differs", True):
         raise ProbeError("expect.asm_same (measured null result) requires \"asm_differs\": false")
-    return doc
+
+
+def says_how(expect: Any) -> bool:
+    """Whether `expect` names something that could tell A from B, or a null result, judged from its words alone.
+
+    False means that the test only shows that the two sides differ: it passes whatever the difference is, also when the
+    claim's words about it are wrong. The same pattern asked of both sides tells nothing. `tells_apart` measures it."""
+    if not isinstance(expect, dict):
+        return False
+    if expect.get("asm_same") or any(expect.get(k) for k in expect if _LENGTHS.match(k)):
+        return True
+    ops = [k[2:] for k in EXPECT_KEYS if k.startswith("a_") and not _LENGTHS.match(k)]
+    return any((expect.get(f"a_{op}") or None) != (expect.get(f"b_{op}") or None) for op in ops)
 
 
 def _symbol_matches(proc_name: str, wanted: str) -> bool:
@@ -1111,6 +1183,33 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
 _same_code = same_code      # the name before it was public
 
 
+@contextlib.contextmanager
+def _time_limit(seconds: float):
+    """Stop the block after `seconds`, where the system can: the farm's Linux workers, and any Linux or Mac main thread."""
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum, frame):
+        raise ProbeError(f"the conditions of probe.expect took longer than {seconds:g} seconds; use simpler patterns")
+
+    old = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def tells_apart(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> bool:
+    """Whether a test that passed for A and B fails with the two sides swapped.
+
+    One that passes both ways ("A has a test instruction", when B has one too) only shows that A and B differ. A null
+    result has no sides to tell apart."""
+    return bool(expect.get("asm_same")) or not _eval_expect(expect, b, a)[0]
+
+
 def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tuple[bool, list[CheckResult]]:
     checks: list[CheckResult] = []
     a_text = "\n".join(a.instructions)
@@ -1167,6 +1266,14 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
             n = len(re.findall(pat, text, re.I | re.M))
             ok = (n >= bound) if mode == "min" else (n <= bound)
             checks.append(CheckResult(f"{key}:{pat}", ok, f"count={n}, bound={bound}"))
+
+    # Which side is shorter: a_insns_lt_b, a_insns_gt_b, b_insns_lt_a, b_insns_gt_a
+    for key, want in expect.items():
+        m = _LENGTHS.match(key)
+        if m and want:
+            n = {"a": len(a.instructions), "b": len(b.instructions)}
+            left, right = n[m[1]], n[m[3]]
+            checks.append(CheckResult(key, left < right if m[2] == "lt" else left > right, f"A={n['a']} insns, B={n['b']} insns"))
 
     # Relative pattern order assertion: a_order / b_order = [regex1, regex2, ...]
     for key, text in (("a_order", a_text), ("b_order", b_text)):
@@ -1237,9 +1344,17 @@ def verify_probe(doc: dict[str, Any], registry: dict[str, tcm.Toolchain]) -> Pro
             error=str(e),
         )
 
-    all_ok, checks = _eval_expect(pr["expect"], a_asm, b_asm)
+    try:
+        with _time_limit(EXPECT_SECONDS):
+            all_ok, checks = _eval_expect(pr["expect"], a_asm, b_asm)
+            apart = all_ok and tells_apart(pr["expect"], a_asm, b_asm)
+    except ProbeError as e:
+        return ProbeRun(ok=False, probe_id=doc["id"], title=doc["title"], toolchain=tc.id, compiler_version=tc.version, symbol=symbol,
+                        asm_differs=(a_asm.instructions != b_asm.instructions), a_instructions=a_asm.instructions,
+                        b_instructions=b_asm.instructions, checks=[], error=str(e), a_asm=a_asm, b_asm=b_asm)
     return ProbeRun(
         ok=all_ok,
+        tells_apart=apart,
         probe_id=doc["id"],
         title=doc["title"],
         toolchain=tc.id,

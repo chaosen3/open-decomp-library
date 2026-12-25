@@ -102,6 +102,7 @@ def process_one_job(job_path: pathlib.Path, outbox: pathlib.Path, registry: dict
                 "asm_differs": bool(run.asm_differs),
                 "checks_passed": passed_checks,
                 "checks_total": len(run.checks),
+                "tells_apart": bool(run.tells_apart),
                 "error": (run.error or "")[:400],
             }
     except Exception as e:

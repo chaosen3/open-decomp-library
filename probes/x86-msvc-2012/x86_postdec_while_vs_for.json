@@ -2,13 +2,13 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "x86-msvc-17-postdec-while-vs-for-loop",
-  "title": "Countdown while (n--) *dst++ = *src++ lowers to a tight dec/jne latch, distinct from an indexed for-loop",
+  "title": "On MSVC 2012 x86 /O2, a hash loop with while (n--) and *s++ enters on test/je and ends in dec/jne; with for (int i = 0; i < n; ++i) and s[i] it enters on test/jle and ends in cmp/jl",
   "sections": ["x86/msvc-17.00", "x86/msvc"],
   "isa": "x86-msvc",
   "symptoms": ["loop-rotation", "branch-layout"],
   "patterns": ["compare-form"],
-  "fix": "Compare `while (n--)` against `for (int i = 0; i < n; ++i)` when latch instructions (dec/jne vs cmp/jl) and entry guards differ.",
-  "notes": "Clean-room Win32 MSVC loop latch shape contrast.",
+  "fix": "Compare `while (n--)` against `for (int i = 0; i < n; ++i)` when the entry guard differs (test/je vs test/jle). The latch (dec/jne vs cmp/jl) differs in some loops only; a copy loop ends in dec/jne either way.",
+  "notes": "Clean-room Win32 MSVC loop latch shape contrast.\n\nwhile (n--) enters via test/je (zero-check, allowing negative wrap) whereas for (i < n) enters via test/jle (signed guard).\n\nThe latch differs only in some loops: for a copy loop, while (n--) *dst++ = *src++ against for (i < n) dst[i] = src[i] (char and int), both forms end in dec/jne and the entry guard (je against jle) still differs.",
   "probe": {
     "toolchain": "x86/msvc-17.00",
     "flags": "/O2 /GS- /Oy /GR-",
@@ -18,9 +18,18 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["^test\\s+"],
-      "b_contains": ["^test\\s+"],
-      "summary": "while (n--) enters via test/je (zero-check, allowing negative wrap) whereas for (i < n) enters via test/jle (signed guard)."
+      "a_contains": [
+        "^test (\\w+), \\1\\nje ",
+        "^dec \\w+\\njne "
+      ],
+      "b_contains": [
+        "^test (\\w+), \\1\\njle ",
+        "^cmp \\w+, \\w+\\njl "
+      ],
+      "b_absent": [
+        "^dec "
+      ],
+      "summary": "while (n--) enters on test/je and ends in dec/jne; the indexed for enters on test/jle and ends in cmp/jl."
     }
   }
 }

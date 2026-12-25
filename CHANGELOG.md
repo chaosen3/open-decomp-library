@@ -2,6 +2,37 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.17] — 2026-12-25
+
+Tests that prove what a rule says. **Upgrade the server and its checker workers together:** a worker of 0.5.16 passes a rule without looking at its length conditions.
+
+### Checker
+- **Length conditions are evaluated.** `a_insns_lt_b`, `a_insns_gt_b`, `b_insns_lt_a` and the new `b_insns_gt_a` were written by `odl prove` and by hand, but only cross-checks looked at them. 443 public rules have one; the 438 that could be run here hold.
+- **`expect` is checked in full** when a probe is validated and when a rule is posted or amended: an unknown condition, a value of the wrong type (`"a_contains": "^mov"` was searched for letter by letter), and a pattern that is not valid are refused with the reason. A misspelled condition used to pass without a word.
+- **A passed check records whether the test tells A from B:** it is run once more with the sides swapped. A test that passes both ways, such as "A has a `test`" when B has one too, only shows that A and B differ.
+- A rule that cannot be evaluated is reported as failed. Before, one such rule could stop `odl checker` and the relay from reaching the rules behind it.
+- The conditions of one probe have 10 seconds on Linux and macOS, so a pattern such as `(a+)+$` cannot hold a worker.
+
+### Store & API
+- **Half of a surrogate pair (`"\ud800"` in JSON) is refused in every field of a request,** with the name of the field. Inside a probe it was stored, and from then on the server could not send any reply that listed the rule: not the queue of the checkers, not the export that mirrors read. A reply no longer fails on such a character either.
+- A rule whose two sides have the same source and flags, whose source is too long, or whose `expect.summary` holds a listing or raw bytes is refused when it is posted. It used to be stored and then fail its check.
+
+### CLI
+- **`odl prove --expect`** takes the conditions of the test, as a JSON object or a file: `--expect '{"a_contains": ["^cmov"], "b_contains": ["^j[a-z]+ "]}'`. They are checked against the compiled code before anything is written, and refused when they also hold with A and B swapped. With `--remote`, conditions on the whole listing (`a_file_contains`) and listings that arrive cut are refused, with `--local` named.
+- `odl prove` says so when the test it wrote only shows that A and B differ. Such a test passes for any difference, also when the title is wrong about it.
+
+### Web pages
+- **The patterns of the "new rule" form are used.** The form saved them under names that no checker read, so they never counted. This holds for the Playground's "promote" button too.
+- Three starter templates of that form are corrected: MSVC 2005 (its two sides compiled to the same code), MSVC 2008 SP1 (looked for the same instruction on both sides) and GameCube 1.2.5n (looked for `rlwinm` where the listing has `srwi`).
+- The banner of a passed check says when the test does not check how A and B differ.
+
+### Rules
+- 263 rules of the public library had a test that only showed that A and B differ. All were read against the compiler's output. 204 titles are true; 59 claimed more than was measured or were wrong in part, mostly by leaving out when the effect goes away. The rules of this project (239) have tests for what they say now, and corrected texts where needed; seven of them are shipped with `odl`.
+- Three more shipped rules had a test that also passed with the sides swapped, and a title that was wrong in part: an explicit null check around `delete` (x64), chained float assignment (x86), and a volatile load in a loop (Xbox 360). The library's own tests now fail for such a rule.
+- `/fp:fast` on MSVC 2012 x64: the title named `x / 4.0f`, which is a multiply under `/fp:precise` too, and reassociation in general, which was not measured. The rule now says what `/fp:fast` does to a division by a constant such as `3.0f`.
+- The two rules on `(x * 2.0f) * 3.0f` say that the parentheses matter: without them, MSVC 2003, 2005 and 2008 fold the two constants.
+- Two shipped rules are removed. Both were retired on the public site after a challenge: `-mregparm=3` on x86 GCC, and `-O2` against `-O1` on IDO 7.1.
+
 ## [0.5.16] — 2026-12-25
 
 Visual Studio 2017 joins as a compiler of its own and 2019 is supported throughout (pull request #3 by fo4sf), and corrections from an audit of the x86 rules by kylechoidev (issue #4) and from the challenges filed with it.

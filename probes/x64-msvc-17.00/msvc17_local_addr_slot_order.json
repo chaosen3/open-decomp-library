@@ -18,8 +18,15 @@
     "source_b": "extern int take_ptrs(void* a, void* b);\nint pass_two_locals(int x, long long y) {\n    int a = x + 1;\n    int b = (int)y + 2;\n    return take_ptrs(&a, &b);\n}\n",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["\\blea\\b.*rsp"],
-      "b_contains": ["\\blea\\b.*rsp"]
+      "a_file_contains": [
+        "^a\\$ = 48\\s",
+        "^b\\$ = 56\\s"
+      ],
+      "b_file_contains": [
+        "^b\\$ = 48\\s",
+        "^a\\$ = 56\\s"
+      ],
+      "summary": "With int a and long long b, a has the lower stack slot; with b also an int, b has the lower slot, though a is declared first in both."
     }
   }
 }

@@ -2,13 +2,13 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "ppc-x360-16-volatile-loop-reload",
-  "title": "Xbox 360 Xenon MSVC 16.00 reloads a volatile int* inside a loop whereas a plain const int* hoists the load outside",
+  "title": "On Xbox 360 MSVC 16.00, a loop that sums *p loads a volatile *p on every pass; without volatile it loads *p once before the loop and unrolls the sum by two",
   "sections": ["ppc/msvc-x360"],
   "isa": "ppc-mwcc",
   "symptoms": ["load-order", "extent"],
   "patterns": [],
-  "fix": "Inspect whether the target reloads a loop-invariant pointer each iteration (volatile or aliasing store) vs hoisting it into a register.",
-  "notes": "Clean-room Xbox 360 Xenon MSVC 16.00 loop-invariant load hoisting vs volatile reload contrast.",
+  "fix": "A load inside the loop: declare the pointer volatile, or look for a store in the loop that may alias it. One load before the loop: a plain pointer.",
+  "notes": "Clean-room Xbox 360 Xenon MSVC 16.00 loop-invariant load hoisting vs volatile reload contrast.\n\nThe volatile side is a counted loop (mtctr/bdnz) of three instructions. The plain side adds the loaded value to two sums per pass and loads *p once more after the loop for an odd count.",
   "probe": {
     "toolchain": "ppc/msvc-x360",
     "flags": "/O2",
@@ -18,9 +18,14 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["^lwz\\s+"],
-      "b_contains": ["^mullw\\s+|^lwz\\s+"],
-      "summary": "volatile prevents hoisting *p out of the loop while plain const int* hoists and folds the repeated add."
+      "a_contains": ["^bdnz\\s+"],
+      "b_absent": ["^bdnz\\s+"],
+      "a_file_contains": ["Start of loop\\n(;.*\\n)*\\s*lwz\\b"],
+      "b_file_absent": ["Start of loop\\n(;.*\\n)*\\s*lwz\\b"],
+      "b_contains": ["^addi r11, r11, 2$"],
+      "b_max_count": {"^lwz\\s": 2},
+      "b_order": ["^lwz\\s", "^blt cr6,", "^lwz\\s"],
+      "summary": "The volatile side starts each pass with lwz; the plain side loads before the loop and counts by two."
     }
   }
 }

@@ -2,13 +2,13 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "x64-msvc-17-explicit-null-check-delete",
-  "title": "Explicit if (p) around deleting a non-trivial object vs bare delete changes null-guard placement and scalar-deleting call shape",
+  "title": "On MSVC 2012 x64, delete p; p = 0; for a type with a non-virtual destructor stores the zero twice, with an epilogue each; if (p) { delete p; p = 0; } stores it once, only when p was not null",
   "sections": ["x64/msvc-17.00", "x64/msvc", "mw/gamebryo"],
   "isa": "x64-msvc",
   "symptoms": ["branch-layout"],
   "patterns": ["call-target"],
-  "fix": "Check whether the original macro (e.g. NiDelete / SAFE_DELETE) explicitly checks and zeroes the pointer around delete.",
-  "notes": "Clean-room Win64 MSVC delete null-guard probe inspired by Gamebryo NiDelete patterns.",
+  "fix": "Two zero stores with an epilogue each: write delete p; p = 0; (an if (p) around the delete alone gives the same code). One store that a null pointer jumps over: put both statements inside if (p).",
+  "notes": "Clean-room Win64 MSVC delete null-guard probe inspired by Gamebryo NiDelete patterns. Both sides make the same calls (destructor, then operator delete) behind one null test.\n\nMeasured besides: with a virtual destructor the two forms have the same instructions, one zero store and one epilogue, and only the target of the je differs. For a type without a destructor, a bare delete has no null test at all, and an if (p) adds one.\n\nCorrection: the title used to say that the shape of the scalar-deleting call changes. It does not.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "flags": "/O2 /GS- /GR-",
@@ -18,8 +18,10 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["^test\\s+"],
-      "summary": "Guarding both delete and the null write-back under if (p) skips the memory store when p is already null, changing epilogue branch layout."
+      "a_min_count": {"^mov qword ptr \\[r\\w+\\], 0$": 1},
+      "a_max_count": {"^mov qword ptr \\[r\\w+\\], 0$": 1},
+      "b_min_count": {"^mov qword ptr \\[r\\w+\\], 0$": 2},
+      "summary": "With both statements under if (p), a null pointer skips the store: one zero store. With the bare delete the null path has a zero store and an epilogue of its own: two."
     }
   }
 }

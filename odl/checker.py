@@ -79,8 +79,11 @@ def run_once(
             "patterns": item.get("patterns") or [],
             "probe": pr,
         }
-        run = probem.verify_probe(doc, registry)
         checked += 1
+        try:
+            run = probem.verify_probe(doc, registry)
+        except probem.ProbeError as e:      # one bad rule must not hold up the ones behind it
+            run = probem.ProbeRun(False, cid, item["title"], tc.id, tc.version, str(pr.get("symbol") or ""), False, [], [], [], error=f"probe refused: {e}")
         if run.ok:
             passed += 1
         else:
@@ -102,6 +105,8 @@ def run_once(
             "checks_passed": passed_checks,
             "checks_total": len(run.checks),
         }
+        if run.ok:
+            verdicts["tells_apart"] = run.tells_apart
         status_tag = "PASS" if run.ok else "FAIL"
         if dry_run:
             out(f"DRY   {cid} [{tc.id} {run.compiler_version}] -> {status_tag} ({passed_checks}/{len(run.checks)})")
@@ -338,6 +343,8 @@ def run_relay_once(
             "checks_total": c_tot,
             "airgapped": True,
         }
+        if ok and "tells_apart" in res_obj:      # (a worker older than 0.5.17 does not say)
+            verdicts["tells_apart"] = bool(res_obj["tells_apart"])
         status_tag = "PASS" if ok else "FAIL"
         if dry_run:
             out(f"DRY   {cid} [{tc_id} {ver}] -> {status_tag} ({c_pass}/{c_tot})", flush=True)

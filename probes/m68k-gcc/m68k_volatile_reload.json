@@ -18,9 +18,16 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["\\bmovel\\b"],
-      "b_contains": ["\\bmovel\\b"],
-      "summary": "volatile prevents CSE and issues two memory reads from `(%a0)`; plain pointer loads once and adds `%d0` to itself."
+      "a_min_count": {
+        "^movel %a0@, ": 2
+      },
+      "b_max_count": {
+        "^movel %a0@, ": 1
+      },
+      "b_contains": [
+        "^addl (%d\\d), \\1$"
+      ],
+      "summary": "The volatile pointer is read twice; the plain pointer is read once and the register added to itself."
     }
   }
 }

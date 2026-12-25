@@ -628,6 +628,7 @@ def _cmd_prove(args: argparse.Namespace) -> int:
             add_tags=(args.add_tags or "").split(","),
             drop_tags=(args.drop_tags or "").split(","),
             no_effect=args.no_effect,
+            expect=args.expect or "",
         )
     except Exception as e:
         print(f"prove error: {e}", file=sys.stderr)
@@ -1242,6 +1243,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("--notes", default="", help="Clean-room prose explanation")
     p_prv.add_argument("--sections", default="", help="Comma-separated section slugs (defaults to toolchain)")
     p_prv.add_argument("--no-effect", action="store_true", help="Record a null result: A and B must compile to the same code (refused if they differ, a side does not compile, or a listing is cut short). Handlers and tables of the function are compared too; the contents of named data it uses are not")
+    p_prv.add_argument("--expect", default="", help="What the test must find, as a JSON object or a file: a_contains, a_absent, b_contains, b_absent, a_order, b_order, a_min_count ... "
+                       "(patterns are regular expressions, one instruction per line). Without it the patterns are chosen from the listings")
     p_prv.add_argument("--add-tags", default="", help="Comma-separated symptom/pattern ids to add to the detected ones (see `odl isa show <pack>`)")
     p_prv.add_argument("--drop-tags", default="", help="Comma-separated detected symptom/pattern ids to leave out")
     p_prv.add_argument("--url", default="", help="ODL base URL for remote air-gapped compilation & submission")

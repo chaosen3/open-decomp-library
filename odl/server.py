@@ -577,6 +577,12 @@ class LibraryApp:
     def execute_tool(self, tool: str, data: dict[str, Any], key: dict[str, Any] | None, *, client_ip: str = "") -> tuple[int, dict[str, Any]]:
         if tool not in READ_TOOLS and tool not in WRITE_TOOLS:
             return 404, {"ok": False, "error": f"unknown tool {tool!r}"}
+        try:
+            bad = store.broken_field(data)
+        except RecursionError:
+            return 400, {"ok": False, "error": "the request is nested too deeply"}
+        if bad:
+            return 400, {"ok": False, "error": f"{bad} {store.BROKEN_CHARACTER}"}
         if tool in WRITE_TOOLS:
             if key is None:
                 return 401, {"ok": False, "error": "write tools require Authorization: Bearer <key>"}
@@ -1037,7 +1043,7 @@ class LibraryApp:
 </dialog>
 <script src="{ui.esc(self.asset_url('odl.js'))}" defer></script>{hl_scripts}{"".join(f'<script src="{ui.esc(self.asset_url(sc))}" defer></script>' for sc in extra_scripts)}
 </body></html>"""
-        return doc.encode("utf-8")
+        return doc.encode("utf-8", "replace")
 
     def build_isa_packs_json(self) -> dict[str, Any]:
         packs = []
@@ -1907,10 +1913,16 @@ class LibraryApp:
                 stat_bits.append(f"{vd['checks_passed']}/{vd['checks_total']} assertions passed")
             detail_str = " · ".join(stat_bits) or (mc.get("note") or "")
             if mc["agrees"]:
+                pr = c.get("probe") if isinstance(c.get("probe"), dict) else {}
+                exp = pr.get("expect") if isinstance(pr.get("expect"), dict) else {}
+                # What the worker measured; a check from before 0.5.17 has only the words of the test to go by.
+                told = pr.get("mode") != "synthetic" or not exp.get("asm_differs", True) or vd.get("tells_apart", probem.says_how(exp))
+                weak = "" if told else (
+                    '<div class="small">This check shows that A and B compile to different code. It does not test how they differ.</div>')
                 mc_banner = (
                     '<div class="verified-banner">'
                     f'<div><div class="vhead">Verified by compiler · <span class="mono">{ui.esc(mc["kit_version"] or "checker")}</span></div>'
-                    f'<div class="small muted">{ui.esc(detail_str)}</div></div>'
+                    f'<div class="small muted">{ui.esc(detail_str)}</div>{weak}</div>'
                     f'<div class="small muted">Checked by <span class="mono">{ui.esc(mc["by"])}</span> · {ui.uk_date(mc["created_at"])}</div>'
                     '</div>'
                 )
@@ -3996,7 +4008,7 @@ def make_handler(app: LibraryApp):
             self._send(status, b"", "text/plain; charset=utf-8", hdrs)
 
         def _send_json(self, status: int, obj: Any, extra_headers: list[tuple[str, str]] | None = None):
-            self._send(status, json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8"),
+            self._send(status, json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8", "replace"),      # (a reply never fails on one character)
                        "application/json; charset=utf-8", extra_headers)
 
         def _read_body(self) -> tuple[bytes, bool]:
@@ -4734,7 +4746,7 @@ def make_handler(app: LibraryApp):
                     expect: dict[str, Any] = {"asm_differs": True}
                     if vals["probe_summary"]:
                         expect["summary"] = vals["probe_summary"]
-                    for k, fk in (("a_has", "probe_a_has"), ("a_lacks", "probe_a_lacks"), ("b_has", "probe_b_has"), ("b_lacks", "probe_b_lacks")):
+                    for k, fk in (("a_contains", "probe_a_has"), ("a_absent", "probe_a_lacks"), ("b_contains", "probe_b_has"), ("b_absent", "probe_b_lacks")):
                         lines = [ln.strip() for ln in vals[fk].splitlines() if ln.strip()]
                         if lines:
                             expect[k] = lines

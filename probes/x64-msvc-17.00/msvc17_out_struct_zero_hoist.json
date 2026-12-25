@@ -2,14 +2,14 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "msvc17_out_struct_zero_hoist",
-  "title": "On MSVC 2012 x64, zero-initializing a struct inside vs outside a loop shifts zero stores and xor zero-idioms",
+  "title": "On MSVC 2012 x64, zeroing a struct's fields inside a loop repeats the zero stores on every pass; an initialiser before the loop emits them once, ahead of the loop",
   "isa": "x64-msvc",
   "sections": ["x64/msvc-17.00", "x64/msvc", "mw/havok", "mw/gamebryo"],
   "symptoms": ["dead-store", "branch-layout"],
   "patterns": ["zero-idiom"],
   "tags": ["msvc", "x64", "struct-init", "loop", "zero"],
-  "fix": "Check whether a local/out struct is zero-initialized once before the loop or reset inside each loop iteration when extra zero stores or `xorps`/`xor` idioms appear inside the loop.",
-  "body": "Declaring an uninitialized local struct before a loop and resetting its fields inside the loop emits per-iteration zeroing stores, whereas initializing it once before the loop leaves the loop body store-free.",
+  "fix": "Check whether a local/out struct is zero-initialized once before the loop or reset inside each loop iteration when extra zero stores appear inside the loop (for P p = {0}; declared in the loop also an xor, for a 64-byte struct an xorps).",
+  "body": "Declaring an uninitialized local struct before a loop and resetting its fields inside the loop emits per-iteration zeroing stores, whereas initializing it once before the loop leaves the loop body store-free. In this pair the zeroed register is set up once before the loop on both sides; a 32-byte struct of ints zeroed field by field did the same. An xor is repeated in the loop when the struct is declared there with an initialiser (P p = {0};, measured with 16 and 32 bytes), and an xorps when 64 bytes of integer fields are zeroed.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "symbol": "fill_batch",
@@ -18,8 +18,23 @@
     "source_b": "struct Pair { int a; int b; int c; int d; };\nextern int feed(Pair* p, int idx);\nint fill_batch(int n) {\n    Pair p = {0, 0, 0, 0};\n    int s = 0;\n    for (int i = 0; i < n; ++i) {\n        s += feed(&p, i);\n    }\n    return s;\n}\n",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["\\bcall\\b"],
-      "b_contains": ["\\bcall\\b"]
+      "a_order": [
+        "^jle ",
+        "^mov\\w* \\w+ ptr p\\$\\[rsp",
+        "^call "
+      ],
+      "a_absent": [
+        "^mov\\w* \\w+ ptr p\\$\\[rsp[\\s\\S]*^jle "
+      ],
+      "b_order": [
+        "^mov\\w* \\w+ ptr p\\$\\[rsp",
+        "^jle ",
+        "^call "
+      ],
+      "b_absent": [
+        "^jle [\\s\\S]*^mov\\w* \\w+ ptr p\\$\\[rsp"
+      ],
+      "summary": "Fields zeroed in the loop body are stored after the loop's entry test, on every pass; the initialiser before the loop stores them once, ahead of that test."
     }
   }
 }

@@ -136,6 +136,36 @@ def compile_ab_remote(
     raise TimeoutError(f"remote playground job {jid} timed out after {timeout:.0f}s")
 
 
+SAME_BOTH_WAYS = (
+    "--expect also holds with A and B swapped, so it does not tell them apart; name something that only one side has, "
+    "for example a_contains together with b_absent"
+)
+
+
+def _does_not_hold(checks: list[probem.CheckResult]) -> str:
+    return "--expect does not hold for these listings: " + "; ".join(f"{c.name} ({c.detail})" for c in checks if not c.passed)
+
+
+def read_expect(raw: str) -> dict[str, Any]:
+    """The conditions of `--expect`: a JSON object, or a file that holds one."""
+    text = _read_source_arg(raw)
+    try:
+        given = json.loads(text)
+    except ValueError as e:
+        raise ValueError(f"--expect is neither a JSON object nor a file with one: {e}") from e
+    try:
+        probem.validate_expect(given)
+    except probem.ProbeError as e:
+        raise ValueError(f"--expect: {e}") from e
+    if given.get("asm_same"):
+        raise ValueError("--expect: use --no-effect to record that both sides compile to the same code")
+    out = {"asm_differs": True, **given}
+    if not probem.says_how(out):
+        raise ValueError("--expect names nothing that tells A from B (for example a_contains and b_contains with different patterns)")
+    out.setdefault("summary", "Checked: " + "; ".join(f"{k} {json.dumps(v)}" for k, v in given.items() if k != "asm_differs")[:300])
+    return out
+
+
 def synthesize_expect(
     a_insns: list[str],
     b_insns: list[str],
@@ -329,9 +359,27 @@ def build_probe_document(
     a_asm = probem.CompiledAsm(symbol=pg_req["symbol"], instructions=a_insns, raw_listing=a_txt, full_text=a_txt)
     b_asm = probem.CompiledAsm(symbol=pg_req["symbol"], instructions=b_insns, raw_listing=b_txt, full_text=b_txt)
     # (a null result was checked above, on the full code and not on these lines)
-    all_ok, checks = (True, []) if no_effect else probem._eval_expect(expect, a_asm, b_asm)
+    if expect_override and mode != "local":
+        # The farm sends instruction rows, not the whole listing, and cuts long functions.
+        whole = sorted(k for k in expect if "_file_" in k and expect[k])
+        if whole:
+            raise ValueError(f"--expect: {', '.join(whole)} looks at the whole listing, which a remote compile does not send; use --local")
+        if a_trunc or b_trunc or a_full > len(a_insns) or b_full > len(b_insns):
+            raise ValueError(f"--expect cannot be checked: the remote listing is cut to {len(a_insns)}/{len(b_insns)} of {a_full}/{b_full} "
+                             "instructions; shorten the probe or use --local")
+    if no_effect:
+        all_ok, checks, apart = True, [], True
+    elif expect_override and mode == "local":      # prove_probe runs the finished probe the way the farm does
+        all_ok, checks, apart = True, [], True
+    else:
+        all_ok, checks = probem._eval_expect(expect, a_asm, b_asm)
+        apart = all_ok and probem.tells_apart(expect, a_asm, b_asm)
     if not all_ok:
+        if expect_override:
+            raise ValueError(_does_not_hold(checks))
         raise ValueError(f"synthesized assertions failed self-check: {checks}")
+    if expect_override and not apart:
+        raise ValueError(SAME_BOTH_WAYS)
 
     if no_effect:
         title = title.strip() or (
@@ -421,12 +469,13 @@ def build_probe_document(
         "b_count": b_full,
         "a_shown": len(a_insns),
         "b_shown": len(b_insns),
-        "truncated": bool(a_trunc or b_trunc),
+        "truncated": bool(a_trunc or b_trunc or a_full > len(a_insns) or b_full > len(b_insns)),
         "diff_rows": diff_info["diff_rows"],
         "same_rows": diff_info["same_rows"],
         "diff": diff_info,
         "checks": checks,
         "passes": matched_passes,
+        "says_how": apart,
         "detected_symptoms": list(ana["symptoms"]),
         "detected_patterns": list(ana["patterns"]),
     }
@@ -510,6 +559,7 @@ def prove_probe(
     add_tags: list[str] | None = None,
     drop_tags: list[str] | None = None,
     no_effect: bool = False,
+    expect: str = "",
 ) -> dict[str, Any]:
     """End-to-end clean-room probe authoring pipeline: validate -> compile A/B -> synthesize -> write/submit.
 
@@ -518,6 +568,9 @@ def prove_probe(
     """
     if local is True and remote:
         raise ValueError("cannot specify both --local and --remote")
+    own_expect = read_expect(expect) if expect else None      # (before anything is compiled)
+    if own_expect and no_effect:
+        raise ValueError("--no-effect sets its own expectation; leave out --expect")
     src_a_txt = _read_source_arg(source_a)
     src_b_txt = _read_source_arg(source_b) if source_b else ""
     pg_req = pgm.validate_playground_request({
@@ -566,7 +619,15 @@ def prove_probe(
         add_tags=add_tags,
         drop_tags=drop_tags,
         no_effect=no_effect,
+        expect_override=own_expect,
     )
+    if own_expect and use_local:
+        run = probem.verify_probe(doc, tcm.discover_toolchains(config_path=toolchains_config))
+        if not run.ok:
+            raise ValueError(run.error or _does_not_hold(run.checks))
+        if not run.tells_apart:
+            raise ValueError(SAME_BOTH_WAYS)
+        meta["checks"] = run.checks
 
     written_path = ""
     if out_path:
@@ -604,6 +665,12 @@ def format_prove_report(result: dict[str, Any]) -> str:
          f"Diff:      Side A = {meta['a_count']} insns, Side B = {meta['b_count']} insns ({meta['diff_rows']} differing rows)"),
         f"Expect:    {json.dumps(doc['probe']['expect'], ensure_ascii=False)}",
     ]
+    if not meta.get("says_how", True):
+        lines.append(
+            "NOTE:      The test only shows that A and B differ. It would pass for any difference, so it does not prove what "
+            "the title says.\n           Name the difference with --expect, for example "
+            "--expect '{\"a_contains\": [\"^cmov\"], \"b_contains\": [\"^j[a-z]+ \"]}'"
+        )
     if meta.get("truncated"):
         lines.append(
             f"WARNING:   Listing truncated to {meta.get('a_shown', meta['a_count'])}/{meta.get('b_shown', meta['b_count'])} "
