@@ -158,15 +158,15 @@ odl serve --profile commons --db odl.sqlite3 \
 # A mirror keeps the upstream's ids: L0496 on the mirror is L0496 upstream, whatever the export leaves out.
 # What you post on the mirror itself is numbered from L900000001 up, so it cannot pass for an upstream id.
 # For each claim it also follows the upstream's words, diff tags and probe (not its sections or tags, not
-# roadmaps, and a rule retired upstream stays: the result lists those). A rule is followed while it still
-# shares its title or its body with the mirror's copy; one rewritten in both at once is copied in new, and
-# the mirror's old copy is set aside under a local id and listed. Another library's bundle is refused: for
+# roadmaps, and a rule retired upstream stays: the result lists those). A rule is followed while the mirror's
+# copy still shares its title or its body with it, or says what the rule said before and was not edited here (an
+# upstream of 0.5.18 or newer sends a fingerprint of each earlier text). Any other row under that number is set aside under a local
+# id and listed, and the upstream's rule is copied in. Another library's bundle is refused: for
 # certain once both sides have synced with this version (exports then carry a library id), before that by
 # comparing the texts under shared ids.
 odl sync --db odl.sqlite3 --upstream https://odl.hashemlabs.com
 # A mirror made by odl 0.5.12 or older numbered the rules itself. The next sync renumbers it to the
-# upstream's ids and prints the old-to-new table (stop a server running on that file first). A rule the
-# upstream reworded since that mirror first copied it keeps its old words under a local id, and is listed. If the
+# upstream's ids and prints the old-to-new table (stop a server running on that file first). If the
 # database also holds claims or roadmaps made on it, sync first asks for --mirror (move those to the
 # local range) or --import (keep this database's own numbering; its ids are then not the upstream's).
 

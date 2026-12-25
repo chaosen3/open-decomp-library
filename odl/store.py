@@ -799,6 +799,37 @@ def is_mirror(conn: sqlite3.Connection) -> bool:
     return get_meta(conn, "sync_mode") == "mirror"
 
 
+def said_digest(title: Any, body: Any) -> str:
+    """What a rule says (its title and body) as one short value, for `earlier` in the export. Mirrors run by other
+    versions of odl compare it with the rows they hold, so how it is made must not change."""
+    said = [str(title or "").strip().lower(), str(body or title or "").replace("\r\n", "\n").strip()]
+    return hashlib.sha256(json.dumps(said).encode("utf-8")).hexdigest()[:20]
+
+
+def earlier_texts(conn: sqlite3.Connection) -> dict[str, set[str]]:
+    """What each claim said in its earlier revisions, as `said_digest` values. A mirror adds what its upstream's last
+    export told it, since its own revisions start at the text it copied first."""
+    out: dict[str, set[str]] = {}
+    for r in conn.execute(
+        "SELECT claim_id, snapshot FROM revisions WHERE claim_id IN (SELECT claim_id FROM revisions WHERE revision > 1)"
+    ).fetchall():
+        try:
+            snap = json.loads(r["snapshot"])
+        except (ValueError, TypeError):
+            continue
+        # (the revision that retires a claim holds no body)
+        if isinstance(snap, dict) and isinstance(snap.get("title"), str) and isinstance(snap.get("body"), str):
+            out.setdefault(r["claim_id"], set()).add(said_digest(snap["title"], snap["body"]))
+    if is_mirror(conn):
+        try:
+            told = json.loads(get_meta(conn, "sync_earlier", "{}"))
+        except (ValueError, TypeError):
+            told = {}
+        for cid, digests in (told.items() if isinstance(told, dict) else ()):
+            out.setdefault(cid, set()).update(str(d) for d in digests)
+    return out
+
+
 def set_aside_ids(conn: sqlite3.Connection, table: str) -> set[str]:
     """The claims (or roadmaps) of this mirror that a sync moved from an upstream number to a local id."""
     try:
@@ -2858,6 +2889,7 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
     # rows a sync set aside are stale copies or another library's rows: not this library's to pass on
     aside = set_aside_ids(conn, "claims") if is_mirror(conn) else set()
     aside_rms = set_aside_ids(conn, "roadmaps") if is_mirror(conn) else set()
+    earlier = earlier_texts(conn)
     claims_out = []
     for r in conn.execute(
         "SELECT * FROM claims WHERE status NOT IN ('retired','superseded') ORDER BY seq ASC"
@@ -2882,6 +2914,9 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
             "probe": c["probe"],
             "machine_checks": c["machine_checks"],
             "updated_at": c["updated_at"],
+            # What this claim said before (`said_digest`): a mirror that still holds one of these texts under this id
+            # knows by it that its row is this claim, however much of it was rewritten.
+            "earlier": sorted(earlier.get(c["id"], set()) - {said_digest(c["title"], c["body"])}),
         })
 
     rms_out = []

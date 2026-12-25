@@ -185,6 +185,15 @@ def _bundle_targets(rm: dict[str, Any]) -> frozenset[str]:
     return frozenset(out)
 
 
+_SAID_RE = re.compile(r"[0-9a-f]{20}")
+
+
+def _earlier(c: dict[str, Any]) -> frozenset[str]:
+    """What a claim of a bundle said before (`store.said_digest` values); nothing in an export of odl 0.5.17 or older."""
+    raw = c.get("earlier")
+    return frozenset(d for d in raw if isinstance(d, str) and _SAID_RE.fullmatch(d)) if isinstance(raw, list) else frozenset()
+
+
 def _differs(a: tuple[Any, Any], b: tuple[Any, Any]) -> bool:
     """Two rows that agree in neither half of what they say (title and body; for a roadmap, title and targets)."""
     return a[0] != b[0] and a[1] != b[1]
@@ -197,6 +206,7 @@ def _assign(
     same: set[str] | None = None,
     strict: bool = False,
     confirmed: set[str] | None = None,
+    earlier: dict[str, frozenset[str]] | None = None,
 ) -> tuple[dict[str, str], set[str], list[str]]:
     """Which upstream id each held row belongs under. Returns (row id -> upstream id, the upstream ids given out,
     the rows refused their number because the bundle has another rule under it).
@@ -207,7 +217,9 @@ def _assign(
     the bundle says exactly what it said when this mirror was last brought in line (the difference was made here).
     `confirmed`: on a mirror, the ids the last synced bundle had; empty (or None) where nothing vouches for the
     numbers: a database only now becoming a mirror, a copy of a library's file, an overruled refusal, an upstream
-    whose numbering changed.
+    whose numbering changed. `earlier`: per upstream id, what the claim said before (`store.said_digest`), to compare
+    with the `said` of a row. `edited`: the last change of the row was made here. `covered`: the row is a copy that a
+    sync had set aside and then folded, and this is the row it was folded onto.
 
     The rule that keeps rows from being written over: a row is taken for a row of the bundle only if both say the
     same thing, in whole or in a half nobody else has. Numbers alone are never trusted.
@@ -217,6 +229,12 @@ def _assign(
        stands for an upstream number moves with it and stays retired). A row retired here, or folded onto another
        rule here, that stands for no upstream number (`dead` or `folded`, no `claim`) is not moved: the bundle's
        rule is copied in beside it.
+       What a claim said before is as good a proof as what it says now, since both halves have to agree: a row that
+       says what the claim under its own number once said is an older copy of that claim. On a mirror this comes
+       before the look at other numbers (two rules upstream may have swapped texts); elsewhere after it, and there a
+       row that sync or seeding wrote also finds the one claim that once said the same under another number, since
+       the numbers of such a database prove nothing. A row that was edited here is not placed in this way, also where
+       the edit left its title and body alone: following would put the upstream's text over it.
     2. Otherwise a row keeps the id it stands for if the bundle's row under that id is in `same`, or shares its
        title or its body (a half that no other row has on either side: the upstream amended the rest). The half
        counts only for a row whose id is `confirmed` (a row left under a number the last bundle did not have is no
@@ -224,9 +242,11 @@ def _assign(
        rows of several libraries), and where step 1 has shown that the upstream renumbered, the body alone counts.
        If the bundle does not have the number at all, the row keeps it, unless `strict`.
     Everything else is refused: the bundle has another rule under the number, or a rule rewritten in both halves at
-    once, and nothing here can tell the two apart. A refused row is given no other number: it ends up with a local
+    once whose earlier texts the bundle does not give (or that was changed here), and nothing here can tell the two
+    apart. A refused row is given no other number: it ends up with a local
     id, with its text and everything that points at it, and the bundle's row is copied in under the number."""
     confirmed = confirmed or set()
+    earlier = earlier or {}
     by_id = {r["id"]: r for r in rows}
     at = dict(bundle_keys)
     b: dict[Any, list[str]] = {}
@@ -241,6 +261,16 @@ def _assign(
         if c and c not in used and at.get(c) == r["key"]:
             want[r["id"]] = c
             used.add(c)
+
+    def keep_older_copies() -> None:
+        for r in rows:
+            c = r["claim"]
+            if c and r["id"] not in want and c not in used and not r.get("edited") and r.get("said") in earlier.get(c, ()):
+                want[r["id"]] = c
+                used.add(c)
+
+    if marked:
+        keep_older_copies()
     h: dict[Any, list[str]] = {}
     for r in rows:
         if r["id"] in want:
@@ -251,17 +281,39 @@ def _assign(
             # becoming a mirror a live copy with the same words may take the id; else the upstream's rule is copied in.)
             continue
         h.setdefault(r["key"], []).append(r["id"])
+    # On a mirror a text that two rows have places neither. A copy that a sync folded still counts as one of them, or
+    # the next sync of the same bundle would find a single row and move it; it does not stand in the way of the row it
+    # was folded onto.
+    covered: dict[Any, set[str]] = {}
+    for r in rows:
+        if marked and r.get("covered") and not r["claim"]:
+            covered.setdefault(r["key"], set()).add(r["covered"])
     for k, sids in b.items():
         if len(sids) != 1 or sids[0] in used:
             continue
         sid, cands = sids[0], h.get(k, [])
         if marked:
-            pick = cands[0] if len(cands) == 1 else None
+            pick = cands[0] if len(cands) == 1 and covered.get(k, set()) <= {cands[0]} else None
         else:
             pick = next((i for i in cands if by_id[i]["wrote"] != "own"), cands[0] if cands else None)
         if pick is not None:
             want[pick] = sid
             used.add(sid)
+    if not marked:
+        keep_older_copies()
+        once: dict[str, list[str]] = {}      # an earlier text -> the claims that said it
+        for sid, digests in earlier.items():
+            for d in digests:
+                once.setdefault(d, []).append(sid)
+        for r in rows:
+            sids = once.get(r.get("said"), [])
+            if (
+                r["id"] in want or r["wrote"] == "own" or r.get("edited") or len(sids) != 1 or sids[0] in used
+                or r["key"] in b or (not r["claim"] and (r.get("dead") or r.get("folded")))
+            ):
+                continue
+            want[r["id"]] = sids[0]
+            used.add(sids[0])
 
     # How often each half occurs: in the bundle, and among the rows here that stand for an upstream number.
     n_b: tuple[dict[Any, int], dict[Any, int]] = ({}, {})
@@ -314,6 +366,7 @@ def _mirror_plan(
     confirmed_rms: set[str] | None = None,
     copy: bool = False,
     strict: bool = False,
+    earlier: dict[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     """Where every held claim and roadmap belongs once this database mirrors the bundle. Reads only.
 
@@ -343,12 +396,21 @@ def _mirror_plan(
             untrusted_labels.append(f"{row['id']} ({r['label']})")
         else:
             label_of.setdefault(row["id"], sid)
-    folded = {r[0] for r in conn.execute("SELECT claim_id FROM claim_duplicates").fetchall()}
+    folded = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT claim_id, canonical_id, harness FROM claim_duplicates").fetchall()}
+    # Who changed each row last. In a copy of the upstream's own file the revisions it came with are the upstream's.
+    came_with = int(store.get_meta(conn, "sync_copied_revisions", "0") or 0)
+    last_edit = {
+        r[0]: r[1] for r in conn.execute("SELECT claim_id, harness FROM revisions WHERE id > ? ORDER BY revision", (came_with,)).fetchall()
+    }
     for c in claims:
         c["wrote"] = _wrote(c["harness"])
         c["dead"] = c["status"] in ("retired", "superseded")
         c["folded"] = c["id"] in folded      # marked here as a duplicate of another rule
+        c["covered"] = folded[c["id"]][0] if c["folded"] and folded[c["id"]][1] == store.SYNC_HARNESS else None
+        # (a rule retired here keeps its number and stays retired)
+        c["edited"] = not copy and not c["dead"] and c["id"] in last_edit and _wrote(last_edit[c["id"]]) == "own"
         c["key"] = (_key(c["title"]), _body(c["body"]))
+        c["said"] = store.said_digest(c["title"], c["body"])
         c["claim"] = (c["id"] if c["seq"] < base else None) if (marked or copy) else label_of.get(c["id"])
     want, used, refused = _assign(
         claims, [(sid, (_key(c.get("title")), _body(c.get("body"), c.get("title")))) for sid, c in u_claims], marked, same if marked else None, strict,
@@ -356,6 +418,7 @@ def _mirror_plan(
         # may have been filled from a mirror that numbered the rules itself), and a copy of the upstream's file holds
         # rows made on it under upstream numbers: there only exact text counts.
         confirmed if marked else set(),
+        earlier,
     )
 
     def placeable(c: dict[str, Any]) -> bool:      # rows the weaker evidence below may still place: never on a mirror
@@ -508,6 +571,42 @@ def _followed(c: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fold_older_copies(
+    conn: sqlite3.Connection,
+    actor: store.Actor,
+    aside: set[str],
+    u_claims: list[tuple[str, dict[str, Any]]],
+    earlier: dict[str, frozenset[str]],
+) -> list[str]:
+    """Rows a sync set aside that turn out to be older copies: each says what one rule of the bundle, and no other, said
+    before or says now, sync or seeding wrote it, and nobody has edited it here. They are folded onto that rule: readable under
+    their local id, with what points at them, and out of the way of a search. Returns `<local id> (= <upstream id>)`."""
+    if not earlier:
+        return []      # an export of odl 0.5.17 or older
+    of: dict[str, set[str]] = {}
+    for sid, c in u_claims:
+        for d in earlier.get(sid, frozenset()) | {store.said_digest(c.get("title"), _body(c.get("body"), c.get("title")))}:
+            of.setdefault(d, set()).add(sid)
+    out: list[str] = []
+    for i in sorted(aside, key=_num):
+        row = conn.execute(
+            "SELECT title, body FROM claims WHERE id = ? AND status NOT IN ('retired', 'superseded') "
+            "AND id NOT IN (SELECT claim_id FROM claim_duplicates)", (i,)
+        ).fetchone()
+        sids = of.get(store.said_digest(row["title"], row["body"]), set()) if row is not None else set()
+        if len(sids) != 1 or any(
+            _wrote(r["harness"]) == "own" for r in conn.execute("SELECT harness FROM revisions WHERE claim_id = ?", (i,)).fetchall()
+        ):
+            continue
+        sid = next(iter(sids))
+        try:
+            store.mark_duplicate(conn, actor, {"id": i, "duplicate_of": sid, "note": f"odl sync: an older copy of {sid}"})
+        except store.StoreError:
+            continue      # that rule is retired here, or folded onto this very row: the owner's choice stands
+        out.append(f"{i} (= {sid})")
+    return out
+
+
 def sync_from_upstream(
     conn: sqlite3.Connection,
     profile: profm.ProjectProfile,
@@ -561,6 +660,7 @@ def sync_from_upstream(
     else:
         u_claims, c_bad = _usable_rows(b_claims, _server_claim_id)
         u_rms, rm_bad = _usable_rows(b_rms, _server_roadmap_id)
+    earlier = {sid: e for sid, c in u_claims if (e := _earlier(c))}
     lib = str(bundle.get("library_id") or "").strip()
 
     # ---- Decide how this database is kept, before anything is written.
@@ -635,7 +735,7 @@ def sync_from_upstream(
             conn, u_claims, u_rms, marked, same=same,
             confirmed=set() if renumbered_upstream["claims"] else inline["claims"],
             confirmed_rms=set() if renumbered_upstream["roadmaps"] else inline["roadmaps"],
-            copy=copy, strict=(stored == "import"),
+            copy=copy, strict=(stored == "import"), earlier=earlier,
         )
         pc, pr = plan["claims"], plan["roadmaps"]
         if not marked and mode != "mirror":
@@ -666,7 +766,8 @@ def sync_from_upstream(
             # No proof that it is the same library: count the ids under which both hold something else in both halves.
             # Rows the plan refused their number for that reason count too (the plan moves them to local ids).
             # A row changed here (the bundle says under its id what it said at the last sync) is no evidence, and
-            # neither is a refused row that still shares a half with the bundle's row (refused for another reason).
+            # neither is a refused row that still shares a half with the bundle's row (refused for another reason),
+            # or a row that says what the bundle's rule under its id once said.
             b_key = {sid: (_key(c.get("title")), _body(c.get("body"), c.get("title"))) for sid, c in u_claims}
             held_now = {r["id"]: r for r in pc["after"].values()}
             # (a rule seeded here that the bundle now holds under a number is not an id the two sides share yet)
@@ -674,7 +775,12 @@ def sync_from_upstream(
             differ = [
                 sid for sid, c in shared
                 if sid not in same and _differs(pc["after"][sid]["key"], b_key[sid])
-            ] + [i for i in pc["refused"] if _differs(held_now[i]["key"], b_key[held_now[i]["claim"]])]
+                and pc["after"][sid]["said"] not in earlier.get(sid, ())
+            ] + [
+                i for i in pc["refused"]
+                if _differs(held_now[i]["key"], b_key[held_now[i]["claim"]])
+                and held_now[i]["said"] not in earlier.get(held_now[i]["claim"], ())
+            ]
             n_differ, n_all = len(differ), len(shared) + len(pc["refused"])
             # (rows an earlier sync already set aside under local ids are not the upstream's any more)
             held = [r for r in pc["after"].values() if (r["claim"] or r["wrote"] == "sync") and _num(r["id"]) < store.LOCAL_ID_BASE]
@@ -710,10 +816,10 @@ def sync_from_upstream(
             raise ValueError(refusal)
         if refusal:
             # Overruled: nothing shows that the bundle is this mirror's library, so a row keeps its number only if it
-            # says exactly what the bundle says under it.
+            # says exactly what the bundle says under it, or what that rule said before.
             plan = _mirror_plan(
                 conn, u_claims, u_rms, marked, same=set(), confirmed=set(), confirmed_rms=set(), copy=copy,
-                strict=(stored == "import"),
+                strict=(stored == "import"), earlier=earlier,
             )
             pc, pr = plan["claims"], plan["roadmaps"]
 
@@ -745,6 +851,8 @@ def sync_from_upstream(
         renumbered = store.renumber_ids(conn, actor, pc["map"], pr["map"])
         if not marked:
             store.set_meta(conn, "sync_mode", "mirror")
+            if copy:
+                store.set_meta(conn, "sync_copied_revisions", str(conn.execute("SELECT COALESCE(MAX(id), 0) FROM revisions").fetchone()[0]))
         else:
             if pc["moved_up"] or pr["moved_up"]:
                 warnings.append(
@@ -770,8 +878,8 @@ def sync_from_upstream(
         if orphans:
             warnings.append(
                 f"{len(orphans)} row(s) could not be kept under an upstream id. Either the export has another rule under "
-                "their number (or the same rule rewritten in title and body at once, which cannot be told from another "
-                "rule), or they were written by sync or seeding and the export has nothing that says the same. They "
+                "their number (or the same rule rewritten in title and body at once, where the export does not show that "
+                "it once said what the row here says), or they were written by sync or seeding and the export has nothing that says the same. They "
                 "now have local ids and were not changed; what the export has under those numbers was copied in. If "
                 f"one is a stale copy of a rule the export now holds under its number, retire it here: {_some(orphans)}"
             )
@@ -894,6 +1002,12 @@ def sync_from_upstream(
                     elif holder is None or holder["claim_id"] != sid:
                         lbl_bad.append(f"{team}:{label} (on {holder['claim_id']})" if holder is not None else f"{team}:{label}")
         store.set_meta(conn, "sync_seen", json.dumps(seen_now, sort_keys=True))
+        copies = _fold_older_copies(conn, actor, aside_now, u_claims, earlier)
+        if copies:
+            warnings.append(
+                f"{len(copies)} row(s) that a sync had set aside under local ids are older copies of rules held here, which "
+                f"nobody changed here; they were folded onto those rules: {_some(copies)}"
+            )
         # Rows set aside: no later sync gives them an upstream number again by a label or a title.
         if aside_now != was_aside:
             store.set_meta(conn, "sync_set_aside", json.dumps(sorted(aside_now)))
@@ -911,6 +1025,7 @@ def sync_from_upstream(
         # record stays, so the mirror goes on exporting those rows and following them.
         silent = []
         if u_claims or not marked:
+            store.set_meta(conn, "sync_earlier", json.dumps({sid: sorted(e) for sid, e in sorted(earlier.items())}))
             store.set_meta(conn, "sync_inline_claims", json.dumps(sorted(sid for sid, _c in u_claims)))
             store.set_meta(conn, "sync_seen_epoch_claims", epoch)
         elif inline["claims"]:
@@ -1020,12 +1135,12 @@ def sync_from_upstream(
             )
         # Rules retired here, or folded onto another rule here, under local ids that say exactly what a rule this sync
         # copied in says: the owner put the rule away, and it is back, active, as the upstream's. Said once, at the
-        # sync that copies it in.
+        # sync that copies it in. (Not a copy that a sync folded.)
         back = [
             f"{r['id']} (= {by_text[k]})"
             for r in conn.execute(
-                "SELECT id, title, body FROM claims WHERE seq > ? AND (status = 'retired' OR id IN (SELECT claim_id FROM claim_duplicates)) "
-                "ORDER BY seq", (store.LOCAL_ID_BASE,)
+                "SELECT id, title, body FROM claims WHERE seq > ? AND (status = 'retired' OR id IN (SELECT claim_id FROM claim_duplicates "
+                "WHERE harness != ?)) ORDER BY seq", (store.LOCAL_ID_BASE, store.SYNC_HARNESS)
             ).fetchall()
             if (k := (_key(r["title"]), _body(r["body"]))) in by_text and by_text[k] in copied_in and r["id"] not in pc["seed_retired_rows"]
         ]
@@ -1042,6 +1157,7 @@ def sync_from_upstream(
             "labels_not_copied": lbl_bad, "labels_moved": lbl_moved, "placed_by_seed_label": list(pc["by_seed"]),
             "same_text_under_local_id": twins, "retired_here_same_text_copied_in": back,
             "seeded_and_retired_here": list(pc["seed_retired"]), "retired_here_active_upstream": revived,
+            "older_copies_folded": copies,
             "roadmaps_retitled": rm_differ, "labels_removed": list(plan["untrusted_labels"]),
         }
     elif eff == "import":

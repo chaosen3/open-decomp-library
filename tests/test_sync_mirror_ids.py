@@ -3113,7 +3113,7 @@ class SyncMirrorIdTests(unittest.TestCase):
         self.assertEqual(sorted(res["lists"]), sorted([
             "set_aside", "updated", "retitled", "retagged", "claims_not_in_export", "roadmaps_not_in_export", "labels_not_copied",
             "labels_moved", "placed_by_seed_label", "same_text_under_local_id", "retired_here_same_text_copied_in", "seeded_and_retired_here",
-            "retired_here_active_upstream", "roadmaps_retitled", "labels_removed",
+            "retired_here_active_upstream", "roadmaps_retitled", "labels_removed", "older_copies_folded",
         ]))
 
     def test_rules_retired_here_whose_number_holds_an_active_rule_now_are_listed(self):

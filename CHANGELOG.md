@@ -2,6 +2,24 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.18] — 2026-12-25
+
+`odl sync` follows a rule however much of it was rewritten. **Both sides need this version:** the library that is copied has to send the new field, and the mirror has to read it. With an older one on either side everything works as in 0.5.17.
+
+### Mirrors (`odl sync`)
+- **The export says what each rule said before.** `/export/bundle.json` has a new field per rule, `earlier`: a fingerprint of the title and body of each earlier revision. A mirror whose row says exactly what the rule under that number once said knows that its row is an older copy, and brings it up to date in place.
+- Until now a rule rewritten in title and body at once could not be told from another rule that had taken its number. The old text stayed on the mirror as an active rule under a local id, beside the new one. After the corrections of 25 December that was the case for 116 rules on one real mirror; the same sync now leaves none.
+- **Copies that an earlier version set aside are folded onto their rule** at the next sync, and the result lists them (`older_copies_folded`). This is done only if the text of the copy belongs to exactly one rule, sync or seeding wrote the row, and nobody has edited it on the mirror. A folded copy can still be read under its local id, with what points at it.
+- A mirror made by odl 0.5.12 or older keeps the rules that were reworded since when it is converted; they used to be set aside.
+- Two rules that swapped their texts upstream keep their numbers on a mirror, with what points at them.
+- A rule that was changed on the mirror itself, be it only its fix, is still not written over in such a case: it is set aside, and the upstream's text is copied in.
+- A mirror passes the earlier texts on, so a mirror of a mirror follows too.
+
+### Known limits
+- A rule that the upstream retires or folds still stays active on a mirror; the result lists it (`claims_not_in_export`).
+- A mirror that 0.5.17 or older made from a copy of the library's own database file cannot tell the library's edits from those made on the mirror. Rules rewritten in title and body at once are still set aside there; a copy converted by this version follows them. What was edited in such a copy before its first sync counts as the library's own edit: the sync names the rule if it changes it, and the edit stays in the rule's revisions.
+- `--import` still copies a rule that was rewritten in title and body at once as a new claim, and lists it.
+
 ## [0.5.17] — 2026-12-25
 
 Tests that prove what a rule says. **Upgrade the server and its checker workers together:** a worker of 0.5.16 passes a rule without looking at its length conditions.
