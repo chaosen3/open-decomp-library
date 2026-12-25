@@ -7,7 +7,10 @@ Includes:
 """
 from __future__ import annotations
 
+import bisect
+import hashlib
 import json
+import secrets
 import pathlib
 import re
 import sqlite3
@@ -71,7 +74,7 @@ def seed_synthetic_probes(
             "team": "seed",
             "labels": [lbl],
             "probe": pr,
-        })
+        }, from_seed=True)
         imported += 1
     return {"imported": imported, "skipped": skipped, "total": len(files)}
 
@@ -106,6 +109,401 @@ def seed_roadmaps(
     return {"imported": imported, "skipped": skipped, "total": len(items)}
 
 
+_TEAM_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+class SyncModeNeeded(ValueError):
+    """`odl sync` met a database that holds rows of its own and has not been told how to keep it."""
+
+
+def _server_claim_id(raw: Any) -> str | None:
+    m = store.ID_RE.match(str(raw or "").strip())
+    if not m or not (0 < int(m.group(1)) < store.LOCAL_ID_BASE):
+        return None
+    return f"L{int(m.group(1)):04d}"
+
+
+def _server_roadmap_id(raw: Any) -> str | None:
+    m = store.ROADMAP_ID_RE.match(str(raw or "").strip())
+    if not m or not (0 < int(m.group(1)) < store.LOCAL_ID_BASE):
+        return None
+    return f"RM{int(m.group(1)):03d}"
+
+
+def _key(text: Any) -> str:
+    return str(text or "").strip().lower()
+
+
+def _body(text: Any, title: Any = "") -> str:
+    return str(text or title or "").replace("\r\n", "\n").strip()
+
+
+def _num(an_id: str) -> int:
+    return int(re.sub(r"\D", "", an_id) or 0)
+
+
+def _some(ids: list[str], n: int = 20) -> str:
+    ids = list(ids)
+    return ", ".join(ids[:n]) + (f" and {len(ids) - n} more" if len(ids) > n else "")
+
+
+def _usable_rows(rows: list[dict[str, Any]], norm) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+    """The rows of a bundle a mirror can keep: (upstream id, row), the first row of each id. The count of the rest
+    (no id, not an id of this kind, an id from a mirror's local range, or an id seen before in the bundle)."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    bad = 0
+    for r in rows:
+        sid = norm(r.get("id"))
+        if sid is None or sid in seen:
+            bad += 1
+            continue
+        seen.add(sid)
+        out.append((sid, r))
+    return out, bad
+
+
+def _wrote(harness: Any) -> str:
+    """Who made a row, from the harness recorded on it: `odl sync`, seeding from the repository's files, or someone here.
+    The server refuses these harness names from a request (`store.RESERVED_HARNESSES`)."""
+    h = str(harness or "")
+    return "sync" if h == store.SYNC_HARNESS else ("seed" if h in store.SEED_HARNESSES else "own")
+
+
+def _bundle_targets(rm: dict[str, Any]) -> frozenset[str]:
+    out = set()
+    for t in rm.get("targets") or []:
+        raw = t if isinstance(t, str) else (t.get("target") or t.get("address")) if isinstance(t, dict) else None
+        try:
+            out.add(store.norm_target(raw))
+        except store.StoreError:
+            pass
+    return frozenset(out)
+
+
+def _differs(a: tuple[Any, Any], b: tuple[Any, Any]) -> bool:
+    """Two rows that agree in neither half of what they say (title and body; for a roadmap, title and targets)."""
+    return a[0] != b[0] and a[1] != b[1]
+
+
+def _assign(
+    rows: list[dict[str, Any]],
+    bundle_keys: list[tuple[str, Any]],
+    marked: bool,
+    same: set[str] | None = None,
+    strict: bool = False,
+    confirmed: set[str] | None = None,
+) -> tuple[dict[str, str], set[str], list[str]]:
+    """Which upstream id each held row belongs under. Returns (row id -> upstream id, the upstream ids given out,
+    the rows refused their number because the bundle has another rule under it).
+
+    `rows` carry `id`, `wrote`, `key` (what the row says: two halves, title and body; for a roadmap title and
+    targets) and `claim` (the upstream id the row already stands for: its own id on a mirror, its
+    `upstream:up-<id>` label where an older sync numbered the rows itself, else None). `same`: the ids under which
+    the bundle says exactly what it said when this mirror was last brought in line (the difference was made here).
+    `confirmed`: on a mirror, the ids the last synced bundle had; empty (or None) where nothing vouches for the
+    numbers: a database only now becoming a mirror, a copy of a library's file, an overruled refusal, an upstream
+    whose numbering changed.
+
+    The rule that keeps rows from being written over: a row is taken for a row of the bundle only if both say the
+    same thing, in whole or in a half nobody else has. Numbers alone are never trusted.
+    1. A row that says exactly what the bundle says under the row's own number keeps it. Any other row that says
+       exactly what one row of the bundle says goes under that row's id, whoever holds the number now. This follows
+       an upstream that was renumbered and a rule that was retired and posted again (a row retired here that
+       stands for an upstream number moves with it and stays retired). A row retired here, or folded onto another
+       rule here, that stands for no upstream number (`dead` or `folded`, no `claim`) is not moved: the bundle's
+       rule is copied in beside it.
+    2. Otherwise a row keeps the id it stands for if the bundle's row under that id is in `same`, or shares its
+       title or its body (a half that no other row has on either side: the upstream amended the rest). The half
+       counts only for a row whose id is `confirmed` (a row left under a number the last bundle did not have is no
+       longer known to be the upstream's), never in a `strict` database (one that kept its own numbering may hold
+       rows of several libraries), and where step 1 has shown that the upstream renumbered, the body alone counts.
+       If the bundle does not have the number at all, the row keeps it, unless `strict`.
+    Everything else is refused: the bundle has another rule under the number, or a rule rewritten in both halves at
+    once, and nothing here can tell the two apart. A refused row is given no other number: it ends up with a local
+    id, with its text and everything that points at it, and the bundle's row is copied in under the number."""
+    confirmed = confirmed or set()
+    by_id = {r["id"]: r for r in rows}
+    at = dict(bundle_keys)
+    b: dict[Any, list[str]] = {}
+    for sid, k in bundle_keys:
+        b.setdefault(k, []).append(sid)
+    want: dict[str, str] = {}
+    used: set[str] = set()
+    # A row that says exactly what the bundle says under the row's own number keeps it, also where the bundle says
+    # the same under other numbers as well (an upstream that holds one rule twice).
+    for r in rows:
+        c = r["claim"]
+        if c and c not in used and at.get(c) == r["key"]:
+            want[r["id"]] = c
+            used.add(c)
+    h: dict[Any, list[str]] = {}
+    for r in rows:
+        if r["id"] in want:
+            continue
+        if not r["claim"] and (r.get("dead") or r.get("folded") or (marked and r["wrote"] == "own")):
+            # Rows made on a mirror keep their local ids. A row retired here, or folded onto another rule here, that
+            # stands for no upstream number never takes one, on a mirror or on a database becoming one. (On a database
+            # becoming a mirror a live copy with the same words may take the id; else the upstream's rule is copied in.)
+            continue
+        h.setdefault(r["key"], []).append(r["id"])
+    for k, sids in b.items():
+        if len(sids) != 1 or sids[0] in used:
+            continue
+        sid, cands = sids[0], h.get(k, [])
+        if marked:
+            pick = cands[0] if len(cands) == 1 else None
+        else:
+            pick = next((i for i in cands if by_id[i]["wrote"] != "own"), cands[0] if cands else None)
+        if pick is not None:
+            want[pick] = sid
+            used.add(sid)
+
+    # How often each half occurs: in the bundle, and among the rows here that stand for an upstream number.
+    n_b: tuple[dict[Any, int], dict[Any, int]] = ({}, {})
+    n_h: tuple[dict[Any, int], dict[Any, int]] = ({}, {})
+    for _sid, k in bundle_keys:
+        for i in (0, 1):
+            n_b[i][k[i]] = n_b[i].get(k[i], 0) + 1
+    for r in rows:
+        # (a row left under a number that neither this bundle nor the last one has is not counted: a rule retired
+        # upstream must not stop the rule that took over its title from being recognised)
+        if r["claim"] and (r["claim"] in at or r["claim"] in confirmed):
+            for i in (0, 1):
+                n_h[i][r["key"][i]] = n_h[i].get(r["key"][i], 0) + 1
+
+    # Step 1 moved a row from one upstream number to another: the upstream was renumbered (or posted a rule again).
+    # A title under a row's old number may then belong to the rule that took the number, so only the body counts.
+    moved = any(by_id[i]["claim"] and by_id[i]["claim"] != sid for i, sid in want.items())
+    halves = (1,) if moved else (0, 1)
+
+    def same_rule(k: tuple[Any, Any], other: tuple[Any, Any]) -> bool:
+        return any(k[i] and k[i] == other[i] and n_b[i].get(k[i]) == 1 and n_h[i].get(k[i]) == 1 for i in halves)
+
+    refused: list[str] = []
+    for r in rows:
+        c = r["claim"]
+        if r["id"] in want or not c:
+            continue
+        if c not in at:
+            if not strict and c not in used:
+                want[r["id"]] = c
+                used.add(c)
+            continue
+        half_ok = not strict and c in confirmed
+        if c not in used and ((same is not None and c in same) or (half_ok and same_rule(r["key"], at[c]))):
+            want[r["id"]] = c
+            used.add(c)
+        else:
+            refused.append(r["id"])
+    return want, used, refused
+
+
+def _mirror_plan(
+    conn: sqlite3.Connection,
+    u_claims: list[tuple[str, dict[str, Any]]],
+    u_rms: list[tuple[str, dict[str, Any]]],
+    marked: bool,
+    *,
+    same: set[str] | None = None,
+    confirmed: set[str] | None = None,
+    confirmed_rms: set[str] | None = None,
+    copy: bool = False,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Where every held claim and roadmap belongs once this database mirrors the bundle. Reads only.
+
+    A claim is placed by `_assign` alone: by what it says, never by a title. The one other proof is the seed label
+    a row seeded here shares with a row of the bundle (the same packaged rule). In a database only now becoming a
+    mirror only exact text counts: nothing in it says whose numbers the labels of an older sync are. Rows that
+    sync or seeding wrote and that nothing places are `orphans`: they get local ids. Rows made here are the owner's
+    (`own`): on a database not yet kept as a mirror they need the owner's word (`--mirror`); on a mirror they
+    already have local ids and are never touched. `copy`: the database is a copy of the upstream's own file, so its
+    ids are the upstream's."""
+    base = store.LOCAL_ID_BASE
+    claims = [dict(r) for r in conn.execute("SELECT id, seq, title, body, harness, status FROM claims ORDER BY seq").fetchall()]
+    by_id = {c["id"]: c for c in claims}
+    label_of: dict[str, str] = {}
+    untrusted_labels: list[str] = []
+    for r in conn.execute("SELECT claim_id, label FROM claim_labels WHERE team = ? ORDER BY created_at, label", (store.UPSTREAM_TEAM,)).fetchall():
+        lbl = str(r["label"]).lower()
+        sid = _server_claim_id(lbl[3:]) if lbl.startswith("up-") else None
+        row = by_id.get(r["claim_id"])
+        if not sid or row is None:
+            continue
+        if marked:
+            # On a mirror sync itself writes one label per upstream row, naming the row's own id. Any other is dropped.
+            if sid != row["id"] or row["seq"] >= base:
+                untrusted_labels.append(f"{row['id']} ({r['label']})")
+        elif _wrote(row["harness"]) != "sync":
+            untrusted_labels.append(f"{row['id']} ({r['label']})")
+        else:
+            label_of.setdefault(row["id"], sid)
+    folded = {r[0] for r in conn.execute("SELECT claim_id FROM claim_duplicates").fetchall()}
+    for c in claims:
+        c["wrote"] = _wrote(c["harness"])
+        c["dead"] = c["status"] in ("retired", "superseded")
+        c["folded"] = c["id"] in folded      # marked here as a duplicate of another rule
+        c["key"] = (_key(c["title"]), _body(c["body"]))
+        c["claim"] = (c["id"] if c["seq"] < base else None) if (marked or copy) else label_of.get(c["id"])
+    want, used, refused = _assign(
+        claims, [(sid, (_key(c.get("title")), _body(c.get("body"), c.get("title")))) for sid, c in u_claims], marked, same if marked else None, strict,
+        # A database only now becoming a mirror cannot know that the numbers its rows stand for are the bundle's (it
+        # may have been filled from a mirror that numbered the rules itself), and a copy of the upstream's file holds
+        # rows made on it under upstream numbers: there only exact text counts.
+        confirmed if marked else set(),
+    )
+
+    def placeable(c: dict[str, Any]) -> bool:      # rows the weaker evidence below may still place: never on a mirror
+        return not marked and c["id"] not in want and c["wrote"] != "own"
+
+    # Rows of a bundle with another system's numbering (`src-` labels) are no upstream's rows.
+    src_rows = {r["claim_id"] for r in conn.execute("SELECT claim_id FROM claim_labels WHERE team = ? AND label LIKE 'src-%'", (store.UPSTREAM_TEAM,)).fetchall()}
+
+    set_aside = store.set_aside_ids(conn, "claims")
+
+    def seed_placeable(c: dict[str, Any]) -> bool:
+        """A seed label names one packaged rule, so it also places a rule seeded on a mirror when the upstream comes to
+        export it; but never a row an earlier sync set aside (it held an upstream number once and lost it)."""
+        if c["dead"] or c["folded"]:
+            return False      # a retired or folded row does not take the upstream's text; the upstream's rule is copied in instead
+        if not marked:
+            return placeable(c)
+        return c["id"] not in want and c["seq"] >= base and c["id"] not in set_aside
+
+    seed = {str(r["label"]): r["claim_id"] for r in conn.execute("SELECT claim_id, label FROM claim_labels WHERE team = 'seed'").fetchall()}
+    by_seed: list[str] = []
+    seed_retired: list[str] = []      # upstream ids of rules seeded and retired here: they are copied in, active
+    seed_retired_rows: set[str] = set()      # the rows here that stand for them
+    for sid, c in u_claims:        # by the seed label, over the whole bundle
+        if sid in used:
+            continue
+        for lb in c.get("labels") or []:
+            cand = seed.get(str(lb.get("label"))) if isinstance(lb, dict) and lb.get("team") == "seed" else None
+            if cand is None or cand not in by_id or by_id[cand]["wrote"] != "seed":
+                continue
+            if seed_placeable(by_id[cand]):
+                want[cand] = sid
+                used.add(sid)
+                by_seed.append(cand)
+                break
+            if (by_id[cand]["dead"] or by_id[cand]["folded"]) and cand not in want:
+                seed_retired_rows.add(cand)
+                if sid not in seed_retired:
+                    seed_retired.append(sid)
+    # No claim is placed by its title: an upstream may give a rule's old title to another rule, and the row would then
+    # be amended into that other rule. A row that says something else than every row of the bundle gets a local id.
+
+    roadmaps = [dict(r) for r in conn.execute("SELECT id, seq, title, harness FROM roadmaps ORDER BY seq").fetchall()]
+    rm_by_id = {r["id"]: r for r in roadmaps}
+    for r in roadmaps:
+        r["wrote"] = _wrote(r["harness"])
+        r["targets"] = frozenset(t[0] for t in conn.execute("SELECT target_ref FROM roadmap_targets WHERE roadmap_id = ?", (r["id"],)).fetchall())
+        r["key"] = (_key(r["title"]), r["targets"])
+        r["claim"] = r["id"] if ((marked or copy) and r["seq"] < base) else None
+    # Roadmaps are copied once and not updated. A roadmap that shares neither title nor targets with the bundle's
+    # roadmap under its number is another roadmap: it gives up the number and the bundle's is copied in.
+    rm_want, rm_used, _rm_refused = _assign(
+        roadmaps, [(sid, (_key(rm.get("title")), _bundle_targets(rm))) for sid, rm in u_rms], marked, None, strict,
+        confirmed_rms if marked else set(),
+    )
+
+    def rm_placeable(r: dict[str, Any]) -> bool:     # as for claims: only rows that stand for no number, never on a mirror
+        return not marked and r["id"] not in rm_want and r["wrote"] != "own" and not r["claim"] and not strict
+
+    rm_titles: dict[str, list[str]] = {}
+    for r in roadmaps:
+        rm_titles.setdefault(r["key"][0], []).append(r["id"])
+    for sid, rm in u_rms:          # the same title on a row sync or seeding wrote (its targets changed since)
+        cands = rm_titles.get(_key(rm.get("title")), [])
+        if sid not in rm_used and len(cands) == 1 and rm_placeable(rm_by_id[cands[0]]):
+            rm_want[cands[0]] = sid
+            rm_used.add(sid)
+    for sid, rm in u_rms:          # renamed upstream since: a row sync or seeding wrote with exactly these targets
+        bt = _bundle_targets(rm)
+        cands = [r["id"] for r in roadmaps if rm_placeable(r) and bt and r["targets"] == bt]
+        if sid not in rm_used and len(cands) == 1:
+            rm_want[cands[0]] = sid
+            rm_used.add(sid)
+
+    def finish(rows: list[dict[str, Any]], placed: dict[str, str], fmt: str, table: str) -> dict[str, Any]:
+        # Rows nothing placed: all of them on a database not yet kept as a mirror, and on a mirror those that sit in
+        # the upstream's range (another row took their id, or their number can no longer be trusted).
+        row_of = {r["id"]: r for r in rows}
+        loose = [r for r in rows if r["id"] not in placed and (not marked or r["seq"] < base)]
+        mapping = {o: n for o, n in placed.items() if o != n}
+        # (a local number is not given out twice, also after the row that had it moved to an upstream id)
+        nxt = max(base, max((r["seq"] for r in rows), default=0), store.local_high(conn, table))
+        for r in loose:
+            nxt += 1
+            mapping[r["id"]] = fmt.format(nxt)
+        moved = {o: n for o, n in placed.items() if o != n}
+        return {
+            "map": mapping,
+            "moved": moved,
+            "moved_up": [o for o in moved if row_of[o]["seq"] < base],        # held under another upstream id before
+            "moved_local": [o for o in moved if row_of[o]["seq"] >= base],    # held under a local id before
+            "own": [i for i in list(placed) + [r["id"] for r in loose] if row_of[i]["wrote"] == "own" and not row_of[i]["claim"]],
+            "orphans": [r["id"] for r in loose if r["wrote"] != "own" or r["claim"]],
+            "retired_seeds": [r["id"] for r in loose if (r.get("dead") or r.get("folded")) and r["wrote"] == "seed" and not r["claim"]],
+            "after": {placed.get(r["id"], mapping.get(r["id"], r["id"])): r for r in rows},
+            "local_high": nxt,
+        }
+
+    pc, pr = finish(claims, want, "L{:04d}", "claims"), finish(roadmaps, rm_want, "RM{:03d}", "roadmaps")
+    pc["refused"] = [r for r in refused if r not in want]
+    pc["by_seed"] = [want[i] for i in by_seed]
+    pc["seed_retired"] = [i for i in seed_retired if i not in pc["after"]]
+    pc["seed_retired_rows"] = {pc["map"].get(i, i) for i in seed_retired_rows}
+    pc["src_rows"] = src_rows
+    return {
+        "claims": pc,
+        "roadmaps": pr,
+        "untrusted_labels": untrusted_labels,
+        "synced_before": any(c["wrote"] == "sync" for c in claims) or any(r["wrote"] == "sync" for r in roadmaps),
+    }
+
+
+def _claim_payload(c: dict[str, Any], profile: profm.ProjectProfile, labels: list[str]) -> dict[str, Any]:
+    title = str(c["title"]).strip()
+    payload: dict[str, Any] = {
+        "title": title,
+        "body": c.get("body") or title,
+        "kind": c.get("kind") or "inferred",
+        "isa": c.get("isa") or c.get("isa_pack") or profile.default_isa,
+        "sections": c.get("sections") or [],
+        "tags": c.get("tags") or [],
+        "symptoms": c.get("symptoms") or [],
+        "patterns": c.get("patterns") or [],
+        "fix": c.get("fix") or "",
+        "size_band": c.get("size_band") or "",
+        "team": store.UPSTREAM_TEAM,
+        "labels": labels,
+    }
+    if c.get("probe"):
+        payload["probe"] = c["probe"]
+    return payload
+
+
+def _digest(c: dict[str, Any]) -> str:
+    """What the upstream says in a claim, as one short value (kept per id in `sync_seen`)."""
+    return hashlib.sha256(json.dumps(_followed(c), sort_keys=True).encode("utf-8")).hexdigest()[:20]
+
+
+def _followed(c: dict[str, Any]) -> dict[str, Any]:
+    """What a mirror keeps in step with the upstream for a claim it holds: the words, the diff tags and the probe.
+    Sections, tags, kind and status are set when the claim is first copied and not changed afterwards."""
+    title = str(c.get("title") or "").strip()
+    return {
+        "title": title,
+        "body": _body(c.get("body"), title),
+        "fix": str(c.get("fix") or "").strip(),
+        "symptoms": [str(s).strip().lower() for s in (c.get("symptoms") or []) if str(s).strip()],
+        "patterns": [str(p).strip().lower() for p in (c.get("patterns") or []) if str(p).strip()],
+        "probe": c.get("probe") or None,
+    }
+
+
 def sync_from_upstream(
     conn: sqlite3.Connection,
     profile: profm.ProjectProfile,
@@ -113,13 +511,29 @@ def sync_from_upstream(
     actor: store.Actor,
     *,
     opener=None,
+    mode: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Pull clean-room sections, claims, and roadmaps from an upstream ODL server (`/export/bundle.json`)
     or a local bundle JSON file (e.g. from a GitHub release/clone) without touching local keys, tried notes,
-    or local `facts.sqlite3`."""
+    or local `facts.sqlite3`.
+
+    `mode="mirror"` keeps the database as a mirror: every upstream claim and roadmap is held under the upstream's
+    own id, whatever the export leaves out, and rows made locally are numbered from `store.LOCAL_ID_BASE` up, so an
+    id read off the mirror is the upstream's id or plainly not one. A database that an earlier `odl sync` numbered
+    itself is converted on the spot, and a mirror whose upstream has renumbered since follows it
+    (`store.renumber_ids`). A mirror also follows the upstream's words, diff tags and probe for each claim.
+    `mode="import"` copies the bundle into a library that keeps its own numbering; the upstream's id of a claim is
+    then only its label `upstream:up-<id>`, and a roadmap's is not kept.
+    With no mode the choice remembered in the database is used; a new or purely upstream database becomes a
+    mirror; one with rows of the owner's own raises `SyncModeNeeded`, since renumbering them is the owner's call.
+    Nothing is written before these decisions. A bundle that is, or looks like, another library's is refused;
+    `force` (with a mirror) accepts it, for an upstream that has moved or rewritten much of its text."""
     src = (upstream or "").strip()
     if not src:
         raise ValueError("upstream URL or bundle file path is required")
+    if mode not in (None, "mirror", "import"):
+        raise ValueError(f"sync mode must be 'mirror' or 'import', not {mode!r}")
     if src.startswith(("http://", "https://")):
         url = src if src.endswith(".json") else (src.rstrip("/") + "/export/bundle.json")
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "odl-sync/0.2"})
@@ -135,6 +549,171 @@ def sync_from_upstream(
     if not isinstance(bundle, dict) or bundle.get("schema") != "odl.bundle.v1":
         raise ValueError(f"unsupported sync bundle schema {bundle.get('schema') if isinstance(bundle, dict) else None!r}; expected 'odl.bundle.v1'")
 
+    b_claims = [c for c in (bundle.get("claims") or []) if isinstance(c, dict) and c.get("title")]
+    b_rms = [rm for rm in (bundle.get("roadmaps") or []) if isinstance(rm, dict) and rm.get("title")]
+    if bundle.get("numbering") == "source":
+        # Ids of the system the bundle was distilled from (`odl distill-board`), not of an ODL library: never mirrored.
+        u_claims, c_bad, u_rms, rm_bad = [], len(b_claims), [], len(b_rms)
+    else:
+        u_claims, c_bad = _usable_rows(b_claims, _server_claim_id)
+        u_rms, rm_bad = _usable_rows(b_rms, _server_roadmap_id)
+    lib = str(bundle.get("library_id") or "").strip()
+
+    # ---- Decide how this database is kept, before anything is written.
+    stored = store.get_meta(conn, "sync_mode")
+    marked = stored == "mirror"
+    copy = False
+    if lib and not marked and lib == store.get_meta(conn, "library_id"):
+        if not (mode == "mirror" and force):
+            raise ValueError(
+                "this bundle carries this library's own id: it is this library's own export, or the export of a mirror "
+                "of it, and a library takes neither in (a rule made on a mirror is posted to the library itself). If "
+                "this database is a copy of that library's file and is to be its mirror from now on, run again with "
+                "--mirror --force; it then stops being a library of its own."
+            )
+        copy = True     # a copy of the upstream's own file: its ids are the upstream's already
+    plan: dict[str, Any] | None = None
+    if marked:
+        if mode == "import":
+            raise ValueError("this database is kept as a mirror (upstream ids); it cannot go back to its own numbering")
+        eff = "mirror"
+    elif mode == "import" or (mode is None and stored == "import"):
+        eff = "import"
+    elif not (u_claims or u_rms):
+        if mode == "mirror" and (b_claims or b_rms):
+            raise ValueError("this bundle cannot be mirrored: none of its claims or roadmaps has an id a mirror can keep")
+        # Rows with no ODL ids at all (not an ODL export): nothing here could pass for an upstream id. Not remembered.
+        eff = "import" if (b_claims or b_rms) else "empty"
+    else:
+        eff = "mirror"
+    if force and eff != "mirror":
+        raise ValueError("--force goes with a mirror only")
+
+    if marked and not (u_claims or u_rms):
+        # Nothing in it that a mirror can hold (a distilled board, ids of another system, an empty export): the
+        # mirror, its records of the last export and its own export stay exactly as they were.
+        return {
+            "upstream": source_label, "exported_at": bundle.get("exported_at", ""), "mode": "mirror", "sections_added": 0,
+            "claims_imported": 0, "claims_updated": 0, "claims_skipped": 0, "roadmaps_imported": 0, "roadmaps_skipped": 0,
+            "renumbered": {"claims": {}, "roadmaps": {}},
+            "warnings": [
+                f"this bundle holds no claim or roadmap with an id a mirror can keep ({len(b_claims)} claim(s) and "
+                f"{len(b_rms)} roadmap(s) in it); nothing was changed"
+            ],
+            "lists": {},
+        }
+
+    stored_lib = store.get_meta(conn, "sync_library_id")
+    # A mirror says in its export when its numbering last changed (`numbering_epoch`). If that differs from what this
+    # mirror last saw, numbers may mean other rules now: for this sync only exact text keeps a row under its number.
+    # It is remembered per kind: a bundle with roadmaps alone says nothing about which claim a number names.
+    epoch = str(bundle.get("numbering_epoch") or "").strip()
+    renumbered_upstream = {
+        kind: marked and epoch != store.get_meta(conn, "sync_seen_epoch_" + kind, "") for kind in ("claims", "roadmaps")
+    }
+    inline: dict[str, set[str]] = {}
+    for kind in ("claims", "roadmaps"):      # the ids the last synced bundle had
+        try:
+            inline[kind] = {str(x) for x in json.loads(store.get_meta(conn, "sync_inline_" + kind, "[]"))}
+        except (ValueError, TypeError):
+            inline[kind] = set()
+    try:
+        seen = json.loads(store.get_meta(conn, "sync_seen", "{}"))
+    except ValueError:
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    if eff == "mirror":
+        # Under which ids does the bundle say exactly what it said at the last sync? A row that differs there was
+        # changed here, and keeps its number.
+        same = {sid for sid, c in u_claims if seen.get(sid) == _digest(c)}
+        plan = _mirror_plan(
+            conn, u_claims, u_rms, marked, same=same,
+            confirmed=set() if renumbered_upstream["claims"] else inline["claims"],
+            confirmed_rms=set() if renumbered_upstream["roadmaps"] else inline["roadmaps"],
+            copy=copy, strict=(stored == "import"),
+        )
+        pc, pr = plan["claims"], plan["roadmaps"]
+        if not marked and mode != "mirror":
+            # Rows made here, and rows seeded here when no earlier sync shows that this database copies another.
+            # (a rule seeded here and retired here is no row to ask about: it only moves to a local id)
+            n_c = len(pc["own"]) + (0 if plan["synced_before"] else len(pc["orphans"]) - len(pc["retired_seeds"]))
+            n_r = len(pr["own"]) + (0 if plan["synced_before"] else len(pr["orphans"]))
+            if n_c or n_r:
+                raise SyncModeNeeded(
+                    f"this database holds {n_c} claim(s) and {n_r} roadmap(s) of its own, and `odl sync` has not been "
+                    "told how to keep it. Run it again with one of:\n"
+                    f"  --mirror   keep the upstream's ids. {len(pc['moved']) + len(pr['moved'])} row(s) get the id the upstream "
+                    f"uses, and the rows that are not the upstream's move to L{store.LOCAL_ID_BASE + 1} / RM{store.LOCAL_ID_BASE + 1} "
+                    "and up. The old-to-new table is printed and kept in the database.\n"
+                    "  --import   keep this database's own numbering. Its ids are then NOT the upstream's; the upstream id "
+                    "of a claim is its label upstream:up-<id>, and a roadmap's is not kept."
+                )
+        same_library = bool(lib and stored_lib and lib == stored_lib)
+        aside = "rows that do not say exactly what the bundle says under their number then get local ids and are not written over"
+        refusal = ""
+        if lib and stored_lib and lib != stored_lib:
+            refusal = (
+                f"this mirror follows the library {stored_lib}, and this bundle comes from the library {lib}. "
+                "Ids of two libraries cannot share a mirror: make a new database for the other one. If it is the same "
+                f"library under a new name, run again with --mirror --force: {aside}."
+            )
+        elif not same_library:
+            # No proof that it is the same library: count the ids under which both hold something else in both halves.
+            # Rows the plan refused their number for that reason count too (the plan moves them to local ids).
+            # A row changed here (the bundle says under its id what it said at the last sync) is no evidence, and
+            # neither is a refused row that still shares a half with the bundle's row (refused for another reason).
+            b_key = {sid: (_key(c.get("title")), _body(c.get("body"), c.get("title"))) for sid, c in u_claims}
+            held_now = {r["id"]: r for r in pc["after"].values()}
+            # (a rule seeded here that the bundle now holds under a number is not an id the two sides share yet)
+            shared = [(sid, c) for sid, c in u_claims if sid in pc["after"] and sid not in pc["by_seed"]]
+            differ = [
+                sid for sid, c in shared
+                if sid not in same and _differs(pc["after"][sid]["key"], b_key[sid])
+            ] + [i for i in pc["refused"] if _differs(held_now[i]["key"], b_key[held_now[i]["claim"]])]
+            n_differ, n_all = len(differ), len(shared) + len(pc["refused"])
+            # (rows an earlier sync already set aside under local ids are not the upstream's any more)
+            held = [r for r in pc["after"].values() if (r["claim"] or r["wrote"] == "sync") and _num(r["id"]) < store.LOCAL_ID_BASE]
+            if n_differ >= 2 and 20 * n_differ > n_all:
+                refusal = (
+                    f"under {n_differ} of the {n_all} ids this database shares with the bundle, the bundle has a different "
+                    f"title and a different body (for example {_some(differ, 3)}). This looks like another library's "
+                    "export. Nothing was changed. Make a new database for it, or, if it is the same library and it "
+                    f"rewrote or renumbered these rules, run again with --mirror --force: {aside}."
+                )
+            elif n_differ and n_differ == n_all and n_all < len(held):
+                refusal = (
+                    f"the bundle has only {n_all} of the {len(held)} upstream claim(s) this database holds, and under each "
+                    f"of those ids a different title and a different body ({_some(differ, 3)}). This looks like another "
+                    "library's export. Nothing was changed. Make a new database for it, or run again with --mirror --force "
+                    f"if it is the same library: {aside}."
+                )
+            elif held and u_claims and not n_all:
+                if all(r["id"] in pc["src_rows"] for r in held):
+                    refusal = (
+                        f"the {len(held)} claim(s) this database holds came from a bundle with another system's numbering, "
+                        "not from this library. Nothing was changed. Use a new database for a mirror of this library, or "
+                        f"run again with --mirror --force: those claims then move to local ids (L{store.LOCAL_ID_BASE + 1} and "
+                        "up) and are not written over."
+                    )
+                else:
+                    refusal = (
+                        f"none of the {len(held)} upstream claim(s) this database holds is in the bundle. This looks like "
+                        "another library's export. Nothing was changed. Make a new database for it, or run again with "
+                        "--mirror --force if it is the same library."
+                    )
+        if refusal and not force:
+            raise ValueError(refusal)
+        if refusal:
+            # Overruled: nothing shows that the bundle is this mirror's library, so a row keeps its number only if it
+            # says exactly what the bundle says under it.
+            plan = _mirror_plan(
+                conn, u_claims, u_rms, marked, same=set(), confirmed=set(), confirmed_rms=set(), copy=copy,
+                strict=(stored == "import"),
+            )
+            pc, pr = plan["claims"], plan["roadmaps"]
+
+    # ---- From here on the database is written.
     sec_added = 0
     for s in bundle.get("sections") or []:
         slug = str(s.get("slug") or "").strip().lower()
@@ -143,72 +722,423 @@ def sync_from_upstream(
         exists = conn.execute("SELECT 1 FROM sections WHERE slug = ?", (slug,)).fetchone()
         if exists:
             continue
-        store.create_section(conn, actor, s)
+        try:
+            store.create_section(conn, actor, s)
+        except (store.StoreError, FileNotFoundError) as e:      # often: this odl is older than the upstream
+            why = e.message if isinstance(e, store.StoreError) else str(e)
+            raise ValueError(f"upstream section {slug} cannot be stored here: {why}. Nothing was changed; a newer odl may know it.") from e
         sec_added += 1
 
-    c_imp, c_skip = 0, 0
-    for c in bundle.get("claims") or []:
-        if not isinstance(c, dict) or not c.get("title"):
-            continue
-        up_id = str(c.get("id") or "").strip()
-        up_lbl = f"up-{up_id.lower()}" if up_id else ""
-        title = str(c["title"]).strip()
-        # Check idempotency via upstream:<up-id>, any seed label, or exact title match
-        found = False
-        if up_lbl:
-            if conn.execute("SELECT 1 FROM claim_labels WHERE team = 'upstream' AND label = ?", (up_lbl,)).fetchone():
-                found = True
-        if not found:
-            for lb in c.get("labels") or []:
-                if isinstance(lb, dict) and lb.get("team") == "seed" and lb.get("label"):
-                    if conn.execute("SELECT 1 FROM claim_labels WHERE team = 'seed' AND label = ?", (lb["label"],)).fetchone():
-                        found = True
-                        break
-        if not found:
-            if conn.execute("SELECT 1 FROM claims WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1", (title,)).fetchone():
-                found = True
-        if found:
-            c_skip += 1
-            continue
-        labels = [up_lbl] if up_lbl else []
-        payload: dict[str, Any] = {
-            "title": title,
-            "body": c.get("body") or title,
-            "kind": c.get("kind") or "inferred",
-            "isa": c.get("isa") or c.get("isa_pack") or profile.default_isa,
-            "sections": c.get("sections") or [],
-            "tags": c.get("tags") or [],
-            "symptoms": c.get("symptoms") or [],
-            "patterns": c.get("patterns") or [],
-            "fix": c.get("fix") or "",
-            "size_band": c.get("size_band") or "",
-            "team": "upstream",
-            "labels": labels,
-        }
-        if c.get("probe"):
-            payload["probe"] = c["probe"]
-        store.post_claim(conn, profile, actor, payload)
-        c_imp += 1
-
+    c_imp, c_skip, c_upd = 0, 0, 0
     rm_imp, rm_skip = 0, 0
-    for rm in bundle.get("roadmaps") or []:
-        if not isinstance(rm, dict) or not rm.get("title"):
-            continue
-        title = str(rm["title"]).strip()
-        if conn.execute("SELECT 1 FROM roadmaps WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1", (title,)).fetchone():
-            rm_skip += 1
-            continue
-        store.create_roadmap(conn, actor, rm)
-        rm_imp += 1
+    renumbered: dict[str, Any] = {"claims": {}, "roadmaps": {}}
+    warnings: list[str] = []
+    lists: dict[str, list[str]] = {}
+
+    if eff == "mirror":
+        assert plan is not None
+        pc, pr = plan["claims"], plan["roadmaps"]
+        renumbered = store.renumber_ids(conn, actor, pc["map"], pr["map"])
+        if not marked:
+            store.set_meta(conn, "sync_mode", "mirror")
+        else:
+            if pc["moved_up"] or pr["moved_up"]:
+                warnings.append(
+                    f"{len(pc['moved_up'])} claim(s) and {len(pr['moved_up'])} roadmap(s) held here are under another id "
+                    "upstream now (the upstream was renumbered itself, or it retired a rule and posted it again); they were "
+                    "renumbered here to match. Ids noted from this mirror before now may be wrong: see 'renumbered'"
+                )
+            if pc["moved_local"] or pr["moved_local"]:
+                warnings.append(
+                    f"{len(pc['moved_local'])} claim(s) and {len(pr['moved_local'])} roadmap(s) that had local ids here are "
+                    "in the upstream's export now and carry its ids: see 'renumbered'"
+                )
+        orphans_c = [pc["map"][i] for i in pc["orphans"]]
+        orphans_r = [pr["map"][i] for i in pr["orphans"]]
+        orphans = orphans_c + orphans_r
+        bundle_ids = {sid for sid, _c in u_claims}
+        revived = [
+            pc["map"][i] for i in pc["orphans"]
+            if (r := pc["after"][pc["map"][i]])["claim"] in bundle_ids and (r["dead"] or r["folded"])
+        ]
+        for table, pl in (("claims", pc), ("roadmaps", pr)):
+            store.set_meta(conn, "local_high_" + table, str(pl["local_high"]))
+        if orphans:
+            warnings.append(
+                f"{len(orphans)} row(s) could not be kept under an upstream id. Either the export has another rule under "
+                "their number (or the same rule rewritten in title and body at once, which cannot be told from another "
+                "rule), or they were written by sync or seeding and the export has nothing that says the same. They "
+                "now have local ids and were not changed; what the export has under those numbers was copied in. If "
+                f"one is a stale copy of a rule the export now holds under its number, retire it here: {_some(orphans)}"
+            )
+        if revived:
+            warnings.append(
+                f"{len(revived)} of them had been retired here, or folded onto another rule here; what the export holds "
+                f"under their numbers is active on this mirror now: {_some(revived)}"
+            )
+        if plan["untrusted_labels"]:
+            warnings.append(
+                ("upstream labels that do not name the row they are on were removed: " if marked
+                 else "upstream labels on rows that `odl sync` did not write were removed: ") + _some(plan["untrusted_labels"])
+            )
+        store.reset_upstream_labels(conn)
+        before = store.get_meta(conn, "sync_upstream")
+        if before and before != source_label and not (lib and stored_lib and lib == stored_lib):
+            warnings.append(f"this mirror was last synced from {before}; its ids are only right if {source_label} is the same library")
+        store.set_meta(conn, "sync_upstream", source_label)
+        if lib and lib != stored_lib:
+            if stored_lib:
+                warnings.append(f"this mirror now follows the library {lib} (before: {stored_lib})")
+            store.set_meta(conn, "sync_library_id", lib)
+
+        # What each claim looked like upstream when it was last brought in line, carried over under the ids the rows
+        # have now. Ids the export leaves out for a while are kept, so a change made here is not undone on their return.
+        seen = {
+            new: d for old, d in seen.items()
+            if _server_claim_id(new := pc["map"].get(old, old)) and isinstance(d, str)
+        }
+        seen_now: dict[str, str] = dict(seen)
+        retitled: list[str] = []
+        updated: list[str] = []
+        retagged: list[str] = []
+        lbl_bad: list[str] = []
+        lbl_moved: list[str] = []
+        copied_in: set[str] = set()      # upstream ids this sync copied in
+        ts = store.utc_now()
+        # Rows set aside by this sync or an earlier one that are still here under a local id (one that went back to
+        # an upstream number has given its local id up, and no local id is given out twice).
+        was_aside = store.set_aside_ids(conn, "claims")
+        aside_now = {i for i in was_aside | set(orphans_c) if conn.execute("SELECT 1 FROM claims WHERE id = ?", (i,)).fetchone()}
+        was_aside_rms = store.set_aside_ids(conn, "roadmaps")
+        aside_rms = {i for i in was_aside_rms | set(orphans_r) if conn.execute("SELECT 1 FROM roadmaps WHERE id = ?", (i,)).fetchone()}
+        for sid, c in u_claims:
+            want = _followed(c)
+            digest = _digest(c)
+            row = conn.execute("SELECT title, body, fix, symptoms, patterns, probe FROM claims WHERE id = ?", (sid,)).fetchone()
+            if row is None:
+                try:
+                    store.post_claim(
+                        conn, profile, actor, _claim_payload(c, profile, [f"up-{sid.lower()}"]),
+                        forced_id=sid, from_sync=True, infer_tags=False,
+                    )
+                except store.StoreError as e:      # say which claim stopped the sync (often: this odl is older than the upstream)
+                    raise store.StoreError(
+                        e.status,
+                        f"upstream claim {sid} cannot be stored here: {e.message}. Nothing was changed; a newer odl may know it.",
+                        e.extra,
+                    ) from e
+                except FileNotFoundError as e:     # an ISA pack this odl does not have
+                    raise ValueError(
+                        f"upstream claim {sid} cannot be stored here: {e}. Nothing was changed; a newer odl may know it."
+                    ) from e
+                c_imp += 1
+                copied_in.add(sid)
+                seen_now[sid] = digest
+            elif seen.get(sid) == digest:
+                c_skip += 1       # the upstream has not changed this claim since it was last brought in line
+            else:
+                have = {
+                    "title": str(row["title"]).strip(), "body": _body(row["body"]), "fix": str(row["fix"] or "").strip(),
+                    "symptoms": json.loads(row["symptoms"] or "[]"), "patterns": json.loads(row["patterns"] or "[]"),
+                    "probe": json.loads(row["probe"]) if row["probe"] else None,
+                }
+                diff = [k for k in ("title", "body", "fix", "symptoms", "patterns") if have[k] != want[k]]
+                if want["probe"] and have["probe"] != want["probe"]:
+                    diff.append("probe")
+                if not diff:
+                    c_skip += 1
+                    seen_now[sid] = digest
+                else:
+                    try:      # a mirror shows the upstream's claim
+                        data = {"id": sid, "reason": "odl sync: as the upstream has it now (" + ", ".join(diff) + ")"}
+                        data.update({k: want[k] for k in diff})
+                        store.amend_claim(conn, actor, data, keep_replaced_probe=True)
+                        c_upd += 1
+                        if set(diff) - {"symptoms", "patterns"}:
+                            updated.append(sid)
+                        else:
+                            retagged.append(sid)
+                        seen_now[sid] = digest
+                        if "title" in diff:
+                            retitled.append(sid)
+                    except store.StoreError as e:
+                        # Not recorded as seen: the next sync tries again and says so again.
+                        warnings.append(f"{sid} differs from the upstream ({', '.join(diff)}) and could not be updated: {e}")
+                        c_skip += 1
+            for lb in c.get("labels") or []:      # the labels other teams gave it upstream (seed labels among them)
+                if not isinstance(lb, dict):
+                    continue
+                team, label = str(lb.get("team") or "").strip().lower(), str(lb.get("label") or "").strip()
+                if team == store.UPSTREAM_TEAM:
+                    continue      # the upstream's own bookkeeping; `reset_upstream_labels` writes this mirror's
+                if not _TEAM_RE.match(team) or not store.LABEL_RE.match(label) or store.ID_RE.match(label):
+                    lbl_bad.append(f"{team}:{label}")
+                    continue
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO claim_labels(claim_id, team, label, created_at) VALUES(?, ?, ?, ?)", (sid, team, label, ts)
+                )
+                if cur.rowcount == 0:
+                    holder = conn.execute(
+                        "SELECT l.claim_id, c.harness FROM claim_labels l JOIN claims c ON c.id = l.claim_id WHERE l.team = ? AND l.label = ?",
+                        (team, label),
+                    ).fetchone()
+                    if holder is not None and holder["claim_id"] in aside_now and _wrote(holder["harness"]) != "own":
+                        # The label names the upstream's claim; the row that had it here (a copy sync or seeding
+                        # wrote) was set aside. A label the owner gave a row of their own stays where they put it.
+                        store.move_label(conn, team, label, sid)
+                        lbl_moved.append(f"{team}:{label} ({holder['claim_id']} -> {sid})")
+                    elif holder is None or holder["claim_id"] != sid:
+                        lbl_bad.append(f"{team}:{label} (on {holder['claim_id']})" if holder is not None else f"{team}:{label}")
+        store.set_meta(conn, "sync_seen", json.dumps(seen_now, sort_keys=True))
+        # Rows set aside: no later sync gives them an upstream number again by a label or a title.
+        if aside_now != was_aside:
+            store.set_meta(conn, "sync_set_aside", json.dumps(sorted(aside_now)))
+        if aside_rms != was_aside_rms:
+            store.set_meta(conn, "sync_set_aside_roadmaps", json.dumps(sorted(aside_rms)))
+        store.set_meta(conn, "sync_upstream_epoch", epoch)
+        if any(o != n for o, n in pc["map"].items()) or any(o != n for o, n in pr["map"].items()):
+            # Rows changed ids here (moved to other upstream ids, or set aside from one), so a number of this mirror's
+            # own export may name another rule than before: the export says so, and a mirror of it then goes by exact
+            # text alone for one sync (`store.export_clean_bundle`).
+            store.set_meta(conn, "sync_numbering_token", secrets.token_hex(8))
+        # The ids this bundle had. A row left under a number the bundle does not have is not known to be the
+        # upstream's any more: `_assign` then takes it only for a row that says exactly the same.
+        # A bundle with no usable row of one kind (roadmaps alone, say) says nothing about that kind: on a mirror its
+        # record stays, so the mirror goes on exporting those rows and following them.
+        silent = []
+        if u_claims or not marked:
+            store.set_meta(conn, "sync_inline_claims", json.dumps(sorted(sid for sid, _c in u_claims)))
+            store.set_meta(conn, "sync_seen_epoch_claims", epoch)
+        elif inline["claims"]:
+            silent.append("claim")
+        if u_rms or not marked:
+            store.set_meta(conn, "sync_inline_roadmaps", json.dumps(sorted(sid for sid, _rm in u_rms)))
+            store.set_meta(conn, "sync_seen_epoch_roadmaps", epoch)
+        elif inline["roadmaps"]:
+            silent.append("roadmap")
+        if silent:
+            warnings.append(
+                f"this bundle holds no {' and no '.join(silent)} with an id a mirror can keep; the {'s and '.join(silent)}s "
+                "held here were left as they were"
+            )
+        if lbl_bad:
+            warnings.append(
+                f"{len(lbl_bad)} label(s) of the bundle were not copied: not a valid label, or another claim here has it: "
+                + _some(lbl_bad)
+            )
+        if lbl_moved:
+            warnings.append(
+                f"{len(lbl_moved)} label(s) went from a row that was set aside to the upstream's row that carries them in "
+                "the export: " + _some(lbl_moved)
+            )
+        if pc["seed_retired"]:
+            warnings.append(
+                f"{len(pc['seed_retired'])} rule(s) seeded and retired here (or folded onto another rule here) are in the "
+                f"upstream's export: its rule was copied in, active, and the row here keeps a local id: {_some(pc['seed_retired'])}"
+            )
+        seed_updated = [i for i in updated if i in pc["by_seed"]] if marked and not refusal else []
+        if seed_updated:
+            warnings.append(
+                f"{len(seed_updated)} rule(s) seeded here are in the upstream's export now and show its text; a change "
+                f"made to one of them here is in its revisions: {_some(seed_updated)}"
+            )
+        if updated and (not marked or refusal):
+            warnings.append(
+                f"{len(updated)} claim(s) said something else here than upstream and now show the upstream's text. If one "
+                f"of them was changed on this database, that change is in its revisions: {_some(updated)}"
+            )
+        if retagged and not marked:
+            warnings.append(
+                f"{len(retagged)} claim(s) had their diff tags set as the upstream has them (guessed by an older sync, "
+                f"changed upstream since, or changed here): {_some(retagged)}"
+            )
+        if retitled:
+            warnings.append(f"{len(retitled)} claim(s) carry a new title, as the upstream has it now: {_some(retitled)}")
+        rm_differ: list[str] = []
+        for sid, rm in u_rms:
+            row = conn.execute("SELECT title FROM roadmaps WHERE id = ?", (sid,)).fetchone()
+            if row is not None:
+                rm_skip += 1
+                if _key(row["title"]) != _key(rm.get("title")):
+                    rm_differ.append(sid)
+                continue
+            try:
+                store.create_roadmap(conn, actor, rm, forced_id=sid)
+            except store.StoreError as e:
+                raise store.StoreError(
+                    e.status,
+                    f"upstream roadmap {sid} cannot be stored here: {e.message}. Nothing was changed; a newer odl may know it.",
+                    e.extra,
+                ) from e
+            rm_imp += 1
+        if rm_differ:
+            warnings.append(f"roadmaps are copied once and not updated; the upstream's title differs now for: {_some(rm_differ)}")
+        b_ids = {sid for sid, _c in u_claims}
+        gone = [r["id"] for r in conn.execute("SELECT id FROM claims WHERE seq < ? AND status NOT IN ('retired', 'superseded') ORDER BY seq", (store.LOCAL_ID_BASE,)).fetchall() if r["id"] not in b_ids]
+        if gone and u_claims:
+            warnings.append(
+                f"{len(gone)} claim(s) held here under upstream numbers are not in this export (retired, superseded or "
+                "folded upstream since, left out of it, or left over from another numbering); they are kept as they "
+                f"were and are not part of this mirror's own export: {_some(gone)}"
+            )
+        rm_ids = {sid for sid, _rm in u_rms}
+        rm_gone = [r["id"] for r in conn.execute("SELECT id FROM roadmaps WHERE seq < ? AND status != 'archived' ORDER BY seq", (store.LOCAL_ID_BASE,)).fetchall() if r["id"] not in rm_ids]
+        if rm_gone and (u_rms or u_claims):
+            warnings.append(f"{len(rm_gone)} roadmap(s) held here are not in this export; they are kept as they were: {_some(rm_gone)}")
+        if c_bad or rm_bad:
+            warnings.append(
+                f"{c_bad} claim(s) and {rm_bad} roadmap(s) of the bundle were left out: no id a mirror can keep, an id from "
+                "a mirror's local range, or an id another row of the bundle already has"
+            )
+        # Rules under local ids that say exactly what a rule of the export says (one made here that the upstream took
+        # in word for word). They are not merged; the owner retires or folds them. Not named: a pair of which either
+        # row is retired, superseded or folded onto another already.
+        settled = {
+            r[0] for r in conn.execute(
+                "SELECT id FROM claims WHERE status IN ('retired', 'superseded') UNION SELECT claim_id FROM claim_duplicates"
+            ).fetchall()
+        }
+        by_text: dict[Any, str] = {}
+        for sid, c in u_claims:
+            if sid not in settled:      # (where the export holds the words twice, the copy that is live here is the one to name)
+                by_text.setdefault((_key(c.get("title")), _body(c.get("body"), c.get("title"))), sid)
+        twins = [
+            f"{r['id']} (= {by_text[k]})"
+            for r in conn.execute(
+                "SELECT id, title, body FROM claims WHERE seq > ? ORDER BY seq", (store.LOCAL_ID_BASE,)
+            ).fetchall()
+            if (k := (_key(r["title"]), _body(r["body"]))) in by_text and r["id"] not in settled
+        ]
+        if twins:
+            warnings.append(
+                f"{len(twins)} rule(s) under local ids say exactly what the export holds under an upstream id; both are "
+                f"kept. Retire the local one, or mark it a duplicate of the other, if it is not wanted: {_some(twins)}"
+            )
+        # Rules retired here, or folded onto another rule here, under local ids that say exactly what a rule this sync
+        # copied in says: the owner put the rule away, and it is back, active, as the upstream's. Said once, at the
+        # sync that copies it in.
+        back = [
+            f"{r['id']} (= {by_text[k]})"
+            for r in conn.execute(
+                "SELECT id, title, body FROM claims WHERE seq > ? AND (status = 'retired' OR id IN (SELECT claim_id FROM claim_duplicates)) "
+                "ORDER BY seq", (store.LOCAL_ID_BASE,)
+            ).fetchall()
+            if (k := (_key(r["title"]), _body(r["body"]))) in by_text and by_text[k] in copied_in and r["id"] not in pc["seed_retired_rows"]
+        ]
+        if back:
+            warnings.append(
+                f"{len(back)} rule(s) retired here, or folded onto another rule here, say exactly what the export holds "
+                "under an upstream id: the upstream's rule was copied in, active, and the row here was left as it is. "
+                f"Retire or fold the upstream's rule here as well if this mirror should not show it: {_some(back)}"
+            )
+        # A warning names the first 20; these are the full lists.
+        lists = {
+            "set_aside": orphans, "updated": updated, "retitled": retitled, "retagged": retagged,
+            "claims_not_in_export": gone if u_claims else [], "roadmaps_not_in_export": rm_gone if (u_rms or u_claims) else [],
+            "labels_not_copied": lbl_bad, "labels_moved": lbl_moved, "placed_by_seed_label": list(pc["by_seed"]),
+            "same_text_under_local_id": twins, "retired_here_same_text_copied_in": back,
+            "seeded_and_retired_here": list(pc["seed_retired"]), "retired_here_active_upstream": revived,
+            "roadmaps_retitled": rm_differ, "labels_removed": list(plan["untrusted_labels"]),
+        }
+    elif eff == "import":
+        if mode == "import":
+            store.set_meta(conn, "sync_mode", "import")
+        warnings.append(
+            "ids in this database are its own, not the upstream's; the upstream id of a synced claim is its label "
+            "upstream:up-<id>, and a roadmap's is not kept"
+        )
+        if not b_claims and not b_rms:
+            warnings.append("this export holds no claim and no roadmap: no rule was copied")
+        unlabelled: list[str] = []
+        for c in b_claims:
+            up_id = str(c.get("id") or "").strip()
+            # Numbers of another system (`numbering: source`) get their own label form: `up-l<number>` is read as
+            # an ODL upstream's id when a database is turned into a mirror.
+            up_lbl = (f"src-{up_id.lower()}" if bundle.get("numbering") == "source" else f"up-{up_id.lower()}") if up_id else ""
+            title = str(c["title"]).strip()
+            # Check idempotency via upstream:<up-id>, any seed label, or exact title match
+            found = False
+            if up_lbl and _num(up_id) > store.LOCAL_ID_BASE:
+                up_lbl = ""      # a row made on a mirror: every mirror's first own row has this number, so it names nothing
+            taken = False
+            if up_lbl:
+                held = conn.execute(
+                    "SELECT c.title, c.body FROM claim_labels l JOIN claims c ON c.id = l.claim_id WHERE l.team = 'upstream' AND l.label = ?",
+                    (up_lbl,),
+                ).fetchone()
+                if held is not None:
+                    # The label is proof only while the row still shares its title or its body with the bundle's row:
+                    # the number may be another library's, or the upstream's own after it was renumbered.
+                    if _key(held["title"]) == _key(title) or _body(held["body"]) == _body(c.get("body"), title):
+                        found = True
+                    else:
+                        taken = True
+            if not found:
+                for lb in c.get("labels") or []:
+                    if isinstance(lb, dict) and lb.get("team") == "seed" and lb.get("label"):
+                        if conn.execute("SELECT 1 FROM claim_labels WHERE team = 'seed' AND label = ?", (lb["label"],)).fetchone():
+                            found = True
+                            break
+            if not found:
+                if conn.execute("SELECT 1 FROM claims WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1", (title,)).fetchone():
+                    found = True
+            if found:
+                c_skip += 1
+                continue
+            try:
+                store.post_claim(conn, profile, actor, _claim_payload(c, profile, [up_lbl] if up_lbl and not taken else []), from_sync=True)
+            except store.StoreError as e:
+                raise store.StoreError(
+                    e.status,
+                    f"upstream claim {up_id or title[:60]!r} cannot be stored here: {e.message}. Nothing was changed; a newer odl may know it.",
+                    e.extra,
+                ) from e
+            except FileNotFoundError as e:     # an ISA pack this odl does not have
+                raise ValueError(
+                    f"upstream claim {up_id or title[:60]!r} cannot be stored here: {e}. Nothing was changed; a newer odl may know it."
+                ) from e
+            c_imp += 1
+            if taken:
+                unlabelled.append(f"{up_id} ({title[:60]})")
+        if unlabelled:
+            warnings.append(
+                f"{len(unlabelled)} claim(s) were imported without their upstream label, because that label is on another "
+                "rule here (a rule of another library with the same number, or this number meant another rule when it was "
+                f"imported): {_some(unlabelled)}"
+            )
+            lists = {"imported_without_label": unlabelled}
+        for rm in b_rms:
+            title = str(rm["title"]).strip()
+            if conn.execute("SELECT 1 FROM roadmaps WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1", (title,)).fetchone():
+                rm_skip += 1
+                continue
+            try:
+                store.create_roadmap(conn, actor, rm)
+            except store.StoreError as e:
+                raise store.StoreError(
+                    e.status,
+                    f"upstream roadmap {str(rm.get('id') or title[:60])!r} cannot be stored here: {e.message}. Nothing was changed; a newer odl may know it.",
+                    e.extra,
+                ) from e
+            rm_imp += 1
+    else:
+        # An export with no claim and no roadmap, on a database that is no mirror yet (one an older sync numbered
+        # stays as it is, and should hear so).
+        warnings.append("this export holds no claim and no roadmap: no rule was copied and no id was changed")
 
     return {
         "upstream": source_label,
         "exported_at": bundle.get("exported_at", ""),
+        "mode": eff,
         "sections_added": sec_added,
         "claims_imported": c_imp,
+        "claims_updated": c_upd,
         "claims_skipped": c_skip,
         "roadmaps_imported": rm_imp,
         "roadmaps_skipped": rm_skip,
+        "renumbered": renumbered,
+        "warnings": warnings,
+        "lists": lists,
     }
 
 
@@ -895,6 +1825,8 @@ def distill_f4board_db(
         "schema": "odl.bundle.v1",
         "exported_at": store.utc_now(),
         "profile": "f4decomp",
+        # The ids below are the board's, not an ODL library's: `odl sync` gives each claim a new id of this library.
+        "numbering": "source",
         "sections": [],
         "claims": distilled,
         "roadmaps": [],

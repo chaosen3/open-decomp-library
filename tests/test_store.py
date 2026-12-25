@@ -94,6 +94,20 @@ class StoreEpistemicTests(unittest.TestCase):
         })
         self.assertEqual(ch["claim"]["status"], "disputed")
 
+        # A dismissed challenge is stored as 'rejected' and the claim gets its status back
+        ch_id = self.conn.execute("SELECT id FROM challenges WHERE claim_id = 'L0001' AND status = 'open'").fetchone()[0]
+        with self.assertRaises(store.StoreError) as cm:
+            store.resolve_challenge(self.conn, self.bob, {"challenge_id": ch_id, "outcome": "dismissed"})
+        self.assertEqual(cm.exception.status, 400)            # a resolution text is required
+        back = store.resolve_challenge(self.conn, self.bob, {"challenge_id": ch_id, "outcome": "dismissed", "resolution": "Same code under /fp:fast on re-run"})
+        self.assertEqual(back["status"], "confirmed")
+        row = self.conn.execute("SELECT status, resolution, resolved_at FROM challenges WHERE id = ?", (ch_id,)).fetchone()
+        self.assertEqual((row[0], row[1]), ("rejected", "Same code under /fp:fast on re-run"))
+        self.assertTrue(row[2])
+        with self.assertRaises(store.StoreError) as cm:
+            store.resolve_challenge(self.conn, self.bob, {"challenge_id": ch_id, "outcome": "upheld", "resolution": "again"})
+        self.assertEqual(cm.exception.status, 409)
+
     def test_applied_hit_rates_and_section_affinity_ranking(self):
         c1 = store.post_claim(self.conn, self.profile, self.alice, {
             "title": "Generic x86 volatile store fix",

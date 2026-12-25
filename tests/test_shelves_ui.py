@@ -1,5 +1,5 @@
 """Tests for Fallout Terminal OS UI, split-pane archive selector + dossier,
-slotted steel holotape archive rack, bottom status HUD, and Enclave/Amber/Green themes."""
+the claim wall, bottom status HUD, and Enclave/Amber/Green themes."""
 from __future__ import annotations
 
 import pathlib
@@ -60,15 +60,15 @@ class PipBoyTerminalUITests(unittest.TestCase):
                 self.assertIn('id="odl-proj-dossier"', html)
                 self.assertNotIn("fluid-stats", html)
                 self.assertNotIn("(1.10.163) Shelf", html)
-                # Slotted steel Holotape Archive Rack + Tape Deck (no neon spine-pip)
-                self.assertIn('id="odl-holotape-rack"', html)
-                self.assertIn("tape-tab", html)
-                self.assertIn("tape-grip", html)
-                self.assertIn("tape-window", html)
-                self.assertNotIn("spine-pip", html)
-                self.assertIn("shelf-plank", html)
+                # Claim wall (one square per claim, grouped by compiler) + readout; the tape rack is gone
+                self.assertIn('id="odl-claim-wall"', html)
+                self.assertIn('id="odl-wall-body"', html)
+                self.assertIn('data-wall-group="x64/msvc-17.00"', html)
+                self.assertIn('href="/claim/L0001"', html)
                 self.assertIn('class="tape-deck"', html)
-                self.assertIn('data-id="L0001"', html)
+                self.assertNotIn("odl-holotape-rack", html)
+                self.assertNotIn("tape-grip", html)
+                self.assertNotIn("spine-pip", html)
                 # Strict CSP: zero inline styles or scripts
                 self.assertNotIn(" style=", html)
                 self.assertNotRegex(html, re.compile(r"<script(?![^>]*\bsrc=)", re.I))
