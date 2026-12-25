@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_threadsafe_init_magic_static",
+  "title": "On MSVC 19.16 x64 /O2, default /Zc:threadSafeInit lowers a dynamic local static to TLS _Init_thread_epoch + _Init_thread_header while /Zc:threadSafeInit- uses a 1-bit guard",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "branch-layout"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "magic-statics",
+    "threadsafe-init"
+  ],
+  "fix": "When a function-local static with dynamic init emits gs:88 + _tls_index + _Init_thread_epoch + _Init_thread_header/_Init_thread_footer, keep default /Zc:threadSafeInit; if the binary uses a plain test al, 1 bitmask guard, pass /Zc:threadSafeInit-.",
+  "body": "Starting in VS 2015 (MSVC 19.00+) and default in MSVC 19.16, C++11 thread-safe function-local static initialization (`/Zc:threadSafeInit`) guards dynamic local statics with a TLS epoch check (`mov rax, qword ptr gs:88`, `_tls_index`, `_Init_thread_epoch`) and CRT lock helpers (`_Init_thread_header` / `_Init_thread_footer`). Passing `/Zc:threadSafeInit-` reverts to the pre-VS2015 non-thread-safe 1-bit guard (`test al, 1; or eax, 1`) with zero TLS accesses or CRT init calls.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR- /Zc:threadSafeInit",
+    "flags_b": "/O2 /GS- /GR- /Zc:threadSafeInit-",
+    "source_a": "extern \"C\" int compute_seed(int);\nextern \"C\" int probe_fn(int x) {\n    static int cached = compute_seed(x);\n    return cached + x;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "gs:88",
+        "_tls_index",
+        "_init_thread_epoch",
+        "^call\\s+_init_thread_header$",
+        "^call\\s+_init_thread_footer$"
+      ],
+      "b_contains": [
+        "^test\\s+al,\\s*1$",
+        "^or\\s+eax,\\s*1$"
+      ],
+      "b_absent": [
+        "_tls_index",
+        "_init_thread_header",
+        "_init_thread_footer"
+      ],
+      "summary": "Default /Zc:threadSafeInit emits TLS _Init_thread_epoch + _Init_thread_header/_footer; /Zc:threadSafeInit- emits a 1-bit test/or guard."
+    }
+  }
+}

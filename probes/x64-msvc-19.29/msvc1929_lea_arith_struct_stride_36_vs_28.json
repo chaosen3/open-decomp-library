@@ -1,0 +1,53 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_lea_arith_struct_stride_36_vs_28",
+  "title": "On MSVC 19.29 x64 /O2, indexing a 36-byte struct array emits chained lea [r+r*8] + lea [base+r*4] whereas a 28-byte stride emits imul + add",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [],
+  "patterns": [
+    "lea-arith"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "lea-arith",
+    "stride",
+    "struct-size",
+    "imul"
+  ],
+  "fix": "When array indexing emits chained lea instructions instead of imul + add (or vice versa) on MSVC 19.29 x64, verify sizeof(T): strides factoring as (1|2|3|5|9)*2^k (such as 36 = 9*4) lower to lea chains, while non-SIB strides (such as 28 = 7*4) emit imul + add.",
+  "body": "For pointer arithmetic `&p[i].v[0]` under `/O2`, MSVC 19.29 strength-reduces 36-byte struct strides (`9 * 4`) into two SIB-scaled `lea` instructions (`lea rax, [rdx+rdx*8]; lea rax, [rcx+rax*4]`) with zero multiply instructions. A 28-byte struct (`7 * 4`) cannot be factored into x86-64 SIB scales `{1,2,4,8}`, so MSVC emits `imul rax, rdx, 28` followed by `add rax, rcx`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <stddef.h>\nstruct S9 {\n    unsigned int v[9];\n};\nextern \"C\" unsigned int* probe_fn(S9* p, size_t i) {\n    return &p[i].v[0];\n}\n",
+    "source_b": "#include <stddef.h>\nstruct S7 {\n    unsigned int v[7];\n};\nextern \"C\" unsigned int* probe_fn(S7* p, size_t i) {\n    return &p[i].v[0];\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^lea\\s+rax,\\s*qword ptr \\[rdx\\+rdx\\*8\\]$",
+        "^lea\\s+rax,\\s*qword ptr \\[rcx\\+rax\\*4\\]$"
+      ],
+      "a_absent": [
+        "^imul\\b",
+        "^add\\b"
+      ],
+      "b_contains": [
+        "^imul\\s+rax,\\s*rdx,\\s*28$",
+        "^add\\s+rax,\\s*rcx$"
+      ],
+      "b_absent": [
+        "^lea\\b"
+      ],
+      "summary": "36-byte struct stride (9*4) lowers to two chained lea instructions; 28-byte stride (7*4) lowers to imul + add."
+    }
+  }
+}

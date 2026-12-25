@@ -1,0 +1,59 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_tailcall_direct_vs_local_addr",
+  "title": "On MSVC 19.16 x64 /O2, forwarding a pointer parameter tail-calls with jmp whereas passing &local blocks tail-call optimization",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "tail-call",
+    "frame-size",
+    "load-order"
+  ],
+  "patterns": [
+    "call-target",
+    "return-shape"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "tail-call",
+    "local-address",
+    "stack-frame"
+  ],
+  "fix": "When MSVC 19.16 emits sub rsp, 40 + call + add rsp, 40 + ret 0 instead of a sibling jmp tail call, check whether a local variable has its address passed to the callee; forwarding the incoming pointer directly restores the sibling jmp.",
+  "body": "Under /O2, MSVC 19.16 converts a return-position call whose arguments do not reference the caller's stack frame into a direct sibling `jmp sink_ptr` with zero prologue or epilogue. Copying `*p` into a local variable and passing `&local` keeps the caller's stack frame live throughout the callee, which blocks tail-call optimization and forces a 40-byte stack frame, `call sink_ptr`, frame teardown, and `ret 0`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "extern \"C\" int sink_ptr(int*);\nextern \"C\" int probe_fn(int* p) {\n    return sink_ptr(p);\n}\n",
+    "source_b": "extern \"C\" int sink_ptr(int*);\nextern \"C\" int probe_fn(int* p) {\n    int local = *p;\n    return sink_ptr(&local);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^jmp\\s+sink_ptr$"
+      ],
+      "a_absent": [
+        "^call\\b",
+        "^sub\\s+rsp,",
+        "^ret\\b"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*40$",
+        "^lea\\s+rcx,",
+        "^call\\s+sink_ptr$",
+        "^ret\\s+0$"
+      ],
+      "b_absent": [
+        "^jmp\\s+sink_ptr$"
+      ],
+      "summary": "Direct pointer forwarding emits sibling jmp sink_ptr; passing &local keeps the frame live and forces sub rsp, 40 + call + ret 0."
+    }
+  }
+}

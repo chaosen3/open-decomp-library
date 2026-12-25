@@ -11,6 +11,7 @@
     {"slug": "x64/msvc", "kind": "toolchain", "title": "Win64 x64 MSVC", "arch": "x64", "compiler": "msvc", "isa_pack": "x64-msvc"},
     {"slug": "x64/msvc-17.00", "kind": "toolchain", "title": "MSVC 2012 x64 (cl 17.00)", "arch": "x64", "compiler": "msvc", "version": "17.00", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc"},
     {"slug": "x64/msvc-19.00", "kind": "toolchain", "title": "MSVC 2015 x64 (cl 19.00)", "arch": "x64", "compiler": "msvc", "version": "19.00", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc"},
+    {"slug": "x64/msvc-19.16", "kind": "toolchain", "title": "MSVC 2017 x64 (cl 19.16 / VS 15.9)", "arch": "x64", "compiler": "msvc", "version": "19.16", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc"},
     {"slug": "x64/msvc-19.29", "kind": "toolchain", "title": "MSVC 2019 x64 (cl 19.29 / VS 16.11)", "arch": "x64", "compiler": "msvc", "version": "19.29", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc"},
     {"slug": "x86/msvc", "kind": "toolchain", "title": "Win32 x86 MSVC", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
     {"slug": "x86/msvc-2003", "kind": "toolchain", "title": "MSVC Toolkit 2003 x86 (cl 13.10)", "arch": "x86", "compiler": "msvc", "version": "13.10", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc"},

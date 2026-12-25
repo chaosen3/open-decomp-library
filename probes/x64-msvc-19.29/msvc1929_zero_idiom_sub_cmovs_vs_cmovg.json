@@ -1,0 +1,56 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_zero_idiom_sub_cmovs_vs_cmovg",
+  "title": "On MSVC 19.29 x64 /O2, clamping d = a - b via (d < 0 ? 0 : d) emits mov eax, 0 + cmovs whereas (d > 0 ? d : 0) emits xor eax, eax + test + cmovg",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [],
+  "patterns": [
+    "cmov-vs-branch",
+    "zero-idiom"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "zero-idiom",
+    "cmov",
+    "flags"
+  ],
+  "fix": "When MSVC 19.29 emits mov eax, 0 + sub + cmovs instead of sub + xor eax, eax + test + cmovg on a zero clamp of (a - b), match the strictness of the comparison (d < 0 ? 0 : d versus d > 0 ? d : 0): both return 0 when d == 0, but only d < 0 reuses sub's sign flag.",
+  "body": "Although `d < 0 ? 0 : d` and `d > 0 ? d : 0` return identical values for every `int` difference `d = a - b`, MSVC 19.29 lowers them differently. Testing `d < 0` reuses the sign flag from `sub ecx, edx` and emits flag-preserving `mov eax, 0` with `cmovs ecx, eax`; testing `d > 0` requires both ZF and SF==OF, so MSVC emits `xor eax, eax`, an explicit `test ecx, ecx`, and `cmovg eax, ecx`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "extern \"C\" int probe_fn(int a, int b) {\n    int d = a - b;\n    return d < 0 ? 0 : d;\n}\n",
+    "source_b": "extern \"C\" int probe_fn(int a, int b) {\n    int d = a - b;\n    return d > 0 ? d : 0;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+eax,\\s*0$",
+        "^sub\\s+ecx,\\s*edx$",
+        "^cmovs\\s+ecx,\\s*eax$"
+      ],
+      "a_absent": [
+        "^xor\\s+eax,\\s*eax$",
+        "^test\\b"
+      ],
+      "b_contains": [
+        "^sub\\s+ecx,\\s*edx$",
+        "^xor\\s+eax,\\s*eax$",
+        "^test\\s+ecx,\\s*ecx$",
+        "^cmovg\\s+eax,\\s*ecx$"
+      ],
+      "b_absent": [
+        "^mov\\s+eax,\\s*0$"
+      ],
+      "summary": "d < 0 ? 0 : d emits mov eax, 0 + sub + cmovs; semantically equivalent d > 0 ? d : 0 emits sub + xor eax, eax + test + cmovg."
+    }
+  }
+}

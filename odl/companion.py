@@ -53,7 +53,7 @@ def map_decompme_target(platform: str, compiler: str) -> tuple[str, str]:
         return "ppc-mwcc", "ppc/mwcc-2.4.7"
     if "ido" in c or (p == "n64" and "gcc" not in c):
         return "mips-ido", "mips/ido-5.3"
-    if any(k in p for k in ("ps1", "ps2", "psp", "n64")) or any(k in c for k in ("ee-gcc", "mips", "psyq", "ccpsx")):
+    if any(k in p for k in ("ps1", "ps2", "psp")) or p == "n64" or p.startswith("n64_") or p.startswith("n64-") or any(k in c for k in ("ee-gcc", "mips", "psyq", "ccpsx")):
         return "mips-gcc", "mips/gcc"
     if any(k in both for k in ("switch", "aarch64", "arm64")):
         return "aarch64-gcc", ("aarch64/gcc" if "gcc" in c and "clang" not in c else "aarch64/clang")
@@ -65,7 +65,13 @@ def map_decompme_target(platform: str, compiler: str) -> tuple[str, str]:
         return "arm-gcc", "arm/gcc"
     if "mingw" in both:
         return "x86-msvc", "x86/mingw-gcc"
-    if any(k in both for k in ("win64", "x64", "amd64")) and any(k in both for k in ("msvc", "vc", "cl")):
+    if any(k in both for k in ("win64", "x64", "amd64")) and any(k in both for k in ("msvc", "vc", "vs", "cl")):
+        if any(k in both for k in ("19.29", "19.2", "2019", "vc16", "16.11")):
+            return "x64-msvc", "x64/msvc-19.29"
+        if any(k in both for k in ("19.16", "19.1", "2017", "vc15", "15.9")):
+            return "x64-msvc", "x64/msvc-19.16"
+        if any(k in both for k in ("19.00", "2015", "vc14")):
+            return "x64-msvc", "x64/msvc-19.00"
         return "x64-msvc", "x64/msvc-17.00"
     if any(k in both for k in ("win32", "msvc", "vc6", "vc7", "vc8", "vc9", "vc10", "vc11")):
         if any(k in c for k in ("6.0", "vc6", "12.00")):

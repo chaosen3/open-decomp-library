@@ -1,0 +1,50 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_gs_buffer_5byte_threshold",
+  "title": "On MSVC 19.16 x64 /O2 /GS, char buf[4] emits no stack cookie while char buf[5] crosses the 5-byte GS threshold and adds __security_cookie + 16 B frame growth",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "frame-size",
+    "stack-layout",
+    "flags"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "gs-cookie",
+    "stack-frame"
+  ],
+  "fix": "When a /GS-compiled MSVC 19.16 function unexpectedly lacks or includes __security_cookie, check whether its local char/byte buffer is <=4 bytes (exempt) vs >=5 bytes (triggers cookie and +16 B frame alignment).",
+  "body": "MSVC's default `/GS` buffer-security heuristic exempts 4-byte character buffers (`char buf[4]`), emitting a 40-byte frame (`sub rsp, 40`) with no canary on MSVC 19.16 `/O2 /GS`. Growing the buffer by a single byte to `char buf[5]` crosses the 5-byte GS threshold, expanding the stack frame to `sub rsp, 56` and inserting the `__security_cookie` XOR store into `__$arraypad$[rsp]` plus the epilogue `__security_check_cookie` verification call.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS /GR-",
+    "source_a": "extern \"C\" int use_buf(char* p, int n);\nextern \"C\" int probe_fn(int v) {\n    char buf[4];\n    buf[0] = (char)v;\n    return use_buf(buf, 4);\n}\n",
+    "source_b": "extern \"C\" int use_buf(char* p, int n);\nextern \"C\" int probe_fn(int v) {\n    char buf[5];\n    buf[0] = (char)v;\n    return use_buf(buf, 5);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*40$"
+      ],
+      "a_absent": [
+        "__security_cookie",
+        "__security_check_cookie"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*56$",
+        "__security_cookie",
+        "__security_check_cookie"
+      ],
+      "summary": "Under /O2 /GS, char buf[4] emits sub rsp, 40 with no canary; char buf[5] crosses the 5-byte threshold and adds __security_cookie + sub rsp, 56."
+    }
+  }
+}

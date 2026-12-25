@@ -25,7 +25,7 @@ class C2Pass:
     symptoms: tuple[str, ...]
     patterns: tuple[str, ...]
     keywords: tuple[str, ...]                          # case-insensitive regexes on title/fix/body
-    msvc_eras: str = "MSVC 2005–2012 (c2.dll)"
+    msvc_eras: str = "MSVC 2005–2019 (14.00–19.29, c2.dll)"
 
 
 # All 12 core MSVC backend passes verified directly against msvc2012-c2.sqlite3 (10,326 MS-PDB symbols)
@@ -45,7 +45,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         symptoms=("register-swap",),
         patterns=("save-order",),
         keywords=(r"\bregalloc\b", r"\bspill", r"\bcoloring\b", r"\bregister\s+(?:swap|choice|alloc)"),
-        msvc_eras="MSVC 2012 (`ncolor.obj`) & 2005/2008 (`color.obj`)",
+        msvc_eras="MSVC 2012–2019 (`ncolor.obj`) & 2005/2008 (`color.obj`)",
     ),
     C2Pass(
         id="stackpack-frame",
@@ -68,7 +68,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="eh-unwind",
         title="C++ Exception Handling, State Numbering & SEH",
         stage="Exceptions",
-        summary="Assigns C++ EH state numbers (`EhStateNumbering`), lowers destructor unwind actions (`canon_OPDTORACTION`, `EhMakeFunclet`), and emits Win64 `__CxxFrameHandler3` or Win32 `fs:[0]` SEH chains under `/EHsc`.",
+        summary="Assigns C++ EH state numbers (`EhStateNumbering`), lowers destructor unwind actions (`canon_OPDTORACTION`, `EhMakeFunclet`), and emits Win64 `__CxxFrameHandler3` (FH3, through 19.16) / `__CxxFrameHandler4` (FH4, default in 19.29) or Win32 `fs:[0]` SEH chains under `/EHsc`.",
         units=("ehexcept.obj", "sehgenw.obj", "ip-except.obj", "unwindmd.obj"),
         anchor_symbols=(
             ("0x1010a020", "EhStateNumbering", "ehexcept.obj"),
@@ -78,13 +78,13 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("eh-frame",),
         patterns=(),
-        keywords=(r"/EHsc", r"__CxxFrameHandler", r"__ehhandler", r"\bfs:\[?0\]?", r"\bunwind\b", r"state-slot"),
+        keywords=(r"/EHsc", r"__CxxFrameHandler[34]?", r"\bfh[34]\b", r"__ehhandler", r"\bfs:\[?0\]?", r"\bunwind\b", r"state-slot"),
     ),
     C2Pass(
         id="question-cmov",
         title="Conditional Select, CMOV & SetCC Lowering",
         stage="Control Flow",
-        summary="Converts simple `if`/ternary expressions into branchless `cmov`, `setcc`, or `sbb` sequences (`question.obj`) and validates SSA cmov blocks (`SsaSearchCmovs`).",
+        summary="Converts simple `if`/ternary expressions into branchless `cmov`, `setcc`, `sbb`, or (MSVC 19.16+) scalar `minss`/`maxss` clamp sequences (`question.obj`) and validates SSA cmov blocks (`SsaSearchCmovs`).",
         units=("question.obj", "ssa_alias.obj"),
         anchor_symbols=(
             ("0x100468b0", "QuesTryCMovPattern", "question.obj"),
@@ -94,7 +94,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=(),
         patterns=("cmov-vs-branch", "compare-form"),
-        keywords=(r"\bcmov", r"\bsetcc\b", r"\bternary\b", r"branchless"),
+        keywords=(r"\bcmov", r"\bsetcc\b", r"\bternary\b", r"branchless", r"\bv?(?:min|max)s[sd]\b"),
     ),
     C2Pass(
         id="sched-storecombine",
@@ -116,7 +116,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="inline-ltcg",
         title="Inlining & Whole-Program LTCG",
         stage="Interprocedural",
-        summary="Evaluates `/Ob1` / `/Ob2` inline heuristics (`GetInlineCandidates`, `InlineInlinee`), duplicates inlinee blocks (`ptinl.obj`), and drives `/GL` cross-TU optimizations (`ltcg.obj`).",
+        summary="Evaluates `/Ob1` / `/Ob2` / `/Ob3` (MSVC 19.2x) inline heuristics (`GetInlineCandidates`, `InlineInlinee`), duplicates inlinee blocks (`ptinl.obj`), emits guarded speculative devirtualization in MSVC 19.29, and drives `/GL` cross-TU optimizations (`ltcg.obj`).",
         units=("inline.obj", "ptinl.obj", "pogoinline.obj", "ltcg.obj"),
         anchor_symbols=(
             ("0x100bba70", "GetInlineCandidates", "inline.obj"),
@@ -126,7 +126,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("inlining",),
         patterns=("call-target",),
-        keywords=(r"/Ob[012]", r"\binlin(?:e|ed|ing)\b", r"\b__forceinline\b", r"\bltcg\b"),
+        keywords=(r"/Ob[0123]", r"\binlin(?:e|ed|ing)\b", r"\b__forceinline\b", r"\bltcg\b", r"speculative\s+devirt", r"devirtualiz"),
     ),
     C2Pass(
         id="switch-lowering",
@@ -163,7 +163,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="loop-strength",
         title="Loop Rotation, Unrolling & Strength Reduction",
         stage="Loops",
-        summary="Transforms top-tested loops into bottom-tested rotated loops (`LgDontDupLoopTest`), hoists loop invariants (`LoptHoistFinalValues`), and turns scaled struct-stride indexing into additive pointer walks (`LoptStrengthReduce`, `LurTryStrengthReduceVar`).",
+        summary="Transforms top-tested loops into bottom-tested rotated loops (`LgDontDupLoopTest`), hoists loop invariants (`LoptHoistFinalValues`), unrolls fixed-trip SIMD/scalar loops (`LurUnroll`, raised threshold in MSVC 19.29), and turns scaled struct-stride indexing into additive pointer walks (`LoptStrengthReduce`, `LurTryStrengthReduceVar`).",
         units=("lur.obj", "globlopt.obj", "lg.obj", "globopt.obj"),
         anchor_symbols=(
             ("0x1015e900", "LoptStrengthReduce", "globlopt.obj"),
@@ -174,13 +174,13 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("loop-rotation",),
         patterns=(),
-        keywords=(r"strength[\s_-]*reduc", r"stride", r"countdown\s+loop", r"loop\s+bound", r"post-?decrement", r"unroll"),
+        keywords=(r"strength[\s_-]*reduc", r"stride", r"countdown\s+loop", r"loop\s+bound", r"post-?decrement", r"unroll", r"\bLurUnroll\b"),
     ),
     C2Pass(
         id="ssa-peeps-dse",
         title="SSA Peepholes, Alias Analysis & Dead-Store Elimination",
         stage="Optimization",
-        summary="Eliminates dead stores (`PpSsaDeadStores`, `GoptDeadStores`), folds redundant moves/zero-idioms/widths (`SsaPeeps`, `Peeps`), and determines whether memory loads can stay cached across calls (`ssa_alias.obj`).",
+        summary="Eliminates dead stores (`PpSsaDeadStores`, `GoptDeadStores`), folds redundant moves/zero-idioms/widths (`SsaPeeps`, `Peeps`), runs modern pre-/post-color SSA passes (`LateGlobalOptimizePreColor`/`PostColor`, `RVO`/SROA `sret` sinking, distributive reassociation and `dec`->`sub 1` in MSVC 19.16+), and determines whether memory loads can stay cached across calls (`ssa_alias.obj`).",
         units=("ssapeeps.obj", "ssapeepscommon.obj", "peeps.obj", "ssa_alias.obj", "globopt.obj"),
         anchor_symbols=(
             ("0x1007ce80", "SsaPeeps", "ssapeeps.obj"),
@@ -191,13 +191,13 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("dead-store",),
         patterns=("zero-idiom", "width-extend", "lea-arith", "imm-diff"),
-        keywords=(r"\bdead[\s_-]*store", r"\bmovzx\b", r"\bmovsx\b", r"\bxor\s+e?ax", r"/O1\b", r"push\s+imm"),
+        keywords=(r"\bdead[\s_-]*store", r"\bmovzx\b", r"\bmovsx\b", r"\bxor\s+e?ax", r"/O1\b", r"push\s+imm", r"LateGlobalOptimize", r"\bRVO\b", r"\bNRVO\b", r"reassociat"),
     ),
     C2Pass(
         id="float-simd",
         title="Floating-Point Folding, Constants & Auto-Vectorization",
         stage="Float & SIMD",
-        summary="Controls `/fp:fast` vs `/fp:precise` algebraic folding (`OptApplyFloatArith`), `.rdata` float/double literal pooling (`MscAddFloatConstSsr`), x87 vs `/arch:SSE2` lowering, and SIMD codegen (`vect.obj`).",
+        summary="Controls `/fp:fast` vs `/fp:precise` algebraic folding (`OptApplyFloatArith`), `.rdata` float/double literal pooling (`MscAddFloatConstSsr`), x87 vs `/arch:SSE2` vs `/arch:AVX2` VEX/FMA lowering, and SIMD auto-vectorization (`vect.obj`).",
         units=("optimize.obj", "misc.obj", "vect.obj", "vect_dd.obj"),
         anchor_symbols=(
             ("0x10061bc0", "OptApplyFloatArith", "optimize.obj"),
@@ -207,7 +207,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("x87-fpu-stack", "constant-load"),
         patterns=("simd-move",),
-        keywords=(r"/fp:(?:fast|precise)", r"/arch:(?:SSE|SSE2|IA32)", r"\bx87\b", r"\b__m128\b", r"\bmulss\b", r"\bmovaps\b", r"float\s+literal"),
+        keywords=(r"/fp:(?:fast|precise)", r"/arch:(?:SSE|SSE2|AVX2?|IA32)", r"\bx87\b", r"\b__m128\b", r"\bv?mulss\b", r"\bv?movaps\b", r"\bvfmadd\w*\b", r"\bymm\d+\b", r"float\s+literal"),
     ),
     C2Pass(
         id="lowering-intrinsics",

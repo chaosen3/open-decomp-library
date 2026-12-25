@@ -1,0 +1,58 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_interlocked_cmpxchg_lock_prefix",
+  "title": "On MSVC 19.29 x64 /O2, _InterlockedCompareExchange lowers to atomic lock cmpxchg whereas plain compare-and-store emits cmp + jne + mov",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "branch-layout",
+    "dead-store"
+  ],
+  "patterns": [
+    "lock-prefix"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "lock-prefix",
+    "cmpxchg",
+    "interlocked",
+    "atomic"
+  ],
+  "fix": "When the target binary emits lock cmpxchg dword ptr [rcx], edx instead of a load, cmp, branch, and conditional store, replace the non-atomic compare-and-store with _InterlockedCompareExchange from <intrin.h>.",
+  "body": "MSVC 19.29 lowers `_InterlockedCompareExchange(p, desired, expected)` into `mov eax, r8d; lock cmpxchg dword ptr [rcx], edx; ret 0`. The non-atomic equivalent `long cur = *p; if (cur == expected) *p = desired; return cur;` compiles to an unlocked load, `cmp eax, r8d`, conditional branch `jne`, and conditional store with no `lock` prefix.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <intrin.h>\nextern \"C\" long probe_fn(volatile long* p, long desired, long expected) {\n    return _InterlockedCompareExchange(p, desired, expected);\n}\n",
+    "source_b": "extern \"C\" long probe_fn(long* p, long desired, long expected) {\n    long cur = *p;\n    if (cur == expected) {\n        *p = desired;\n    }\n    return cur;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^lock\\s+cmpxchg\\s+dword ptr \\[rcx\\],\\s*edx$"
+      ],
+      "a_absent": [
+        "^cmp\\b",
+        "^jne\\b"
+      ],
+      "b_contains": [
+        "^mov\\s+eax,\\s*dword ptr \\[rcx\\]$",
+        "^cmp\\s+eax,\\s*r8d$",
+        "^jne\\s+",
+        "^mov\\s+dword ptr \\[rcx\\],\\s*edx$"
+      ],
+      "b_absent": [
+        "^lock\\b",
+        "\\bcmpxchg\\b"
+      ],
+      "summary": "_InterlockedCompareExchange lowers to atomic lock cmpxchg dword ptr [rcx], edx; non-atomic compare-and-store emits unlocked load + cmp + jne + store."
+    }
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_switch_5_subchain_vs_6_jumptable",
+  "title": "On MSVC 19.16 x64 /O2, a 5-case dense switch lowers to a sub ecx, 1 chain while adding a 6th case triggers an __ImageBase RVA jump table",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "branch-layout"
+  ],
+  "patterns": [
+    "compare-form"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "switch",
+    "jump-table"
+  ],
+  "fix": "On MSVC 19.16 x64, 5 dense switch cases stay a linear sub/je chain while 6 dense cases cross the RVA jump-table threshold; check whether a missing or merged case explains a jump table vs compare chain.",
+  "body": "MSVC 19.16's switch lowering threshold for a dense contiguous switch sits between 5 and 6 distinct targets: a 5-case switch (`case 10..14`) emits a sequential decrement chain (`sub ecx, 10; je ...; sub ecx, 1; je ...`) with zero jump table. Adding one more contiguous case (`case 15`, 6 cases total) crosses the threshold and lowers across `Lower` -> `LoFinalLower` -> `FgLowerSwitches` to a range-biased `add ecx, -10; cmp ecx, 5; ja ...` followed by an `__ImageBase`-relative 32-bit RVA jump table (`lea r8, offset flat:__imagebase; ...; jmp rcx`).",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "extern \"C\" int f0(int); extern \"C\" int f1(int); extern \"C\" int f2(int);\nextern \"C\" int f3(int); extern \"C\" int f4(int);\nextern \"C\" int probe_fn(int c, int x) {\n    switch (c) {\n        case 10: return f0(x);\n        case 11: return f1(x);\n        case 12: return f2(x);\n        case 13: return f3(x);\n        case 14: return f4(x);\n        default: return -1;\n    }\n}\n",
+    "source_b": "extern \"C\" int f0(int); extern \"C\" int f1(int); extern \"C\" int f2(int);\nextern \"C\" int f3(int); extern \"C\" int f4(int); extern \"C\" int f5(int);\nextern \"C\" int probe_fn(int c, int x) {\n    switch (c) {\n        case 10: return f0(x);\n        case 11: return f1(x);\n        case 12: return f2(x);\n        case 13: return f3(x);\n        case 14: return f4(x);\n        case 15: return f5(x);\n        default: return -1;\n    }\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+ecx,\\s*10$",
+        "^sub\\s+ecx,\\s*1$"
+      ],
+      "a_absent": [
+        "__imagebase",
+        "^jmp\\s+rcx$"
+      ],
+      "b_contains": [
+        "^add\\s+ecx,\\s*-10$",
+        "^cmp\\s+ecx,\\s*5$",
+        "__imagebase",
+        "^jmp\\s+rcx$"
+      ],
+      "b_absent": [
+        "^sub\\s+ecx,\\s*1$"
+      ],
+      "summary": "5 contiguous cases lower to a sub ecx, 1 chain; 6 contiguous cases cross the jump-table threshold and emit an __ImageBase RVA table + jmp rcx."
+    }
+  }
+}

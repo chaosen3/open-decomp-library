@@ -1,0 +1,56 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_avx2_autovec_float_ymm",
+  "title": "On MSVC 19.16 x64 /O2, /arch:AVX2 auto-vectorizes a float __restrict add loop to 256-bit vaddps ymm + vzeroupper instead of 128-bit addps xmm",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "loop-rotation"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "avx2",
+    "auto-vectorization",
+    "ymm"
+  ],
+  "fix": "When a contiguous float loop on MSVC 19.16 x64 uses 256-bit vmovups/vaddps ymm with a 32-element threshold and vzeroupper epilogue, build with /arch:AVX2 rather than default SSE2.",
+  "body": "Under default `/O2` (SSE2), MSVC 19.16 auto-vectorizes a `__restrict` float array addition loop into 4x-unrolled 128-bit `movups` + `addps` xmm operations with a 16-element vector guard (`cmp r9d, 16`). Adding `/arch:AVX2` widens the auto-vectorizer to 4x-unrolled 256-bit `vmovups` + `vaddps` ymm operations with a 32-element vector guard (`cmp r9d, 32`) and a `vzeroupper` transition before returning.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "flags_b": "/O2 /GS- /GR- /arch:AVX2",
+    "source_a": "#include <stdint.h>\nextern \"C\" void probe_fn(float* __restrict dst, const float* __restrict a, const float* __restrict b, uint32_t n) {\n    for (uint32_t i = 0; i < n; ++i) {\n        dst[i] = a[i] + b[i];\n    }\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^cmp\\s+r9d,\\s*16$",
+        "^addps\\s+xmm"
+      ],
+      "a_absent": [
+        "\\bymm[0-9]+\\b",
+        "^vzeroupper$"
+      ],
+      "b_contains": [
+        "^cmp\\s+r9d,\\s*32$",
+        "^vaddps\\s+ymm",
+        "^vzeroupper$"
+      ],
+      "b_absent": [
+        "^addps\\b"
+      ],
+      "summary": "Default /O2 auto-vectorizes to 128-bit addps xmm (stride 16); /arch:AVX2 widens to 256-bit vaddps ymm (stride 32) plus vzeroupper."
+    }
+  }
+}

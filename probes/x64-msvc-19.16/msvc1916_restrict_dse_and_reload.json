@@ -1,0 +1,50 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_restrict_dse_and_reload",
+  "title": "On MSVC 19.16 x64 /O2, __restrict eliminates an overwritten dead store and redundant pointer reload between two int* parameters",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "dead-store"
+  ],
+  "patterns": [
+    "lea-arith"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "restrict",
+    "dead-store",
+    "aliasing"
+  ],
+  "fix": "When MSVC 19.16 retains an overwritten store to *a and reloads *b after storing to *a, add __restrict to non-aliasing pointer parameters (or cache *b in a local) so DSE and CSE can remove the dead store and redundant reload.",
+  "body": "Without `__restrict`, MSVC 19.16 must assume `int* a` and `int* b` may alias, so `*a = 1; int v = *b; *a = v + 2; return v + *b;` keeps both the first store `mov dword ptr [rcx], 1` and the second load `mov eax, dword ptr [rdx]`. Marking both parameters `__restrict` proves they are disjoint, letting the optimizer delete the dead first store and replace the second load plus `add` with `lea eax, dword ptr [r8+r8]`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "extern \"C\" int probe_fn(int* a, int* b) {\n    *a = 1;\n    int v = *b;\n    *a = v + 2;\n    return v + *b;\n}\n",
+    "source_b": "extern \"C\" int probe_fn(int* __restrict a, int* __restrict b) {\n    *a = 1;\n    int v = *b;\n    *a = v + 2;\n    return v + *b;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+dword ptr \\[rcx\\],\\s*1$",
+        "^mov\\s+eax,\\s*dword ptr \\[rdx\\]$"
+      ],
+      "b_contains": [
+        "^lea\\s+eax,\\s*dword ptr \\[r8\\+r8\\]$"
+      ],
+      "b_absent": [
+        "^mov\\s+dword ptr \\[rcx\\],\\s*1$",
+        "^mov\\s+eax,\\s*dword ptr \\[rdx\\]$"
+      ],
+      "summary": "Aliasing pointers keep mov [rcx], 1 and reload [rdx]; __restrict eliminates both and folds v + *b into lea eax, [r8+r8]."
+    }
+  }
+}

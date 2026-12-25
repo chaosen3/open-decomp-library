@@ -1,0 +1,49 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_volatile_byte_store_order",
+  "title": "On MSVC 19.29 x64 /O2, volatile byte-field assignments preserve exact source mov byte ptr store order across struct offsets",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "store-order"
+  ],
+  "patterns": [
+    "byte-store"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "store-order",
+    "byte-store",
+    "volatile"
+  ],
+  "fix": "When identical mov byte ptr [rcx+off], reg stores are emitted in a different order on volatile/MMIO byte registers, match the exact source assignment order of the struct fields.",
+  "body": "Under `/O2`, MSVC 19.29 strictly preserves the source evaluation and emission order of `volatile` byte stores. Writing `r->lo`, `r->hi`, then `r->cmd` emits `mov byte ptr [rcx+1], dl`, `[rcx+2], r8b`, `[rcx], r9b`, whereas reversing the source statements to `r->cmd`, `r->hi`, `r->lo` emits the identical three `mov byte ptr` instructions in reversed offset order.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <stdint.h>\nstruct IoBytes {\n    uint8_t cmd;\n    uint8_t lo;\n    uint8_t hi;\n};\nextern \"C\" void probe_fn(volatile IoBytes* r, uint8_t a, uint8_t b, uint8_t c) {\n    r->lo = a;\n    r->hi = b;\n    r->cmd = c;\n}\n",
+    "source_b": "#include <stdint.h>\nstruct IoBytes {\n    uint8_t cmd;\n    uint8_t lo;\n    uint8_t hi;\n};\nextern \"C\" void probe_fn(volatile IoBytes* r, uint8_t a, uint8_t b, uint8_t c) {\n    r->cmd = c;\n    r->hi = b;\n    r->lo = a;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_order": [
+        "^mov\\s+byte ptr \\[rcx\\+1\\],\\s*dl$",
+        "^mov\\s+byte ptr \\[rcx\\+2\\],\\s*r8b$",
+        "^mov\\s+byte ptr \\[rcx\\],\\s*r9b$"
+      ],
+      "b_order": [
+        "^mov\\s+byte ptr \\[rcx\\],\\s*r9b$",
+        "^mov\\s+byte ptr \\[rcx\\+2\\],\\s*r8b$",
+        "^mov\\s+byte ptr \\[rcx\\+1\\],\\s*dl$"
+      ],
+      "summary": "Reordering volatile IoBytes field writes flips the exact emitted mov byte ptr [rcx+off] store sequence."
+    }
+  }
+}

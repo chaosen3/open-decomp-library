@@ -608,6 +608,8 @@ def _infer_msvc_toolchain(arch: str, compiler: dict[str, Any] | None, default_tc
         if maj == 19:
             if minor == 0:
                 return "x64/msvc-19.00"
+            if 10 <= minor <= 19:
+                return "x64/msvc-19.16"
             if 20 <= minor <= 29:
                 return "x64/msvc-19.29"
         return "x64/msvc"

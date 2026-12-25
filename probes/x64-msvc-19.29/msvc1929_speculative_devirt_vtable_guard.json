@@ -1,0 +1,53 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_speculative_devirt_vtable_guard",
+  "title": "On MSVC 19.29 x64 /O2, virtual calls in a loop through a local object's base pointer emit guarded speculative devirtualization",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "branch-layout",
+    "inlining"
+  ],
+  "patterns": [
+    "call-target",
+    "vtable-store"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "vtable",
+    "speculative-devirt"
+  ],
+  "fix": "When MSVC 19.29 emits lea + cmp + jne + direct call + indirect fallback for a virtual call in a loop, check whether the concrete type is locally visible (stack object / known construction) rather than an opaque base pointer parameter.",
+  "body": "Unlike MSVC 17.00 and MSVC 19.16 (which emitted plain indirect `call qword ptr [rax+8]`), MSVC 19.29 (VS 2019 16.11) performs guarded speculative devirtualization inside the `Inline` pass once constructor inlining exposes the concrete vtable stores on local derived objects: it hoists the derived `update` addresses with `lea`, compares the loaded vtable slot (`cmp`), branches to a direct `call` on match with an indirect `call reg` fallback, and anchors the frame with `mov r11, rsp` (`FgCodeMotion` -> `PreEncode`). Passing opaque `Node*` parameters instead removes the speculative guard and emits pure indirect `call qword ptr [rax+8]`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nstruct Node {\n    virtual ~Node() {}\n    virtual float update(float dt, uint32_t step) = 0;\n};\nstruct Linear : Node {\n    float x, vx;\n    Linear(float v) : x(0.0f), vx(v) {}\n    virtual float update(float dt, uint32_t step) {\n        x += vx * dt * (float)(1u + (step & 3u));\n        return x;\n    }\n};\nstruct Spring : Node {\n    float x, vx, k;\n    Spring(float kk) : x(1.0f), vx(0.0f), k(kk) {}\n    virtual float update(float dt, uint32_t step) {\n        vx -= k * x * dt;\n        x += vx * dt + (float)(step & 1u) * 0.05f;\n        return x * x;\n    }\n};\nextern \"C\" float probe_fn(float dt, uint32_t steps) {\n    Linear a(1.5f);\n    Spring b(4.0f);\n    Node* p0 = &a;\n    Node* p1 = &b;\n    float sum = 0.0f;\n    for (uint32_t i = 0; i < steps; ++i) {\n        sum += p0->update(dt, i);\n        sum += p1->update(dt, i);\n    }\n    return sum;\n}\n",
+    "source_b": "#include <stdint.h>\nstruct Node {\n    virtual ~Node() {}\n    virtual float update(float dt, uint32_t step) = 0;\n};\nstruct Linear : Node {\n    float x, vx;\n    Linear(float v) : x(0.0f), vx(v) {}\n    virtual float update(float dt, uint32_t step) {\n        x += vx * dt * (float)(1u + (step & 3u));\n        return x;\n    }\n};\nstruct Spring : Node {\n    float x, vx, k;\n    Spring(float kk) : x(1.0f), vx(0.0f), k(kk) {}\n    virtual float update(float dt, uint32_t step) {\n        vx -= k * x * dt;\n        x += vx * dt + (float)(step & 1u) * 0.05f;\n        return x * x;\n    }\n};\nextern \"C\" float probe_fn(Node* p0, Node* p1, float dt, uint32_t steps) {\n    float sum = 0.0f;\n    for (uint32_t i = 0; i < steps; ++i) {\n        sum += p0->update(dt, i);\n        sum += p1->update(dt, i);\n    }\n    return sum;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+r11,\\s*rsp$",
+        "offset flat:\\?update@linear@@ueaammi@z",
+        "offset flat:\\?update@spring@@ueaammi@z",
+        "^call\\s+\\?update@spring@@ueaammi@z$",
+        "^call\\s+r[a-z0-9]+$"
+      ],
+      "b_contains": [
+        "^call\\s+qword ptr \\[rax\\+8\\]$"
+      ],
+      "b_absent": [
+        "offset flat:\\?update@"
+      ],
+      "summary": "Local derived objects via base pointers trigger MSVC 19.29 guarded speculative devirtualization; opaque base pointers emit pure indirect calls."
+    }
+  }
+}

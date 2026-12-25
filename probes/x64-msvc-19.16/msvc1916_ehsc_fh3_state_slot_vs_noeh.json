@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_ehsc_fh3_state_slot_vs_noeh",
+  "title": "On MSVC 19.16 x64 /O2 /EHsc, FH3 (__CxxFrameHandler3) grows the frame from 40 to 56 bytes and writes a -2 unwind state slot",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "eh-frame",
+    "frame-size",
+    "dead-store"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "ehsc",
+    "fh3",
+    "unwind"
+  ],
+  "fix": "When MSVC 19.16 emits sub rsp, 56 plus mov qword ptr [rsp+...], -2 and __CxxFrameHandler3 on a function with an RAII guard, check /EHsc: MSVC 19.16 defaults to FH3 (unlike MSVC 19.29's zero-slot FH4).",
+  "body": "Visual Studio 2017 (MSVC 19.16) defaults to FH3 (`__CxxFrameHandler3`) under `/EHsc`. On a function holding a single RAII destructor guard across a throwing call, `/EHsc` expands the stack frame from `sub rsp, 40` to `sub rsp, 56`, writes `mov qword ptr $t1[rsp], -2` into the unwind state slot, and registers `__CxxFrameHandler3` in xdata, whereas compiling without `/EHsc` keeps `sub rsp, 40` with zero state store.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR- /EHsc",
+    "flags_b": "/O2 /GS- /GR-",
+    "source_a": "void work(int);\nstruct Guard {\n    int* p;\n    Guard(int* q) : p(q) {}\n    ~Guard();\n};\nvoid probe_fn(int* p) {\n    Guard g(p);\n    work(1);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*56$",
+        ",\\s*-2$"
+      ],
+      "a_file_contains": [
+        "__CxxFrameHandler3"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*40$"
+      ],
+      "b_absent": [
+        ",\\s*-2$"
+      ],
+      "b_file_absent": [
+        "__CxxFrameHandler3"
+      ],
+      "summary": "MSVC 19.16 /EHsc emits __CxxFrameHandler3, expands sub rsp from 40 to 56, and writes the -2 unwind state slot."
+    }
+  }
+}

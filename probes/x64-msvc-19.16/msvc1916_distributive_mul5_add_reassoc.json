@@ -1,0 +1,61 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_distributive_mul5_add_reassoc",
+  "title": "On MSVC 19.16 x64, constant h * 5 + 0xe6546b64 in a hash loop reassociates to add -86135020 before lea [r+r*4] while preserving rol",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "constant-load",
+    "register-swap"
+  ],
+  "patterns": [
+    "lea-arith",
+    "imm-diff"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "reassociation",
+    "murmur",
+    "rol"
+  ],
+  "fix": "When MSVC 19.16+ emits add reg, -86135020 (0xfaddaf14) before lea reg, [reg+reg*4], multiply the addend by 5 mod 2^32 (0xe6546b64) to recover the original h * 5 + C source expression.",
+  "body": "In a tight 32-bit Murmur-style hash loop (`h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u`), MSVC 19.16 x64 `/O2` folds the input load into `imul eax, dword ptr [r9], ...` during `Lower`, then post-color `SsaOptimize` (inside `LateGlobalOptimizePostColor`) algebraically reassociates `(x * 5) + 0xe6546b64` into `(x + 0xfaddaf14) * 5` via the mod-2^32 inverse of 5 (`add r8d, -86135020` before `lea r8d, [r8+r8*4]`), restores `dec rdx` to `sub rdx, 1`, and preserves `rol`. When the addend is a runtime parameter instead of a compile-time constant, the compiler cannot factor out 5 and emits `lea` before `add`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nextern \"C\" uint32_t probe_fn(const uint32_t* __restrict data, uint32_t count, uint32_t seed) {\n    uint32_t h = seed ^ 0x811c9dc5u;\n    for (uint32_t i = 0; i < count; ++i) {\n        uint32_t k = data[i];\n        k *= 0xcc9e2d51u;\n        k = (k << 15) | (k >> 17);\n        k *= 0x1b873593u;\n        h ^= k;\n        h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u;\n    }\n    return h;\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" uint32_t probe_fn(const uint32_t* __restrict data, uint32_t count, uint32_t seed, uint32_t addend) {\n    uint32_t h = seed ^ 0x811c9dc5u;\n    for (uint32_t i = 0; i < count; ++i) {\n        uint32_t k = data[i];\n        k *= 0xcc9e2d51u;\n        k = (k << 15) | (k >> 17);\n        k *= 0x1b873593u;\n        h ^= k;\n        h = ((h << 13) | (h >> 19)) * 5u + addend;\n    }\n    return h;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^imul\\s+eax,\\s*dword ptr \\[r9\\],\\s*-862048943$",
+        "^rol\\s+r8d,\\s*13$",
+        "^add\\s+r8d,\\s*-86135020$",
+        "^lea\\s+r8d,\\s*dword ptr \\[r8\\+r8\\*4\\]$",
+        "^sub\\s+rdx,\\s*1$"
+      ],
+      "a_order": [
+        "rol\\s+r8d,\\s*13",
+        "add\\s+r8d,\\s*-86135020",
+        "lea\\s+r8d,\\s*dword ptr \\[r8\\+r8\\*4\\]"
+      ],
+      "b_contains": [
+        "^rol\\s+r8d,\\s*13$",
+        "^lea\\s+eax,\\s*dword ptr \\[r9\\+r8\\*4\\]$",
+        "^add\\s+r8d,\\s*eax$"
+      ],
+      "b_absent": [
+        "-86135020"
+      ],
+      "summary": "Constant addend 0xe6546b64 reassociates to add -86135020 before lea [r+r*4]; runtime addend keeps lea before add."
+    }
+  }
+}

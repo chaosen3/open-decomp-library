@@ -1,0 +1,54 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_avx2_vmaxss_nan_operand_swap",
+  "title": "On MSVC 19.29 x64 /O2 /arch:AVX2, (b > a) ? b : a emits vmaxss xmm0, xmm1, xmm0 under /fp:precise and swaps to vmaxss xmm0, xmm0, xmm1 under /fp:fast",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "operand-order"
+  ],
+  "patterns": [
+    "sse-operand-swap"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "avx2",
+    "vmaxss",
+    "fp-fast",
+    "nan-semantics"
+  ],
+  "fix": "When MSVC 19.29 /arch:AVX2 emits vmaxss xmm0, xmm1, xmm0 instead of vmaxss xmm0, xmm0, xmm1 with no vmovaps copy, check /fp:precise versus /fp:fast or swap the ternary NaN tie-break order ((b > a) ? b : a vs (a > b) ? a : b).",
+  "body": "With 3-operand VEX encoding under `/arch:AVX2`, MSVC 19.29 eliminates the trailing `movaps` copy needed by 2-operand SSE2, exposing a pure source-operand swap on float max ternaries. Because `vmaxss dst, src1, src2` returns `src2` when either input is NaN, `/fp:precise` puts `a` (`xmm0`) last (`vmaxss xmm0, xmm1, xmm0`), whereas `/fp:fast` ignores NaN tie-breaking and emits `vmaxss xmm0, xmm0, xmm1`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /arch:AVX2 /fp:precise",
+    "flags_b": "/O2 /GS- /arch:AVX2 /fp:fast",
+    "source_a": "extern \"C\" float probe_fn(float a, float b) {\n    return (b > a) ? b : a;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vmaxss\\s+xmm0,\\s*xmm1,\\s*xmm0$"
+      ],
+      "a_absent": [
+        "\\bv?movaps\\b",
+        "\\bv?comiss\\b"
+      ],
+      "b_contains": [
+        "^vmaxss\\s+xmm0,\\s*xmm0,\\s*xmm1$"
+      ],
+      "b_absent": [
+        "\\bv?movaps\\b",
+        "\\bv?comiss\\b"
+      ],
+      "summary": "/arch:AVX2 /fp:precise emits vmaxss xmm0, xmm1, xmm0 for NaN tie-breaking; /fp:fast swaps operands to vmaxss xmm0, xmm0, xmm1."
+    }
+  }
+}

@@ -39,7 +39,16 @@
   var RE_LOCKED = /^(?:lock |cmpxchg|xadd |mfence|xchg [^,]*\[|xchg \[)/;
   var RE_EXT = /^(?:movzx|movsx|movsxd|cdqe|cwde|cbw|cdq)\b|^mov (?:[abcd]l|[sd]il|r\d+b|[abcd]x|[sd]i|r\d+w), (?:byte|word) ptr/;
   var RE_ARITH = /^(?:add|sub|shl|imul|inc|dec) /;
-  var RE_SIMD = /^(?:movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd|movlps|movhps|movq|movd|movlpd|movhpd) /;
+  var RE_SIMD = /^v?(?:movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd|movlps|movhps|movq|movd|movlpd|movhpd|broadcasts[sd]|shufp[sd]|perm[a-z0-9]+) /;
+  var RE_VEX_SIMD = /^v(?:mov[a-z]+|(?:add|sub|mul|div|min|max|and|or|xor|shuf|unpck|cmp|u?comi)[ps][sd]|f(?:n?m(?:add|sub))[0-9]{3}[ps][sd]|p(?:add|sub|mul|and|or|xor|shuf)[a-z0-9]*|broadcast[a-z0-9]+|perm[a-z0-9]+|zeroupper)\b/;
+  var RE_SSE_LEGACY = /^(?:mov(?:aps|ups|apd|upd|dqa|dqu|ss|sd|lps|hps|lpd|hpd)|(?:add|sub|mul|div|min|max|and|or|xor|shuf|unpck|cmp|u?comi)[ps][sd]|p(?:add|sub|mul|and|or|xor|shuf)[a-z0-9]*)\b/;
+  var RE_FMINMAX = /^v?(?:min|max)[ps][sd]\b/;
+  var RE_FCOMI = /^v?u?comis[sd]\b/;
+  var RE_FMA = /^vf(?:n?m(?:add|sub))[0-9]{3}[ps][sd]\b/;
+  var RE_DEC = /^dec\s+[a-z0-9]+$/;
+  var RE_SUB1 = /^sub\s+[a-z0-9]+,\s*(?:1|0x1)$/;
+  var RE_INC = /^inc\s+[a-z0-9]+$/;
+  var RE_ADD1 = /^add\s+[a-z0-9]+,\s*(?:1|0x1)$/;
   var RE_IMM = /^-?(?:0x[0-9a-f]+|\d+)$/;
   var RE_XORZ = /^xor ([a-z0-9]+), ?\1$/;
   var RE_MOVZ = /^mov ([a-z0-9]+), ?(?:0|0x0)$/;
@@ -235,8 +244,9 @@
   // Keep in step with _COMMUTATIVE / _SSE_COMM / _operand_swap in odl/diff.py
   var RE_COMMUTATIVE = /^(?:lea|imul|test|xchg|(?:add|and|or|xor|mul)[bwlq]?|v?(?:add|mul|and|or|xor|min|max)[ps][sd]|v?p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor)|v?u?comis[sd]|addu|multu?|(?:add|mul)\.[sd]|orr|eor|f(?:add|mul)s?|mullw)\b\.?/i;
   var RE_SSE_COMM = /^v?(?:(?:add|mul|and|or|xor|min|max)[ps][sd]|p(?:add[bwdq]|mul(?:l?[wd]|udq|hw|huw)|and|or|xor))\b/i;
-  var RE_REG_COPY = /^(?:mov|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd)\s+([^,\[\s]+),\s*([^,\[\s]+)$/i;
+  var RE_REG_COPY = /^v?(?:mov|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd)\s+([^,\[\s]+),\s*([^,\[\s]+)$/i;
   var RE_TWO_OP_REG = /^([a-z0-9._]+)\s+([^,\[\s]+),\s*([^,\[\s]+)$/i;
+  var RE_THREE_OP_REG = /^([a-z0-9._]+)\s+([^,\[\s]+),\s*([^,\[\s]+),\s*([^,\[\s]+)$/i;
   var RE_WRITE_FIRST_REG = /^([a-z0-9._]+)\s+([^,\[\s]+)\s*,/i;
 
   function copyCommSwaps(aStream, bStream, pack) {
@@ -295,7 +305,7 @@
   }
 
   // Keep in step with _traded_reg_swaps in odl/diff.py: two values trade registers, then meet in an unchanged `op A, B`.
-  var NO_WRITE = ["cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd"];
+  var NO_WRITE = ["cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd", "vucomiss", "vucomisd", "vcomiss", "vcomisd"];
   function tradedRegSwaps(rows, pack) {
     var seq = rows.map(function (rw) {
       return [rw[1] != null ? canon(rw[1], pack) : null, rw[2] != null ? canon(rw[2], pack) : null,
@@ -337,6 +347,10 @@
 
   function operandSwap(l, r) {
     if (l === r || l.split(" ")[0] !== r.split(" ")[0]) return false;
+    var m3l = RE_THREE_OP_REG.exec(l), m3r = RE_THREE_OP_REG.exec(r);
+    if (m3l && m3r && RE_COMMUTATIVE.test(l)) {
+      return m3l[2] === m3r[2] && m3l[3] === m3r[4] && m3l[4] === m3r[3];
+    }
     function toks(x) { return (x.match(/[^\s,+\[\]()]+/g) || []).sort().join("|"); }
     if (toks(l) !== toks(r)) return false;
     function outside(x) { return x.replace(/\[[^\]]*\]/g, "[]"); }
@@ -898,7 +912,7 @@
       }
     }
     if (dets.has("eh-frame-x64")) {
-      if (low.indexOf("0xfffffffffffffffe") !== -1 || low.indexOf("cxxframehandler") !== -1 || low.indexOf("unwind") !== -1 || low.indexOf(", -2") !== -1) {
+      if (low.indexOf("0xfffffffffffffffe") !== -1 || low.indexOf("cxxframehandler") !== -1 || low.indexOf("unwind") !== -1 || /,\s*-2(?:\b|$)/.test(low)) {
         addSym("eh-frame", "Win64 exception-handling frame state or handler differs", 2);
       }
     }
@@ -995,14 +1009,20 @@
       }).length;
       addPat("return-shape", Math.abs(cnt(orig, starts("ret")) - cnt(new_, starts("ret"))) + retJmp, "return count or ret versus jump-to-shared-epilogue differs");
       var direct = function (r) { return r === "call"; };
-      addPat("call-target", Math.abs(cnt(orig, direct) - cnt(new_, direct)) + Math.abs(cnt(orig, starts("call ")) - cnt(new_, starts("call "))), "the number or kind (direct, indirect) of calls differs");
+      var indMem = function (r) { return r.startsWith("call ") && r.indexOf("[") !== -1; };
+      var indReg = function (r) { return r.startsWith("call ") && r.indexOf("[") === -1; };
+      addPat("call-target", Math.abs(cnt(orig, direct) - cnt(new_, direct)) + Math.abs(cnt(orig, indMem) - cnt(new_, indMem)) + Math.abs(cnt(orig, indReg) - cnt(new_, indReg)), "the number or kind (direct, indirect register, indirect memory) of calls differs");
+      var fmO = cnt(orig, function (r) { return RE_FMINMAX.test(r); }), fmN = cnt(new_, function (r) { return RE_FMINMAX.test(r); });
+      var fcO = cnt(orig, function (r) { return RE_FCOMI.test(r); }), fcN = cnt(new_, function (r) { return RE_FCOMI.test(r); });
+      var jcO = cnt(orig, function (r) { return pack.asm.branchCond.test(r); }), jcN = cnt(new_, function (r) { return pack.asm.branchCond.test(r); });
       var testD = cnt(orig, starts("test ")) - cnt(new_, starts("test ")), cmpD = cnt(orig, starts("cmp ")) - cnt(new_, starts("cmp "));
       var cmpSwap = pairs.filter(function (pr) {
         var l = pr[0], r = pr[1];
-        return /^(?:cmp|test) /.test(l) && l.split(" ")[0] === r.split(" ")[0] && l !== r && l.indexOf(", ") !== -1 &&
+        return /^(?:cmp|test|v?u?comis[sd]) /.test(l) && l.split(" ")[0] === r.split(" ")[0] && l !== r && l.indexOf(", ") !== -1 &&
           l.slice(l.indexOf(" ") + 1).split(", ").reverse().join(", ") === r.slice(r.indexOf(" ") + 1);
       }).length;
-      addPat("compare-form", cmpSwap + (testD * cmpD < 0 ? Math.min(Math.abs(testD), Math.abs(cmpD)) : 0), "test versus cmp, or compare operands swapped");
+      var fcompMinmax = ((fcO > fcN && fmN > fmO) || (fcN > fcO && fmO > fmN)) ? Math.abs(fcO - fcN) : 0;
+      addPat("compare-form", cmpSwap + fcompMinmax + (testD * cmpD < 0 ? Math.min(Math.abs(testD), Math.abs(cmpD)) : 0), "test versus cmp, comiss/ucomiss vs minss/maxss, or compare operands swapped");
       addPat("lock-prefix", cnt(both, function (r) { return RE_LOCKED.test(r); }) + (/interlocked|spinlock/.test(raw) ? 1 : 0), "locked/atomic instructions differ");
       addPat("width-extend", Math.abs(cnt(orig, function (r) { return RE_EXT.test(r); }) - cnt(new_, function (r) { return RE_EXT.test(r); })) + widthChanges(orig, new_, pack), "movzx/movsx differs, or one address is used at a different width (byte/word/dword/qword ptr)");
       var callsBeforeLoads = function (rs) {
@@ -1017,13 +1037,28 @@
       if (lpO.join(",") !== lpN.join(",") && (callO || callN)) {
         addSym("load-order", "memory load count or load-vs-call placement differs across calls (aliasing/reload)", Math.max(1, Math.abs(lpO.length - lpN.length)));
       }
-      addPat("cmov-vs-branch", Math.abs(cnt(orig, function (r) { return r.startsWith("cmov"); }) - cnt(new_, function (r) { return r.startsWith("cmov"); })), "cmov vs conditional branch differs");
+      var cmovO = orig.filter(function (r) { return r.startsWith("cmov"); }).map(function (r) { return r.split(" ")[0]; });
+      var cmovN = new_.filter(function (r) { return r.startsWith("cmov"); }).map(function (r) { return r.split(" ")[0]; });
+      var cmovW = Math.abs(cmovO.length - cmovN.length);
+      if (cmovW === 0 && cmovO.length && cmovO.join(",") !== cmovN.join(",")) cmovW = cmovO.length;
+      var fminBranch = ((fmO > fmN && fcN > fcO && jcN > jcO) || (fmN > fmO && fcO > fcN && jcO > jcN)) ? Math.abs(fmO - fmN) : 0;
+      addPat("cmov-vs-branch", cmovW + fminBranch, "cmov or branchless minss/maxss differs from conditional branches");
       var zer = pairs.filter(function (pr) { return (RE_XORZ.test(pr[0]) && RE_MOVZ.test(pr[1])) || (RE_XORZ.test(pr[1]) && RE_MOVZ.test(pr[0])); }).length;
       addPat("zero-idiom", zer, "xor reg, reg vs mov reg, 0");
       var go = orig.filter(function (r) { return RE_SIMD.test(r); }).map(function (r) { return r.split(" ")[0]; });
       var gn = new_.filter(function (r) { return RE_SIMD.test(r); }).map(function (r) { return r.split(" ")[0]; });
       var simdOdd = go.filter(function (x) { return gn.indexOf(x) === -1; }).length + gn.filter(function (x) { return go.indexOf(x) === -1; }).length;
-      addPat("simd-move", simdOdd, "different SSE move instructions are used");
+      var vexO = cnt(orig, function (r) { return RE_VEX_SIMD.test(r); }), vexN = cnt(new_, function (r) { return RE_VEX_SIMD.test(r); });
+      var sseO = cnt(orig, function (r) { return RE_SSE_LEGACY.test(r); }), sseN = cnt(new_, function (r) { return RE_SSE_LEGACY.test(r); });
+      var fmaO = cnt(orig, function (r) { return RE_FMA.test(r); }), fmaN = cnt(new_, function (r) { return RE_FMA.test(r); });
+      var vexMismatch = ((vexO > 0) !== (vexN > 0) && (sseO > 0 || sseN > 0)) ? Math.abs(vexO - vexN) : 0;
+      var fmaMismatch = ((fmaO > 0) !== (fmaN > 0)) ? Math.abs(fmaO - fmaN) : 0;
+      if (vexMismatch > 0) {
+        addSym("flags", "one side uses AVX/VEX/FMA instructions while the other uses legacy SSE (/arch:AVX2 mismatch)", vexMismatch);
+      } else if (fmaMismatch > 0) {
+        addSym("flags", "one side contracts multiply-add into FMA (vfmadd/vfmsub) while the other does not (/fp:fast or /arch:AVX2)", fmaMismatch);
+      }
+      addPat("simd-move", simdOdd + vexMismatch + fmaMismatch, "different SSE/AVX move or VEX/FMA vector encodings are used");
       var sseSw = pairs.filter(function (pr) { return sseRowSwap(pr[0], pr[1], pack); }).length;
       var isMemOp = function (r) { return r.indexOf("[") !== -1 || r.indexOf(" ptr ") !== -1; };
       var sseMemO = new Set(orig.filter(function (r) { return RE_SSE_COMM.test(r) && isMemOp(r); }).map(function (r) { return r.split(" ")[0]; }));
@@ -1047,7 +1082,15 @@
       addPat("sse-operand-swap", sseSw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or memory-folded operands");
       var lo = cnt(orig, function (r) { return r.startsWith("lea "); }), ln = cnt(new_, function (r) { return r.startsWith("lea "); });
       var aro = cnt(orig, function (r) { return RE_ARITH.test(r); }), arn = cnt(new_, function (r) { return RE_ARITH.test(r); });
-      if ((lo < ln && aro > arn) || (ln < lo && arn > aro)) addPat("lea-arith", Math.abs(lo - ln), "lea vs add/sub/shl/imul");
+      var leaW = ((lo < ln && aro > arn) || (ln < lo && arn > aro)) ? Math.abs(lo - ln) : 0;
+      var decO = cnt(orig, function (r) { return RE_DEC.test(r); }), decN = cnt(new_, function (r) { return RE_DEC.test(r); });
+      var sub1O = cnt(orig, function (r) { return RE_SUB1.test(r); }), sub1N = cnt(new_, function (r) { return RE_SUB1.test(r); });
+      var incO = cnt(orig, function (r) { return RE_INC.test(r); }), incN = cnt(new_, function (r) { return RE_INC.test(r); });
+      var add1O = cnt(orig, function (r) { return RE_ADD1.test(r); }), add1N = cnt(new_, function (r) { return RE_ADD1.test(r); });
+      var stepW = 0;
+      if ((decO > decN && sub1N > sub1O) || (decN > decO && sub1O > sub1N)) stepW += Math.max(Math.abs(decO - decN), Math.abs(sub1O - sub1N));
+      if ((incO > incN && add1N > add1O) || (incN > incO && add1O > add1N)) stepW += Math.max(Math.abs(incO - incN), Math.abs(add1O - add1N));
+      if (leaW + stepW) addPat("lea-arith", leaW + stepW, "lea vs add/sub/shl/imul, or sub/add 1 vs dec/inc");
       var pp = function (rs) { return rs.filter(function (r) { return r.startsWith("push ") || r.startsWith("pop "); }); };
       var so_ = pp(orig), sn_ = pp(new_);
       if (so_.join(",") !== sn_.join(",") && so_.slice().sort().join(",") === sn_.slice().sort().join(",")) {

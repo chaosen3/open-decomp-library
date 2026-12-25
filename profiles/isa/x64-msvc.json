@@ -59,9 +59,9 @@
     },
     {
       "id": "cmov-vs-branch",
-      "help": "cmov on one side, conditional branch on the other",
-      "title_keywords": ["\\bcmov\\w*", "conditional[\\s_.-]*move", "\\bsetcc\\b", "branchless"],
-      "body_keywords": ["\\bcmov\\w*", "conditional[\\s_.-]*move"]
+      "help": "cmov or branchless minss/maxss on one side, conditional branch on the other",
+      "title_keywords": ["\\bcmov\\w*", "conditional[\\s_.-]*move", "\\bsetcc\\b", "branchless", "\\bv?(?:min|max)[ps][sd]\\b"],
+      "body_keywords": ["\\bcmov\\w*", "conditional[\\s_.-]*move", "\\bv?(?:min|max)[ps][sd]\\b"]
     },
     {
       "id": "zero-idiom",
@@ -71,15 +71,15 @@
     },
     {
       "id": "compare-form",
-      "help": "test versus cmp, or compare operands swapped",
-      "title_keywords": ["test[\\s_.-]*(?:vs\\.?|versus)[\\s_.-]*cmp", "cmp[\\s_.-]*(?:vs\\.?|versus)[\\s_.-]*test", "compare[\\s_.-]*(?:form|order|operands?)", "swapped[\\s_.-]*operands?"],
-      "body_keywords": ["test[\\s_.-]*(?:vs\\.?|versus|instead of)[\\s_.-]*cmp", "swapped[\\s_.-]*operands?"]
+      "help": "test versus cmp, comiss/ucomiss vs minss/maxss, or compare operands swapped",
+      "title_keywords": ["test[\\s_.-]*(?:vs\\.?|versus)[\\s_.-]*cmp", "cmp[\\s_.-]*(?:vs\\.?|versus)[\\s_.-]*test", "compare[\\s_.-]*(?:form|order|operands?)", "swapped[\\s_.-]*operands?", "\\bv?u?comis[sd]\\b"],
+      "body_keywords": ["test[\\s_.-]*(?:vs\\.?|versus|instead of)[\\s_.-]*cmp", "swapped[\\s_.-]*operands?", "\\bv?u?comis[sd]\\b"]
     },
     {
       "id": "simd-move",
-      "help": "movaps / movups / movdqa / movss / movsd choice differs",
-      "title_keywords": ["\\bmovaps\\b", "\\bmovups\\b", "\\bmovdqa\\b", "\\bmovdqu\\b", "\\bsimd\\b", "\\bsse2?\\b"],
-      "body_keywords": ["\\bmovaps\\b", "\\bmovups\\b", "\\bmovdqa\\b", "\\bmovdqu\\b"]
+      "help": "SSE/AVX2 vector move or VEX encoding (movaps / vmovaps / movups / movdqa / movss / vfmadd) differs",
+      "title_keywords": ["\\bv?movaps\\b", "\\bv?movups\\b", "\\bv?movdqa\\b", "\\bv?movdqu\\b", "\\bvmov[a-z]+\\b", "\\bvfmadd\\w*\\b", "\\bsimd\\b", "\\bsse2?\\b", "\\bavx2?\\b", "\\bvex\\b"],
+      "body_keywords": ["\\bv?movaps\\b", "\\bv?movups\\b", "\\bv?movdqa\\b", "\\bv?movdqu\\b", "\\bvmov[a-z]+\\b", "\\bavx2?\\b", "\\bvex\\b"]
     },
     {
       "id": "sse-operand-swap",
@@ -89,17 +89,17 @@
     },
     {
       "id": "lea-arith",
-      "help": "lea versus add / sub / shl / imul",
+      "help": "lea versus add / sub / shl / imul, or sub/add 1 versus dec/inc",
       "title_keywords": ["\\blea\\b", "address[\\s_.-]*arith\\w*"],
-      "body_keywords": ["\\blea\\b.{0,25}instead of (?:add|sub|shl|imul)", "instead of lea"]
+      "body_keywords": ["\\blea\\b.{0,25}instead of (?:add|sub|shl|imul)", "instead of lea", "\\bsub\\b.{0,20}\\bdec\\b", "\\bdec\\b.{0,20}\\bsub\\b"]
     }
   ],
   "asm": {
-    "registers": "\\b(?:r(?:[89]|1[0-5])[dwb]?|[re]?[abcd]x|[abcd][lh]|[re]?(?:si|di|bp|sp)|sil|dil|bpl|spl|[xy]mm\\d+)\\b",
+    "registers": "\\b(?:r(?:[89]|1[0-5])[dwb]?|[re]?[abcd]x|[abcd][lh]|[re]?(?:si|di|bp|sp)|sil|dil|bpl|spl|[xyz]mm\\d+)\\b",
     "frame_ops": "^(?:sub|add)\\s+rsp\\s*,",
     "fp_setup": "^(?:mov\\s+rbp,\\s*rsp|pop\\s+rbp|leave|lea\\s+rbp,\\s*\\[rsp)",
-    "store_ops": "^mov[a-z]*\\s+(?:(?:[a-z]+\\s+ptr\\s+)?(?![c-g]s:)[^\\s,\\[]*\\[[^\\]]+\\]|[a-z]+\\s+ptr\\s+(?![c-g]s:)[^\\s,\\[]+)\\s*,",
-    "load_ops": "^mov[a-z]*\\s+[^\\[,]+,\\s*(?:(?:[a-z]+\\s+ptr\\s+)?(?![c-g]s:)[^\\s,\\[]*\\[|[a-z]+\\s+ptr\\s+(?![c-g]s:)[^\\s,\\[])",
+    "store_ops": "^v?mov[a-z]*\\s+(?:(?:[a-z]+\\s+ptr\\s+)?(?![c-g]s:)[^\\s,\\[]*\\[[^\\]]+\\]|[a-z]+\\s+ptr\\s+(?![c-g]s:)[^\\s,\\[]+)\\s*,",
+    "load_ops": "^v?mov[a-z]*\\s+[^\\[,]+,\\s*(?:(?:[a-z]+\\s+ptr\\s+)?(?![c-g]s:)[^\\s,\\[]*\\[|[a-z]+\\s+ptr\\s+(?![c-g]s:)[^\\s,\\[])",
     "branch_cond": "^j(?!mp\\b)[a-z]{1,4}\\b",
     "branch_uncond": "^jmp\\b",
     "call_ops": "^call\\b",

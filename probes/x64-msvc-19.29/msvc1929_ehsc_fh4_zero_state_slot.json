@@ -1,0 +1,59 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_ehsc_fh4_zero_state_slot",
+  "title": "On MSVC 19.29 x64 /O2 /EHsc, FH4 (__CxxFrameHandler4) unwind metadata replaces FH3 with zero -2 state-slot store and zero stack growth",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "eh-frame",
+    "flags",
+    "frame-size"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "ehsc",
+    "fh4",
+    "unwind"
+  ],
+  "fix": "On MSVC 19.29 /EHsc, a simple RAII guard uses __CxxFrameHandler4 (FH4) with no -2 state-slot store and no extra stack frame growth (unlike MSVC 19.16's __CxxFrameHandler3); check pdata/xdata for __CxxFrameHandler4 rather than looking for -2 stores.",
+  "body": "Visual Studio 2019 (MSVC 19.2x) switched x64 C++ exception handling under `/EHsc` from FH3 (`__CxxFrameHandler3`) to FH4 (`__CxxFrameHandler4`) by default. On a function holding a single RAII destructor guard across a throwing C++ call, MSVC 19.16 `/EHsc` expanded the frame from `sub rsp, 40` to `sub rsp, 56` and wrote `mov qword ptr $t1[rsp], -2`; MSVC 19.29 `/EHsc` emits `__CxxFrameHandler4` in xdata while keeping the function body at `sub rsp, 40` with zero `-2` state-slot store, making the body instructions identical to compiling without `/EHsc`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR- /EHsc",
+    "flags_b": "/O2 /GS- /GR-",
+    "source_a": "void work(int);\nstruct Guard {\n    int* p;\n    Guard(int* q) : p(q) {}\n    ~Guard();\n};\nvoid probe_fn(int* p) {\n    Guard g(p);\n    work(1);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "allow_metadata_diff": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*40$"
+      ],
+      "a_absent": [
+        ",\\s*-2$"
+      ],
+      "a_file_contains": [
+        "__CxxFrameHandler4"
+      ],
+      "a_file_absent": [
+        "__CxxFrameHandler3"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*40$"
+      ],
+      "b_file_absent": [
+        "__CxxFrameHandler4",
+        "__CxxFrameHandler3"
+      ],
+      "summary": "MSVC 19.29 /EHsc emits __CxxFrameHandler4 unwind metadata with zero -2 state-slot store and zero stack growth vs non-/EHsc."
+    }
+  }
+}

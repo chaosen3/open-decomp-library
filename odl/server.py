@@ -2016,7 +2016,7 @@ class LibraryApp:
                     '</div>'
                 )
             if fam_id == "msvc":
-                head_sub = "(c2.dll 17.00.61030)"
+                head_sub = "(c2.dll 17.00–19.29; 17.00.61030 PDB anchors)"
                 head_btn = '<a class="btn sm" href="/c2-passes">All 12 passes &rarr;</a>'
                 foot_note = (
                     'Clean-room cross-link to public Microsoft PDB symbols from '
@@ -2028,15 +2028,16 @@ class LibraryApp:
                 head_btn = f'<a class="btn sm" href="/passes?family={ui.esc(fam_id)}">{ui.esc(fam_meta.short_name)} Atlas &rarr;</a>'
                 foot_note = f'Clean-room compiler pass reference: {_code_spans(fam_meta.provenance)} <a href="/passes">Browse all {len(passm.FAMILIES)} compiler backends</a>.'
             # The passes are picked by the claim's symptoms and keywords, not measured against it, and
-            # the MSVC notes describe one compiler build: say both, so the card is not read as proof.
+            # the MSVC PDB anchors come from 17.00.61030: say both, so the card is not read as proof.
             ver_secs = [s for s in c["sections"] if "/" in s and not s.startswith("mw/") and re.search(r"\d", s.split("/", 1)[1])]
             other_build = fam_id == "msvc" and ver_secs and not any("17.00" in s for s in ver_secs)
             match_note = (
                 '<p class="small">Related compiler passes, matched to this claim by its symptoms and keywords. '
                 'They are background reading, not a measurement of this claim.'
                 + (
-                    f' The notes describe c2.dll 17.00.61030 (Visual C++ 2012); this claim is about '
-                    f'<span class="mono">{ui.esc(", ".join(ver_secs[:2]))}</span>, so details may differ.'
+                    f' Pass notes cover c2.dll 17.00–19.29 with PDB anchors indexed from c2.dll 17.00.61030 '
+                    f'(Visual C++ 2012); this claim is about '
+                    f'<span class="mono">{ui.esc(", ".join(ver_secs[:2]))}</span>, so internal addresses and details may differ.'
                     if other_build else ""
                 )
                 + '</p>'
@@ -2346,6 +2347,8 @@ class LibraryApp:
             f'<button type="button" class="btn sm" data-probe-tpl="{ui.esc(tid)}">{ui.esc(lbl)}</button>'
             for tid, lbl in (
                 ("x64/msvc-17.00", "MSVC 2012 x64"),
+                ("x64/msvc-19.16", "MSVC 2017 x64"),
+                ("x64/msvc-19.29", "MSVC 2019 x64"),
                 ("x86/msvc-17.00", "MSVC 2012 x86"),
                 ("x86/msvc-2008-sp1", "MSVC 2008 SP1"),
                 ("x86/msvc-2005", "MSVC 2005"),
@@ -2679,7 +2682,7 @@ class LibraryApp:
 
         body = (
             '<div class="head"><div><h1>c2.dll Backend Passes — Why Did MSVC Do That?</h1>'
-            '<div class="sub">Clean-room cross-index connecting verified MSVC x86/x64 claims in ODL directly to Visual C++ 2012 backend (<code class="mono">c2.dll 17.00.61030</code>) translation units and Microsoft published PDB entry points.</div></div>'
+            '<div class="sub">Clean-room cross-index connecting verified MSVC x86/x64 claims (14.00–19.29) in ODL to Visual C++ backend (<code class="mono">c2.dll 17.00–19.29</code>) passes, anchored to Visual C++ 2012 (<code class="mono">17.00.61030</code>) translation units and Microsoft published PDB entry points.</div></div>'
             '<div class="side">'
             '<a class="btn sm" href="/passes">All 6 Compilers &rarr;</a>'
             '<a class="btn sm" href="/facts?project=msvc2012-c2">c2.dll Symbols &rarr;</a>'

@@ -1,0 +1,56 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_zero_idiom_sub_cmovs_vs_cmp_cmovl",
+  "title": "On MSVC 19.16 x64 /O2, sign-flag clamp (a - b < 0 ? 0 : a - b) emits mov eax, 0 + sub + cmovs whereas (a < b ? 0 : a) emits xor eax, eax + cmp + cmovl",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [],
+  "patterns": [
+    "cmov-vs-branch",
+    "zero-idiom"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "zero-idiom",
+    "cmov",
+    "flags"
+  ],
+  "fix": "When MSVC 19.16 emits flag-preserving mov eax, 0 instead of xor eax, eax before a conditional move, check whether the source clamps a computed difference (d = a - b; d < 0 ? 0 : d) via sub+cmovs rather than comparing inputs directly via cmp+cmovl.",
+  "body": "When lowering `int d = a - b; return d < 0 ? 0 : d;`, MSVC 19.16 x64 `/O2` reuses the sign flag from `sub ecx, edx` and materializes zero via flag-preserving `mov eax, 0` paired with `cmovs ecx, eax`. By contrast, `return a < b ? 0 : a;` lowers with an explicit `cmp ecx, edx` and `cmovl ecx, eax`, allowing the 2-byte `xor eax, eax` zero idiom in the exact same 5-instruction slot.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "extern \"C\" int probe_fn(int a, int b) {\n    int d = a - b;\n    return d < 0 ? 0 : d;\n}\n",
+    "source_b": "extern \"C\" int probe_fn(int a, int b) {\n    return a < b ? 0 : a;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+eax,\\s*0$",
+        "^sub\\s+ecx,\\s*edx$",
+        "^cmovs\\s+ecx,\\s*eax$"
+      ],
+      "a_absent": [
+        "^xor\\s+eax,\\s*eax$",
+        "^cmp\\b"
+      ],
+      "b_contains": [
+        "^xor\\s+eax,\\s*eax$",
+        "^cmp\\s+ecx,\\s*edx$",
+        "^cmovl\\s+ecx,\\s*eax$"
+      ],
+      "b_absent": [
+        "^mov\\s+eax,\\s*0$",
+        "^sub\\b"
+      ],
+      "summary": "Clamping (a - b) < 0 emits flag-preserving mov eax, 0 + sub + cmovs; direct threshold (a < b) emits xor eax, eax + cmp + cmovl."
+    }
+  }
+}

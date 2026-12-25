@@ -1,0 +1,56 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_avx2_fma231_zero_movaps",
+  "title": "On MSVC 19.29 x64 /O2 /arch:AVX2, /fp:fast contracts (a*b+c)*d+a into two vfmadd231ss with zero vmovaps while /fp:precise keeps vmulss + vaddss",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "register-swap"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "avx2",
+    "fma",
+    "fp-fast"
+  ],
+  "fix": "When MSVC 19.29 /arch:AVX2 emits clean vfmadd231ss chains with zero vmovaps copies instead of vmulss + vaddss, enable /fp:fast (note MSVC 19.16 emitted vfmadd213ss with three extra vmovaps copies for the same expression).",
+  "body": "Under `/O2 /arch:AVX2 /fp:precise`, MSVC 19.29 preserves IEEE rounding between multiplies and adds (`vmulss`, `vaddss`, `vmulss`, `vaddss`, `ret 0`). Enabling `/fp:fast` contracts `(a * b + c) * d + a` into just two `vfmadd231ss` instructions (`vfmadd231ss xmm2, xmm1, xmm0; vfmadd231ss xmm0, xmm3, xmm2; ret 0`) with zero `vmovaps` register copies — improving over MSVC 19.16, which emitted `vfmadd213ss` plus three `vmovaps` copies on the exact same source.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /arch:AVX2 /fp:precise",
+    "flags_b": "/O2 /GS- /arch:AVX2 /fp:fast",
+    "source_a": "extern \"C\" float probe_fn(float a, float b, float c, float d) {\n    return (a * b + c) * d + a;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vmulss\\s+",
+        "^vaddss\\s+"
+      ],
+      "a_absent": [
+        "^vfmadd"
+      ],
+      "b_contains": [
+        "^vfmadd231ss\\s+xmm2,\\s*xmm1,\\s*xmm0$",
+        "^vfmadd231ss\\s+xmm0,\\s*xmm3,\\s*xmm2$"
+      ],
+      "b_absent": [
+        "^vmovaps\\b",
+        "^vmulss\\b",
+        "^vaddss\\b"
+      ],
+      "summary": "/arch:AVX2 /fp:precise emits vmulss + vaddss; /fp:fast on MSVC 19.29 contracts to two vfmadd231ss with zero vmovaps."
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_byte_store_coalesce_vs_volatile",
+  "title": "On MSVC 19.16 x64 /O2, four adjacent constant byte stores coalesce into one dword store unless the destination is volatile",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "dead-store"
+  ],
+  "patterns": [
+    "byte-store",
+    "width-extend"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "byte-store",
+    "store-coalescing",
+    "volatile"
+  ],
+  "fix": "When MSVC 19.16 merges four consecutive uint8_t constant writes into a single mov dword ptr [rcx], imm32 but the target emits four mov byte ptr writes, check whether the pointer is volatile or whether an intervening barrier prevents store coalescing.",
+  "body": "Under `/O2`, MSVC 19.16 merges four contiguous constant `uint8_t` writes (`p[0]=1..p[3]=4`) into a single little-endian 32-bit immediate store `mov dword ptr [rcx], 67305985` (`0x04030201`). Qualifying the destination pointer as `volatile uint8_t*` forbids width widening and coalescing, preserving all four individual `mov byte ptr [rcx+i]` stores.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "#include <stdint.h>\nextern \"C\" void probe_fn(uint8_t* p) {\n    p[0] = 1;\n    p[1] = 2;\n    p[2] = 3;\n    p[3] = 4;\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" void probe_fn(volatile uint8_t* p) {\n    p[0] = 1;\n    p[1] = 2;\n    p[2] = 3;\n    p[3] = 4;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+dword ptr \\[rcx\\],\\s*67305985$"
+      ],
+      "a_absent": [
+        "^mov\\s+byte ptr\\b"
+      ],
+      "b_contains": [
+        "^mov\\s+byte ptr \\[rcx\\],\\s*1$",
+        "^mov\\s+byte ptr \\[rcx\\+3\\],\\s*4$"
+      ],
+      "b_absent": [
+        "^mov\\s+dword ptr\\b"
+      ],
+      "summary": "Plain uint8_t* coalesces 4 byte writes into mov dword ptr [rcx], 67305985; volatile uint8_t* emits 4 mov byte ptr stores."
+    }
+  }
+}
