@@ -1,0 +1,48 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_null_const_ref_vs_ptr_param",
+  "title": "On MSVC 19.16 x64 /O2, passing a struct parameter by const reference vs const pointer produces byte-identical assembly",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "register-swap",
+    "load-order"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "reference-vs-pointer",
+    "null-result"
+  ],
+  "fix": "Do not spend tries switching between const T& and const T* parameters to fix load order or register allocation on MSVC 19.16 x64; both lower identically through rcx when no null check is added.",
+  "body": "Measured null result: on MSVC 19.16 x64 `/O2`, taking a 16-byte `Vec4` parameter as `const Vec4&` vs `const Vec4*` compiles to the exact same 6 instructions (`movss xmm0, [rcx+12]; movss xmm1, [rcx+4]; mulss xmm0, [rcx+8]; mulss xmm1, [rcx]; addss xmm0, xmm1; ret 0`). Only mangled symbol names (if C++ linkage) or an explicit null check on the pointer side can distinguish them.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "struct Vec4 { float x, y, z, w; };\nfloat probe_fn(const Vec4& v) {\n    return v.x * v.y + v.z * v.w;\n}\n",
+    "source_b": "struct Vec4 { float x, y, z, w; };\nfloat probe_fn(const Vec4* v) {\n    return v->x * v->y + v->z * v->w;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": false,
+      "asm_same": true,
+      "a_contains": [
+        "^movss\\s+xmm0,\\s*dword ptr \\[rcx\\+12\\]$",
+        "^addss\\s+xmm0,\\s*xmm1$"
+      ],
+      "b_contains": [
+        "^movss\\s+xmm0,\\s*dword ptr \\[rcx\\+12\\]$",
+        "^addss\\s+xmm0,\\s*xmm1$"
+      ],
+      "summary": "Measured null result: const Vec4& and const Vec4* parameters emit identical 6-instruction x64 assembly on MSVC 19.16 /O2."
+    }
+  }
+}

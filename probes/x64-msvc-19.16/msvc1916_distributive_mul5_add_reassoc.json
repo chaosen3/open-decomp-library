@@ -25,7 +25,7 @@
     "rol"
   ],
   "fix": "When MSVC 19.16+ emits add reg, -86135020 (0xfaddaf14) before lea reg, [reg+reg*4], multiply the addend by 5 mod 2^32 (0xe6546b64) to recover the original h * 5 + C source expression.",
-  "body": "In a tight 32-bit Murmur-style hash loop (`h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u`), MSVC 19.16 x64 /O2 algebraically reassociates `(x * 5) + 0xe6546b64` into `(x + 0xfaddaf14) * 5` using the multiplicative inverse of 5 modulo 2^32, emitting `add r8d, -86135020` followed by `lea r8d, [r8+r8*4]`, folding the input load into `imul eax, dword ptr [r9], ...`, replacing `dec` with `sub rdx, 1`, and preserving `rol` (unlike later compilers that normalize to `ror`). When the addend is a runtime parameter instead of a compile-time constant, the compiler cannot factor out 5 and emits `lea` before `add`.",
+  "body": "In a tight 32-bit Murmur-style hash loop (`h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u`), MSVC 19.16 x64 `/O2` folds the input load into `imul eax, dword ptr [r9], ...` during `Lower`, then post-color `SsaOptimize` (inside `LateGlobalOptimizePostColor`) algebraically reassociates `(x * 5) + 0xe6546b64` into `(x + 0xfaddaf14) * 5` via the mod-2^32 inverse of 5 (`add r8d, -86135020` before `lea r8d, [r8+r8*4]`), restores `dec rdx` to `sub rdx, 1`, and preserves `rol`. When the addend is a runtime parameter instead of a compile-time constant, the compiler cannot factor out 5 and emits `lea` before `add`.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

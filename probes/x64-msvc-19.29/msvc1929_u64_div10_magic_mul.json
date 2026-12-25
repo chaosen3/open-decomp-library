@@ -1,0 +1,55 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_u64_div10_magic_mul",
+  "title": "On MSVC 19.29 x64 /O2, unsigned uint64 division by constant 10 lowers to 128-bit magic mul 0xcccccccccccccccd + shr rdx, 3 while runtime divisor emits div",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "constant-load",
+    "extent"
+  ],
+  "patterns": [
+    "imm-diff"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "magic-division",
+    "uint64"
+  ],
+  "fix": "When MSVC 19.29 emits mov rax, -3689348814741910323 (0xcccccccccccccccd); mul r64; shr rdx, 3, recover it as unsigned 64-bit integer division x / 10ULL.",
+  "body": "For compile-time 64-bit unsigned division by 10 (`x / 10ULL`), MSVC 19.29 `/O2` replaces slow 64-bit `div` with a single 128-bit widening unsigned multiply (`mov rax, -3689348814741910323` = `0xcccccccccccccccd`; `mul rcx`; `shr rdx, 3`; `mov rax, rdx`). When the divisor is a runtime `uint64_t` parameter (`x / d`), the compiler must emit `xor edx, edx` + `div r8`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nextern \"C\" uint64_t probe_fn(uint64_t x) {\n    return x / 10ULL;\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" uint64_t probe_fn(uint64_t x, uint64_t d) {\n    return x / d;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+rax,\\s*-3689348814741910323$",
+        "^mul\\s+rcx$",
+        "^shr\\s+rdx,\\s*3$"
+      ],
+      "a_absent": [
+        "^div\\b"
+      ],
+      "b_contains": [
+        "^xor\\s+edx,\\s*edx$",
+        "^div\\s+"
+      ],
+      "b_absent": [
+        "^mul\\b",
+        "-3689348814741910323"
+      ],
+      "summary": "Constant uint64 x / 10ULL lowers to magic 128-bit mul + shr rdx, 3; runtime x / d emits xor edx, edx + div."
+    }
+  }
+}

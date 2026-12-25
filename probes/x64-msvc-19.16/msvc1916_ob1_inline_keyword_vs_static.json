@@ -1,0 +1,51 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_ob1_inline_keyword_vs_static",
+  "title": "On MSVC 19.16 x64 /O2 /Ob1, a static inline helper inlines at both callsites whereas the identical static helper without inline stays outlined",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "inlining",
+    "flags"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "inlining",
+    "ob1"
+  ],
+  "fix": "Under /Ob1 (only __inline), MSVC 19.16 refuses to auto-inline plain static helpers regardless of size; add inline (or switch to /Ob2) when the target inlined a tiny static helper.",
+  "body": "When `/O2` is paired with `/Ob1`, MSVC 19.16 restricts inlining strictly to functions explicitly marked `inline`/`__inline` (or implicitly inline class members). A 1-line `static inline` bit-mixer called twice in `probe_fn` inlines completely (zero `call` instructions, no stack frame), whereas removing the `inline` keyword leaves both callsites outlined as two `call ?mix@@yaiii@z` instructions with a 40-byte frame (`sub rsp, 40`).",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /Ob1 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nstatic inline uint32_t mix(uint32_t x, uint32_t y) {\n    return (x * 31u + y) ^ (x >> 3);\n}\nextern \"C\" uint32_t probe_fn(uint32_t a, uint32_t b) {\n    return mix(a, b) + mix(b, a);\n}\n",
+    "source_b": "#include <stdint.h>\nstatic uint32_t mix(uint32_t x, uint32_t y) {\n    return (x * 31u + y) ^ (x >> 3);\n}\nextern \"C\" uint32_t probe_fn(uint32_t a, uint32_t b) {\n    return mix(a, b) + mix(b, a);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^imul\\s+eax,\\s*ecx,\\s*31$"
+      ],
+      "a_absent": [
+        "^call\\s+"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*40$"
+      ],
+      "b_min_count": {
+        "^call\\s+": 2
+      },
+      "summary": "Under /O2 /Ob1, static inline mix() inlines (0 calls); plain static mix() stays outlined (2 calls)."
+    }
+  }
+}

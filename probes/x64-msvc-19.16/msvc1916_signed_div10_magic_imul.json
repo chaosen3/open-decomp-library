@@ -1,0 +1,58 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_signed_div10_magic_imul",
+  "title": "On MSVC 19.16 x64 /O2, signed int32 division by constant 10 lowers to magic imul 0x66666667 + sar + sign fixup while a runtime divisor emits cdq + idiv",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "constant-load",
+    "extent"
+  ],
+  "patterns": [
+    "imm-diff",
+    "width-extend"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "magic-division",
+    "imul"
+  ],
+  "fix": "When MSVC 19.16 emits mov eax, 1717986919 (0x66666667); imul r32; sar edx, 2; mov eax, edx; shr eax, 31; add eax, edx, recover it as signed int32_t division x / 10 rather than manual fixed-point arithmetic.",
+  "body": "For a compile-time non-power-of-two signed 32-bit divisor (`x / 10`), MSVC 19.16 `/O2` replaces `idiv` with Granlund-Montgomery magic-number multiplication: `mov eax, 1717986919` (`0x66666667`), single-operand widening `imul ecx`, arithmetic shift `sar edx, 2`, and negative-dividend rounding adjustment (`mov eax, edx; shr eax, 31; add eax, edx`). When the divisor is a runtime parameter (`x / d`), the compiler must emit `cdq` + `idiv r8d`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nextern \"C\" int32_t probe_fn(int32_t x) {\n    return x / 10;\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" int32_t probe_fn(int32_t x, int32_t d) {\n    return x / d;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov\\s+eax,\\s*1717986919$",
+        "^imul\\s+ecx$",
+        "^sar\\s+edx,\\s*2$",
+        "^shr\\s+eax,\\s*31$"
+      ],
+      "a_absent": [
+        "^idiv\\b",
+        "^cdq$"
+      ],
+      "b_contains": [
+        "^cdq$",
+        "^idiv\\s+"
+      ],
+      "b_absent": [
+        "1717986919",
+        "^imul\\b"
+      ],
+      "summary": "Constant signed x / 10 lowers to magic imul 1717986919 + sar edx, 2 + sign fixup; runtime x / d emits cdq + idiv."
+    }
+  }
+}

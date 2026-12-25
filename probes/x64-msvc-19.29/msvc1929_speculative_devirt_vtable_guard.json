@@ -24,7 +24,7 @@
     "speculative-devirt"
   ],
   "fix": "When MSVC 19.29 emits lea + cmp + jne + direct call + indirect fallback for a virtual call in a loop, check whether the concrete type is locally visible (stack object / known construction) rather than an opaque base pointer parameter.",
-  "body": "Unlike MSVC 17.00 and MSVC 19.16 (which emitted plain indirect `call qword ptr [rax+8]`), MSVC 19.29 (VS 2019 16.11) emits guarded speculative devirtualization when dispatching virtual methods in a loop through base-class pointers initialized from local derived objects: it hoists the derived `update` addresses with `lea`, compares the loaded vtable slot (`cmp`), branches to a direct `call` on match with an indirect `call reg` fallback, and anchors the frame with `mov r11, rsp`. Passing opaque `Node*` parameters instead removes the speculative guard and emits pure indirect `call qword ptr [rax+8]`.",
+  "body": "Unlike MSVC 17.00 and MSVC 19.16 (which emitted plain indirect `call qword ptr [rax+8]`), MSVC 19.29 (VS 2019 16.11) performs guarded speculative devirtualization inside the `Inline` pass once constructor inlining exposes the concrete vtable stores on local derived objects: it hoists the derived `update` addresses with `lea`, compares the loaded vtable slot (`cmp`), branches to a direct `call` on match with an indirect `call reg` fallback, and anchors the frame with `mov r11, rsp` (`FgCodeMotion` -> `PreEncode`). Passing opaque `Node*` parameters instead removes the speculative guard and emits pure indirect `call qword ptr [rax+8]`.",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",

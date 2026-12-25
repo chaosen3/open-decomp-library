@@ -1,0 +1,54 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_nrvo_direct_sret_vs_branch_copy",
+  "title": "On MSVC 19.16 x64 /O2, returning a single named 32-byte local applies NRVO directly into rcx sret while a conditional two-local return allocates stack copies",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "frame-size",
+    "stack-layout"
+  ],
+  "patterns": [
+    "return-shape",
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "nrvo",
+    "sret"
+  ],
+  "fix": "To match direct sret forwarding without stack buffers or movups copies on MSVC 19.16, return a single named local along all control-flow paths so NRVO fires; returning distinct locals on different branches disables NRVO.",
+  "body": "For a 32-byte aggregate returned via the hidden Win64 `sret` pointer in `rcx`, MSVC 19.16's `MscRVOProcessFunc` pass applies Named Return Value Optimization (NRVO) when a single named local `r` is populated and returned: the compiler forwards `rcx` directly into `fill(&r, k)` with a minimal 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. When a branch returns two distinct local variables (`a` vs `b`), `MscRVOProcessFunc` skips NRVO, growing the frame to `sub rsp, 96` to materialize both structs on the stack and copying the chosen one into `[rdi]` via `movups`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "struct Big { float v[8]; };\nextern \"C\" void fill(Big*, int);\nextern \"C\" Big probe_fn(int k) {\n    Big r;\n    fill(&r, k);\n    return r;\n}\n",
+    "source_b": "struct Big { float v[8]; };\nextern \"C\" void fill(Big*, int);\nextern \"C\" Big probe_fn(int k) {\n    Big a, b;\n    fill(&a, k);\n    fill(&b, k + 1);\n    if (k > 0) return a;\n    return b;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*32$",
+        "^mov\\s+rax,\\s*rbx$"
+      ],
+      "a_absent": [
+        "^movups\\b"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*96$",
+        "^movups\\s+xmm0,"
+      ],
+      "b_min_count": {
+        "^movups\\s+": 4
+      },
+      "summary": "Single named local return applies NRVO directly into rcx sret (sub rsp, 32, zero movups); conditional two-local return disables NRVO (sub rsp, 96, movups copies)."
+    }
+  }
+}

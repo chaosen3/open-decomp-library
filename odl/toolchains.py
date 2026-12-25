@@ -553,11 +553,14 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
 
 
 def resolve_toolchain(name: str, registry: dict[str, Toolchain]) -> Toolchain | None:
-    """Resolve by exact ID or alias (case-insensitive)."""
+    """Resolve by exact ID first, then highest-version alias match (case-insensitive)."""
     low = (name or "").strip().lower()
     if not low:
         return None
     for tc in registry.values():
-        if tc.id.lower() == low or any(a.lower() == low for a in tc.aliases):
+        if tc.id.lower() == low:
             return tc
+    alias_hits = [tc for tc in registry.values() if any(a.lower() == low for a in tc.aliases)]
+    if alias_hits:
+        return max(alias_hits, key=lambda tc: _version_sort_key(tc.version))
     return None

@@ -1,0 +1,47 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_null_pre_vs_post_increment_loop",
+  "title": "On MSVC 19.29 x64 /O2, using ++i vs i++ on a uint32_t loop induction variable produces byte-identical auto-vectorized assembly",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "loop-rotation"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "loop",
+    "null-result"
+  ],
+  "fix": "Do not spend tries rewriting ++i vs i++ on primitive integer loop counters on MSVC 19.29 /O2; both lower to identical IR and byte-identical auto-vectorized assembly.",
+  "body": "Measured null result: on MSVC 19.29 x64 `/O2`, writing `for (uint32_t i = 0; i < n; ++i)` vs `for (uint32_t i = 0; i < n; i++)` over a scalar `uint32_t` array sum compiles to byte-identical 74-instruction auto-vectorized SSE4.1/SSE2 assembly (`pmulld` + `paddd` guarded by `__isa_available`).",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nextern \"C\" uint32_t probe_fn(const uint32_t* p, uint32_t n) {\n    uint32_t s = 0;\n    for (uint32_t i = 0; i < n; ++i) {\n        s += p[i] * 3u;\n    }\n    return s;\n}\n",
+    "source_b": "#include <stdint.h>\nextern \"C\" uint32_t probe_fn(const uint32_t* p, uint32_t n) {\n    uint32_t s = 0;\n    for (uint32_t i = 0; i < n; i++) {\n        s += p[i] * 3u;\n    }\n    return s;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": false,
+      "asm_same": true,
+      "a_contains": [
+        "^pmulld\\s+xmm0,\\s*xmm3$",
+        "^paddd\\s+"
+      ],
+      "b_contains": [
+        "^pmulld\\s+xmm0,\\s*xmm3$",
+        "^paddd\\s+"
+      ],
+      "summary": "Measured null result: ++i vs i++ on a uint32_t loop counter compiles to byte-identical 74-instruction assembly on MSVC 19.29 /O2."
+    }
+  }
+}

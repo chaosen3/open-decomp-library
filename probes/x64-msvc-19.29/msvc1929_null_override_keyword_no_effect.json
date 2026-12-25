@@ -1,0 +1,49 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_null_override_keyword_no_effect",
+  "title": "On MSVC 19.29 x64 /O2, adding or removing the C++ override specifier on a virtual method produces byte-identical assembly",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "inlining",
+    "tail-call"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "vtable",
+    "override",
+    "null-result"
+  ],
+  "fix": "Do not spend tries adding or removing override on derived virtual methods to affect devirtualization or tail-call codegen on MSVC 19.29; override is purely a compile-time signature check (use final to enable devirtualization).",
+  "body": "Measured null result: unlike `final` (which permits devirtualization through concrete derived pointers), the C++11 `override` specifier is purely a front-end signature check and emits zero codegen difference on MSVC 19.29 `/O2`. Both sides lower `p->eval(x)` to the identical 2-instruction virtual tail-call (`mov rax, qword ptr [rcx]; rex_jmp qword ptr [rax]`).",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "struct Base {\n    virtual int eval(int x) = 0;\n};\nstruct Impl : Base {\n    int k;\n    int eval(int x) override { return x * k + 3; }\n};\nextern \"C\" int probe_fn(Base* p, int x) {\n    return p->eval(x);\n}\n",
+    "source_b": "struct Base {\n    virtual int eval(int x) = 0;\n};\nstruct Impl : Base {\n    int k;\n    int eval(int x) { return x * k + 3; }\n};\nextern \"C\" int probe_fn(Base* p, int x) {\n    return p->eval(x);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": false,
+      "asm_same": true,
+      "a_contains": [
+        "^mov\\s+rax,\\s*qword ptr \\[rcx\\]$",
+        "^rex_jmp\\s+qword ptr \\[rax\\]$"
+      ],
+      "b_contains": [
+        "^mov\\s+rax,\\s*qword ptr \\[rcx\\]$",
+        "^rex_jmp\\s+qword ptr \\[rax\\]$"
+      ],
+      "summary": "Measured null result: override vs no-override on a virtual method compiles to byte-identical 2-instruction assembly on MSVC 19.29."
+    }
+  }
+}

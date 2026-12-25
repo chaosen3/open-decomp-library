@@ -23,7 +23,7 @@
     "ob3"
   ],
   "fix": "If an MSVC 19.29 target inlines medium multi-callsite helpers that stay outlined under /O2 (/Ob2), check whether the translation unit was built with /Ob3 (introduced in VS 2019 16.3 / MSVC 19.23).",
-  "body": "Visual Studio 2019 (MSVC 19.2x) introduced `/Ob3` for more aggressive inlining than `/O2`'s default `/Ob2`. On a ~120-byte static helper containing a bounded 8-iteration loop invoked at three callsites, `/O2 /Ob2` leaves the helper outlined (3 `call` instructions), whereas `/O2 /Ob3` inlines all three callsites completely (0 `call` instructions).",
+  "body": "Visual Studio 2019 (MSVC 19.2x) introduced `/Ob3` to raise the `Inline` pass cost budget above `/O2`'s default `/Ob2`. On a ~120-byte static helper containing a bounded 8-iteration loop invoked at three callsites, `/O2 /Ob2` leaves the helper outlined (3 `call` instructions), whereas `/O2 /Ob3` inlines all three callsites completely (0 `call` instructions).",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",

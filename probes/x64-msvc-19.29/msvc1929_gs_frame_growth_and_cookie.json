@@ -1,0 +1,50 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_gs_frame_growth_and_cookie",
+  "title": "On MSVC 19.29 x64 /O2, /GS on a local int[8] + address-taken scalar grows the frame from 72 to 88 bytes and adds __security_cookie + __security_check_cookie",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "frame-size",
+    "stack-layout",
+    "flags"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "gs-cookie",
+    "stack-frame"
+  ],
+  "fix": "When an MSVC 19.29 function with an address-taken local array has +16 B larger sub rsp and __security_cookie/__security_check_cookie around the call, toggle /GS vs /GS- rather than adding dummy stack padding.",
+  "body": "Under `/O2 /GS` on MSVC 19.29, a function with a local `int arr[8]` and address-taken scalar `int tag` receives a stack security canary (`__security_cookie` XOR `rsp` saved to `__$arraypad$[rsp]` and verified via `__security_check_cookie`), growing the stack allocation from `sub rsp, 72` (under `/GS-`) to `sub rsp, 88` to accommodate the canary slot while preserving 16-byte Win64 stack alignment.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS /GR-",
+    "flags_b": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nextern \"C\" int consume(int*, int*);\nextern \"C\" int probe_fn(int v) {\n    int arr[8];\n    int tag = v ^ 7;\n    arr[0] = v;\n    arr[7] = tag;\n    return consume(arr, &tag);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*88$",
+        "__security_cookie",
+        "__security_check_cookie"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*72$"
+      ],
+      "b_absent": [
+        "__security_cookie",
+        "__security_check_cookie"
+      ],
+      "summary": "/GS grows the frame from sub rsp, 72 to sub rsp, 88 and emits __security_cookie + __security_check_cookie; /GS- omits both."
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_avx2_autovec_int32_ymm",
+  "title": "On MSVC 19.29 x64 /O2, /arch:AVX2 auto-vectorizes an int32 __restrict add loop to 256-bit vpaddd ymm + vzeroupper instead of 128-bit paddd xmm",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "loop-rotation"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "avx2",
+    "auto-vectorization",
+    "ymm"
+  ],
+  "fix": "When an MSVC 19.29 integer loop emits 256-bit vmovdqu/vpaddd ymm with a 32-element threshold and vzeroupper epilogue, build with /arch:AVX2 rather than default SSE2.",
+  "body": "Under default `/O2` (SSE2), MSVC 19.29 auto-vectorizes a `__restrict` `int32_t` array addition loop into 4x-unrolled 128-bit `movdqu` + `paddd` xmm operations with a 16-element trip guard (`cmp r9d, 16`). Enabling `/arch:AVX2` widens the vector body to 4x-unrolled 256-bit `vmovdqu` + `vpaddd` ymm operations with a 32-element guard (`cmp r9d, 32`) and a `vzeroupper` epilogue.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "flags_b": "/O2 /GS- /GR- /arch:AVX2",
+    "source_a": "#include <stdint.h>\nextern \"C\" void probe_fn(int32_t* __restrict dst, const int32_t* __restrict a, const int32_t* __restrict b, uint32_t n) {\n    for (uint32_t i = 0; i < n; ++i) {\n        dst[i] = a[i] + b[i];\n    }\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^cmp\\s+r9d,\\s*16$",
+        "^paddd\\s+xmm"
+      ],
+      "a_absent": [
+        "\\bymm[0-9]+\\b",
+        "^vzeroupper$"
+      ],
+      "b_contains": [
+        "^cmp\\s+r9d,\\s*32$",
+        "^vpaddd\\s+ymm",
+        "^vzeroupper$"
+      ],
+      "b_absent": [
+        "^paddd\\b"
+      ],
+      "summary": "Default /O2 auto-vectorizes to 128-bit paddd xmm (stride 16); /arch:AVX2 widens to 256-bit vpaddd ymm (stride 32) plus vzeroupper."
+    }
+  }
+}

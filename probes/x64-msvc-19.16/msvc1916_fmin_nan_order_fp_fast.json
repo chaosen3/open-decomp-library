@@ -26,7 +26,7 @@
     "nan-semantics"
   ],
   "fix": "When MSVC 19.16+ emits minss xmm1, xmm0 + movaps xmm0, xmm1 instead of minss xmm0, xmm1, either swap the ternary NaN tie-break order ((a < b) ? a : b vs (b < a) ? b : a) or check /fp:precise vs /fp:fast.",
-  "body": "Unlike MSVC 17.00 (VS 2012), which lowered float min/max ternaries to comiss plus a conditional branch, MSVC 19.16 (VS 2017) lowers (b < a) ? b : a branchlessly to minss. Because x86 minss dst, src returns src when either operand is NaN, /fp:precise preserves C++ NaN tie-breaking by placing a (xmm0) as the second operand (minss xmm1, xmm0) and copying the result back with movaps xmm0, xmm1. Under /fp:fast, the compiler assumes no NaNs and collapses the sequence to a single minss xmm0, xmm1.",
+  "body": "Unlike MSVC 17.00 (VS 2012), which lowered float min/max ternaries to comiss plus a conditional branch, MSVC 19.16 (VS 2017) folds (b < a) ? b : a in round 1 of pre-lower SsaOptimize and lowers it branchlessly to minss in Lower. Because x86 minss dst, src returns src when either operand is NaN, /fp:precise preserves C++ NaN tie-breaking by placing a (xmm0) as the second operand (minss xmm1, xmm0) and copying the result back with movaps xmm0, xmm1. Under /fp:fast, the compiler assumes no NaNs and collapses the sequence to a single minss xmm0, xmm1.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

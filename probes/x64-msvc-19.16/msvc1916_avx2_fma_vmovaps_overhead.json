@@ -1,0 +1,60 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_avx2_fma_vmovaps_overhead",
+  "title": "On MSVC 19.16 x64 /O2 /arch:AVX2, /fp:fast contracts (a*b+c)*d+a to vfmadd213ss with three vmovaps copies while /fp:precise keeps vmulss + vaddss",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "register-swap"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "avx2",
+    "fma",
+    "fp-fast"
+  ],
+  "fix": "When MSVC 19.16 emits vmovaps register copies around vfmadd213ss under /arch:AVX2, check /fp:fast vs /fp:precise (note MSVC 19.29 collapses the same chain to vfmadd231ss with zero vmovaps).",
+  "body": "Under `/O2 /arch:AVX2 /fp:precise`, MSVC 19.16 (VS 2017) forbids FMA contraction and lowers `(a * b + c) * d + a` to four 3-operand VEX instructions (`vmulss`, `vaddss`, `vmulss`, `vaddss`, 5 insns total) with zero `vmovaps`. Enabling `/fp:fast` contracts the multiply-adds into two `vfmadd213ss` instructions, but 19.16's register allocator still emits three `vmovaps` copies (`vmovaps xmm5, xmm0`, `vmovaps xmm4, xmm1`, `vmovaps xmm0, xmm3`) to preserve reused inputs — a signature 19.16 pattern eliminated by 19.29's `vfmadd231ss` selection.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /arch:AVX2 /fp:precise",
+    "flags_b": "/O2 /GS- /arch:AVX2 /fp:fast",
+    "source_a": "extern \"C\" float probe_fn(float a, float b, float c, float d) {\n    return (a * b + c) * d + a;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vmulss\\s+",
+        "^vaddss\\s+"
+      ],
+      "a_absent": [
+        "^vfmadd",
+        "^vmovaps\\b"
+      ],
+      "b_contains": [
+        "^vfmadd213ss\\s+",
+        "^vmovaps\\s+"
+      ],
+      "b_min_count": {
+        "^vfmadd213ss\\s+": 2,
+        "^vmovaps\\s+": 3
+      },
+      "b_absent": [
+        "^vmulss\\b",
+        "^vaddss\\b"
+      ],
+      "summary": "/arch:AVX2 /fp:precise emits vmulss + vaddss with zero vmovaps; /fp:fast on 19.16 contracts to vfmadd213ss with three vmovaps copies."
+    }
+  }
+}

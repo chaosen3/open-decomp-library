@@ -399,10 +399,11 @@ _SSE_COMM = re.compile(
     re.I,
 )
 _REG_COPY = re.compile(
-    r"^(?:mov|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd)\s+([^,\[\s]+),\s*([^,\[\s]+)$",
+    r"^v?(?:mov|movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd)\s+([^,\[\s]+),\s*([^,\[\s]+)$",
     re.I,
 )
 _TWO_OP_REG = re.compile(r"^([a-z0-9._]+)\s+([^,\[\s]+),\s*([^,\[\s]+)$", re.I)
+_THREE_OP_REG = re.compile(r"^([a-z0-9._]+)\s+([^,\[\s]+),\s*([^,\[\s]+),\s*([^,\[\s]+)$", re.I)
 _WRITE_FIRST_REG = re.compile(r"^([a-z0-9._]+)\s+([^,\[\s]+)\s*,", re.I)
 
 
@@ -473,7 +474,7 @@ def _pair_copy_comm_swaps(pairs: list[tuple[str, str]], pack: isam.IsaPack) -> l
     return found
 
 
-_NO_WRITE = ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd")
+_NO_WRITE = ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd", "vucomiss", "vucomisd", "vcomiss", "vcomisd")
 
 
 def _traded_reg_swaps(rows: list, pack: isam.IsaPack) -> list[str]:
@@ -538,6 +539,9 @@ def _operand_swap(l: str, r: str) -> bool:
     """True when two rows hold the same operands in a different order (`mulss a, b` / `mulss b, a`, `[a+b]` / `[b+a]`)."""
     if l == r or l.split(" ")[0] != r.split(" ")[0]:
         return False
+    m3l, m3r = _THREE_OP_REG.match(l), _THREE_OP_REG.match(r)
+    if m3l and m3r and _COMMUTATIVE.match(l):
+        return m3l.group(2) == m3r.group(2) and m3l.group(3) == m3r.group(4) and m3l.group(4) == m3r.group(3)
     toks = [sorted(re.findall(r"[^\s,+\[\]()]+", x)) for x in (l, r)]
     if toks[0] != toks[1]:
         return False
@@ -760,7 +764,25 @@ _BSTORE_X = re.compile(r"^mov (?:byte ptr \[(?!e?r?[sb]p)[^\]]+\], ?\S+|\[(?!e?r
 _LOCKED_X = re.compile(r"^(?:lock |cmpxchg|xadd |mfence|xchg [^,]*\[|xchg \[)")
 _EXT_X = re.compile(r"^(?:movzx|movsx|movsxd|cdqe|cwde|cbw|cdq)\b|^mov (?:[abcd]l|[sd]il|r\d+b|[abcd]x|[sd]i|r\d+w), (?:byte|word) ptr")
 _ARITH_X = re.compile(r"^(?:add|sub|shl|imul|inc|dec) ")
-_SIMD_X = re.compile(r"^(?:movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd|movlps|movhps|movq|movd|movlpd|movhpd) ")
+_SIMD_X = re.compile(
+    r"^v?(?:movaps|movups|movapd|movupd|movdqa|movdqu|movss|movsd|movlps|movhps|movq|movd|movlpd|movhpd|broadcasts[sd]|shufp[sd]|perm[a-z0-9]+) "
+)
+_VEX_SIMD = re.compile(
+    r"^v(?:mov[a-z]+|(?:add|sub|mul|div|min|max|and|or|xor|shuf|unpck|cmp|u?comi)[ps][sd]"
+    r"|f(?:n?m(?:add|sub))[0-9]{3}[ps][sd]|p(?:add|sub|mul|and|or|xor|shuf)[a-z0-9]*"
+    r"|broadcast[a-z0-9]+|perm[a-z0-9]+|zeroupper)\b"
+)
+_SSE_LEGACY = re.compile(
+    r"^(?:mov(?:aps|ups|apd|upd|dqa|dqu|ss|sd|lps|hps|lpd|hpd)"
+    r"|(?:add|sub|mul|div|min|max|and|or|xor|shuf|unpck|cmp|u?comi)[ps][sd]"
+    r"|p(?:add|sub|mul|and|or|xor|shuf)[a-z0-9]*)\b"
+)
+_FMINMAX_X = re.compile(r"^v?(?:min|max)[ps][sd]\b")
+_FCOMI_X = re.compile(r"^v?u?comis[sd]\b")
+_DEC_X = re.compile(r"^dec\s+[a-z0-9]+$")
+_SUB1_X = re.compile(r"^sub\s+[a-z0-9]+,\s*(?:1|0x1)$")
+_INC_X = re.compile(r"^inc\s+[a-z0-9]+$")
+_ADD1_X = re.compile(r"^add\s+[a-z0-9]+,\s*(?:1|0x1)$")
 _IMM = re.compile(r"^-?(?:0x[0-9a-f]+|\d+)$")
 _XORZ = re.compile(r"^xor ([a-z0-9]+), ?\1$")
 _MOVZ = re.compile(r"^mov ([a-z0-9]+), ?(?:0|0x0)$")
@@ -900,8 +922,21 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     lp_o, lp_n = _calls_before_loads(orig), _calls_before_loads(new)
     if lp_o != lp_n and any(pack.asm.call_ops.match(r) for r in orig + new):
         ctx["add_sym"]("load-order", "memory load count or load-vs-call placement differs across calls (aliasing/reload)", max(1, abs(len(lp_o) - len(lp_n))))
-    add_pat("cmov-vs-branch", abs(cnt(orig, lambda r: r.startswith("cmov")) - cnt(new, lambda r: r.startswith("cmov"))),
-            "cmov is used on one side more than the other")
+    cmov_o = [r.split(" ", 1)[0] for r in orig if r.startswith("cmov")]
+    cmov_n = [r.split(" ", 1)[0] for r in new if r.startswith("cmov")]
+    cmov_w = abs(len(cmov_o) - len(cmov_n))
+    if cmov_w == 0 and cmov_o and cmov_o != cmov_n:
+        cmov_w = len(cmov_o)
+    fm_o, fm_n = cnt(orig, _FMINMAX_X.match), cnt(new, _FMINMAX_X.match)
+    fc_o, fc_n = cnt(orig, _FCOMI_X.match), cnt(new, _FCOMI_X.match)
+    jc_o, jc_n = cnt(orig, pack.asm.branch_cond.match), cnt(new, pack.asm.branch_cond.match)
+    fmin_branch = (
+        abs(fm_o - fm_n)
+        if ((fm_o > fm_n and fc_n > fc_o and jc_n > jc_o) or (fm_n > fm_o and fc_o > fc_n and jc_o > jc_n))
+        else 0
+    )
+    add_pat("cmov-vs-branch", cmov_w + fmin_branch,
+            "cmov or branchless minss/maxss differs from conditional branches")
     zer = sum(1 for l, r in pairs if (_XORZ.match(l) and _MOVZ.match(r)) or (_XORZ.match(r) and _MOVZ.match(l)))
     add_pat("zero-idiom", zer, "xor reg, reg on one side and mov reg, 0 on the other")
     imm = 0
@@ -914,17 +949,24 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
                     imm += 1
     add_pat("imm-diff", imm, "the same instruction with a different immediate value")
     dco, dcn = cnt(orig, lambda r: r == "call"), cnt(new, lambda r: r == "call")
-    ico, icn = cnt(orig, lambda r: r.startswith("call ")), cnt(new, lambda r: r.startswith("call "))
-    add_pat("call-target", abs(dco - dcn) + abs(ico - icn), "the number or kind (direct, indirect) of calls differs")
+    imo, imn = cnt(orig, lambda r: r.startswith("call ") and "[" in r), cnt(new, lambda r: r.startswith("call ") and "[" in r)
+    iro, irn = cnt(orig, lambda r: r.startswith("call ") and "[" not in r), cnt(new, lambda r: r.startswith("call ") and "[" not in r)
+    add_pat("call-target", abs(dco - dcn) + abs(imo - imn) + abs(iro - irn),
+            "the number or kind (direct, indirect register, indirect memory) of calls differs")
     to, tn = cnt(orig, lambda r: r.startswith("test ")), cnt(new, lambda r: r.startswith("test "))
     po, pn = cnt(orig, lambda r: r.startswith("cmp ")), cnt(new, lambda r: r.startswith("cmp "))
     swapped = sum(
         1 for l, r in pairs
-        if l.startswith(("cmp ", "test ")) and l.split(" ")[0] == r.split(" ")[0] and ", " in l
+        if re.match(r"^(?:cmp|test|v?u?comis[sd]) ", l) and l.split(" ")[0] == r.split(" ")[0] and ", " in l
         and ", ".join(reversed(l.split(" ", 1)[1].split(", "))) == r.split(" ", 1)[1] and l != r
     )
-    add_pat("compare-form", swapped + (min(abs(to - tn), abs(po - pn)) if (to - tn) * (po - pn) < 0 else 0),
-            "test versus cmp, or compare operands swapped")
+    fcomp_minmax = (
+        abs(fc_o - fc_n)
+        if ((fc_o > fc_n and fm_n > fm_o) or (fc_n > fc_o and fm_o > fm_n))
+        else 0
+    )
+    add_pat("compare-form", swapped + fcomp_minmax + (min(abs(to - tn), abs(po - pn)) if (to - tn) * (po - pn) < 0 else 0),
+            "test versus cmp, comiss/ucomiss vs minss/maxss, or compare operands swapped")
     pp = lambda rs: [r for r in rs if r.startswith(("push ", "pop "))]
     so_, sn_ = pp(orig), pp(new)
     if so_ != sn_ and sorted(so_) == sorted(sn_):
@@ -932,7 +974,12 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     go = [r.split(" ", 1)[0] for r in orig if _SIMD_X.match(r)]
     gn = [r.split(" ", 1)[0] for r in new if _SIMD_X.match(r)]
     kinds = set(go) ^ set(gn)
-    add_pat("simd-move", sum(go.count(k) + gn.count(k) for k in kinds), "different SSE move instructions are used")
+    vex_o, vex_n = cnt(orig, _VEX_SIMD.match), cnt(new, _VEX_SIMD.match)
+    sse_o, sse_n = cnt(orig, _SSE_LEGACY.match), cnt(new, _SSE_LEGACY.match)
+    vex_mismatch = abs(vex_o - vex_n) if ((vex_o > 0) != (vex_n > 0) and (sse_o > 0 or sse_n > 0)) else 0
+    if vex_mismatch:
+        ctx["add_sym"]("flags", "one side uses AVX/VEX/FMA instructions while the other uses legacy SSE (/arch:AVX2 mismatch)", vex_mismatch)
+    add_pat("simd-move", sum(go.count(k) + gn.count(k) for k in kinds) + vex_mismatch, "different SSE/AVX move or VEX vector encodings are used")
     sse_sw = sum(1 for l, r in pairs if _sse_row_swap(l, r, pack))
     # Also detect memory-folded commutative SSE swaps:
     # e.g. `movaps xmm0, [m]; mulps xmm0, xmm1` vs `mulps xmm1, [m]`
@@ -962,8 +1009,18 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     add_pat("sse-operand-swap", sse_sw, "commutative SSE/XMM instructions (addps/mulps/andps/addss/mulss) have swapped or memory-folded operands")
     lo, ln = cnt(orig, lambda r: r.startswith("lea ")), cnt(new, lambda r: r.startswith("lea "))
     ao, an = cnt(orig, _ARITH_X.match), cnt(new, _ARITH_X.match)
-    if (lo < ln and ao > an) or (ln < lo and an > ao):
-        add_pat("lea-arith", abs(lo - ln), "lea on one side where the other uses add, sub, shl, or imul")
+    lea_w = abs(lo - ln) if ((lo < ln and ao > an) or (ln < lo and an > ao)) else 0
+    dec_o, dec_n = cnt(orig, _DEC_X.match), cnt(new, _DEC_X.match)
+    sub1_o, sub1_n = cnt(orig, _SUB1_X.match), cnt(new, _SUB1_X.match)
+    inc_o, inc_n = cnt(orig, _INC_X.match), cnt(new, _INC_X.match)
+    add1_o, add1_n = cnt(orig, _ADD1_X.match), cnt(new, _ADD1_X.match)
+    step_w = 0
+    if (dec_o > dec_n and sub1_n > sub1_o) or (dec_n > dec_o and sub1_o > sub1_n):
+        step_w += max(abs(dec_o - dec_n), abs(sub1_o - sub1_n))
+    if (inc_o > inc_n and add1_n > add1_o) or (inc_n > inc_o and add1_o > add1_n):
+        step_w += max(abs(inc_o - inc_n), abs(add1_o - add1_n))
+    if lea_w + step_w:
+        add_pat("lea-arith", lea_w + step_w, "lea on one side where the other uses add, sub, shl, or imul, or sub/add 1 vs dec/inc")
 
 
 def _det_ppc_mwcc(ctx: dict[str, Any]) -> None:

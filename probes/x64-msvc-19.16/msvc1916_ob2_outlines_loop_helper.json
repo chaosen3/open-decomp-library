@@ -22,7 +22,7 @@
     "ob2"
   ],
   "fix": "On MSVC 19.16 /O2, medium bounded-loop helpers with multiple callsites stay outlined by default (unlike MSVC 17.00); add __forceinline if the target binary inlined all callsites.",
-  "body": "MSVC 19.16 tightened the /O2 (/Ob2) inliner cost model relative to MSVC 17.00 (VS 2012): a ~120-byte static helper containing a bounded 8-iteration loop called three times stays outlined as three `call` instructions in 19.16. Marking the helper `__forceinline` overrides the cost threshold and eliminates all three calls.",
+  "body": "MSVC 19.16 tightened the `Inline` pass `/O2` (`/Ob2`) cost model relative to MSVC 17.00 (VS 2012): a ~120-byte static helper containing a bounded 8-iteration loop called three times stays outlined as three `call` instructions in 19.16. Marking the helper `__forceinline` overrides the cost threshold and eliminates all three calls.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

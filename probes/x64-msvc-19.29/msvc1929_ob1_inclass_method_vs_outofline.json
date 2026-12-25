@@ -1,0 +1,49 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_ob1_inclass_method_vs_outofline",
+  "title": "On MSVC 19.29 x64 /O2 /Ob1, an in-class defined member function is implicitly inline and inlines while an out-of-line definition stays outlined",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "inlining",
+    "flags"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "inlining",
+    "ob1",
+    "member-function"
+  ],
+  "fix": "Under /Ob1, moving a small C++ method body from inside the struct/class definition to an out-of-line definition without inline prevents inlining; define it in-class (or mark inline) to match inlined code.",
+  "body": "Under `/O2 /Ob1` on MSVC 19.29, C++'s rule that member functions defined inside the class body are implicitly `inline` directly governs codegen: `Acc::step` defined inside `struct Acc` inlines completely at both callsites (11 instructions, zero `call`, no stack frame), whereas moving the exact same body out-of-line (`int Acc::step(int x) { ... }`) without `inline` leaves both callsites outlined as two `call ?step@acc@@qeaahh@z` instructions with callee-saved register spills.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /Ob1 /GS- /GR-",
+    "source_a": "struct Acc {\n    int s;\n    int step(int x) {\n        s = (s * 33 + x) ^ (x >> 2);\n        return s;\n    }\n};\nextern \"C\" int probe_fn(Acc* a, int x, int y) {\n    return a->step(x) + a->step(y);\n}\n",
+    "source_b": "struct Acc {\n    int s;\n    int step(int x);\n};\nint Acc::step(int x) {\n    s = (s * 33 + x) ^ (x >> 2);\n    return s;\n}\nextern \"C\" int probe_fn(Acc* a, int x, int y) {\n    return a->step(x) + a->step(y);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^imul\\s+r9d,\\s*dword ptr \\[rcx\\],\\s*33$"
+      ],
+      "a_absent": [
+        "^call\\s+"
+      ],
+      "b_min_count": {
+        "^call\\s+": 2
+      },
+      "summary": "Under /O2 /Ob1, in-class Acc::step is implicitly inline (0 calls); out-of-line Acc::step stays outlined (2 calls)."
+    }
+  }
+}

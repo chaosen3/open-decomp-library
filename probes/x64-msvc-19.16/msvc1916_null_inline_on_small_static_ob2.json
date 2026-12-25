@@ -1,0 +1,52 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_null_inline_on_small_static_ob2",
+  "title": "On MSVC 19.16 x64 /O2 (/Ob2), adding or removing inline on a small static helper produces byte-identical assembly",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "inlining"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "inlining",
+    "ob2",
+    "null-result"
+  ],
+  "fix": "Under /O2 (/Ob2), do not spend tries adding or removing the inline keyword on small static helpers — the compiler auto-inlines both identically; use __forceinline or __declspec(noinline) to force a change.",
+  "body": "Measured null result: unlike `/O2 /Ob1` (where omitting `inline` prevents inlining of a plain `static` helper), under default `/O2` (`/Ob2`) MSVC 19.16 auto-inlines a small `static` helper identically with or without the `inline` keyword, producing byte-identical 11-instruction assembly with zero `call` instructions.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <stdint.h>\nstatic inline uint32_t mix(uint32_t x, uint32_t y) {\n    return (x * 31u + y) ^ (x >> 3);\n}\nextern \"C\" uint32_t probe_fn(uint32_t a, uint32_t b) {\n    return mix(a, b) + mix(b, a);\n}\n",
+    "source_b": "#include <stdint.h>\nstatic uint32_t mix(uint32_t x, uint32_t y) {\n    return (x * 31u + y) ^ (x >> 3);\n}\nextern \"C\" uint32_t probe_fn(uint32_t a, uint32_t b) {\n    return mix(a, b) + mix(b, a);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": false,
+      "asm_same": true,
+      "a_contains": [
+        "^imul\\s+eax,\\s*ecx,\\s*31$"
+      ],
+      "a_absent": [
+        "^call\\s+"
+      ],
+      "b_contains": [
+        "^imul\\s+eax,\\s*ecx,\\s*31$"
+      ],
+      "b_absent": [
+        "^call\\s+"
+      ],
+      "summary": "Measured null result: under /O2 (/Ob2), static inline and plain static emit identical inlined assembly on MSVC 19.16."
+    }
+  }
+}

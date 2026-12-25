@@ -22,7 +22,7 @@
     "branchless"
   ],
   "fix": "To get branchless neg + and + cmove on MSVC 19.16+, keep the conditional negate pure with no memory write inside the if-block; a conditional store forces test + je.",
-  "body": "Starting in MSVC 19.16 (VS 2017), a pure conditional bit-mask negation `if (flags & 4u) v = -v;` lowers branchlessly to `neg eax; and dl, 4; cmove eax, ecx; ret 0` (retiring MSVC 17.00's `test` + `je` + `neg` branch and AMD `fatret 0`). Adding a conditional memory write inside the guarded block prevents if-conversion and restores a conditional jump (`test dl, 4; je ...`).",
+  "body": "Starting in MSVC 19.16 (VS 2017), round 2 of pre-lower `SsaOptimize` if-converts a pure conditional bit-mask negation `if (flags & 4u) v = -v;` and `Lower` emits branchless `neg eax; and dl, 4; cmove eax, ecx; ret 0` (while `Schedule` retires MSVC 17.00's AMD `fatret 0`). Adding a conditional memory write inside the guarded block prevents if-conversion and restores a conditional jump (`test dl, 4; je ...`).",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",
