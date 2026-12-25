@@ -178,6 +178,7 @@ class PipelineImportersTests(unittest.TestCase):
                 actor = store.Actor(member_id=m["id"], login="sync", is_admin=True, model="sync", harness="odl sync")
                 sr = importers.sync_from_upstream(oc, prof, str(bundle_out), actor)
                 self.assertEqual(sr["claims_imported"], 1)
+                self.assertEqual(sr["mode"], "import")     # a distilled board carries the board's ids, never mirrored
             finally:
                 oc.close()
 

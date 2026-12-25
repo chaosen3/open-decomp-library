@@ -36,6 +36,16 @@ REVIEW_VERDICTS = ("ai-approved", "needs-fixes", "rejected")
 
 ID_RE = re.compile(r"^L(\d{1,9})$", re.I)
 ROADMAP_ID_RE = re.compile(r"^RM(\d{3,9})$", re.I)
+# A database kept in step with an upstream library by `odl sync` (a mirror) holds the upstream's claims and
+# roadmaps under the upstream's own ids. What is posted on the mirror itself is numbered from here up, so a
+# local id can never be read as an upstream id, however many claims the upstream goes on to post.
+LOCAL_ID_BASE = 900_000_000
+SEED_TEAM = "seed"           # claim_labels.team of the labels seeding gives the rules it packages
+UPSTREAM_TEAM = "upstream"   # claim_labels.team of the label `up-<id>` that names a row's upstream claim
+UPSTREAM_LABEL_RE = re.compile(r"^up-l\d{1,9}$", re.I)
+SYNC_HARNESS = "odl sync"    # Actor.harness of rows that `odl sync` wrote
+SEED_HARNESSES = ("seed", "odl init", "odl serve")   # ... and of rows seeded from the repository's own files
+RESERVED_HARNESSES = frozenset(h.lower() for h in (SYNC_HARNESS, *SEED_HARNESSES))
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,63}$", re.I)
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,47}$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9.+_-]{0,31}$")
@@ -446,6 +456,9 @@ def init_db(conn: sqlite3.Connection, profile: profm.ProjectProfile | None = Non
     _migrate(conn)
     conn.executescript(_triggers_sql())
     conn.executescript(FTS_SCHEMA)
+    # A name for this library that its exports carry, so a mirror can tell its upstream from another library.
+    if conn.execute("SELECT 1 FROM meta WHERE key = 'library_id'").fetchone() is None:
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('library_id', ?)", (secrets.token_hex(16),))
     if profile:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('profile_id', ?)", (profile.id,))
         seed_profile_sections(conn, profile)
@@ -647,6 +660,60 @@ def upsert_github_member(
     return conn.execute("SELECT * FROM members WHERE login = ?", (login,)).fetchone()
 
 
+def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, value))
+
+
+def is_mirror(conn: sqlite3.Connection) -> bool:
+    """True when `odl sync` keeps this database as a mirror: upstream ids for upstream rows, local range for the rest."""
+    return get_meta(conn, "sync_mode") == "mirror"
+
+
+def set_aside_ids(conn: sqlite3.Connection, table: str) -> set[str]:
+    """The claims (or roadmaps) of this mirror that a sync moved from an upstream number to a local id."""
+    try:
+        got = json.loads(get_meta(conn, "sync_set_aside" + ("" if table == "claims" else "_" + table), "[]"))
+    except (ValueError, TypeError):
+        return set()
+    return {str(x) for x in got} if isinstance(got, list) else set()
+
+
+def local_high(conn: sqlite3.Connection, table: str) -> int:
+    """The highest local number (above `LOCAL_ID_BASE`) ever given to a row of `table` on this mirror."""
+    try:
+        return int(get_meta(conn, "local_high_" + table, "0") or 0)
+    except ValueError:
+        return 0
+
+
+def _next_seq(conn: sqlite3.Connection, table: str) -> int:
+    """The number for the next claim or roadmap made here (never one the upstream of a mirror could hand out)."""
+    if is_mirror(conn):
+        top = conn.execute(f"SELECT COALESCE(MAX(seq), 0) FROM {table} WHERE seq > ?", (LOCAL_ID_BASE,)).fetchone()[0] or 0
+        # (a local number is never given out twice: every sync records the highest one before it moves a row)
+        return max(top, LOCAL_ID_BASE, local_high(conn, table)) + 1
+    return (conn.execute(f"SELECT COALESCE(MAX(seq), 0) FROM {table}").fetchone()[0] or 0) + 1
+
+
+def _forced_seq(conn: sqlite3.Connection, table: str, forced_id: str, id_re: re.Pattern[str], fmt: str) -> tuple[int, str]:
+    """Check an id that `odl sync` asks for by name (the upstream's own) and return its number and normal form."""
+    m = id_re.match(str(forced_id or "").strip())
+    if not m:
+        raise StoreError(400, f"invalid upstream id {forced_id!r}")
+    seq = int(m.group(1))
+    if seq < 1 or seq > LOCAL_ID_BASE:
+        raise StoreError(400, f"upstream id {forced_id!r} is outside the range a mirror keeps for upstream ids")
+    new_id = fmt.format(seq)
+    if conn.execute(f"SELECT 1 FROM {table} WHERE seq = ? OR id = ?", (seq, new_id)).fetchone():
+        raise StoreError(409, f"{new_id} already exists here; it cannot be taken for an upstream row")
+    return seq, new_id
+
+
 def _log_event(conn: sqlite3.Connection, etype: str, ref_id: str, actor: Actor, summary: str) -> None:
     conn.execute(
         "INSERT INTO events(ts, type, ref_id, member_id, model, harness, summary) VALUES(?,?,?,?,?,?,?)",
@@ -685,6 +752,7 @@ def list_sections(conn: sqlite3.Connection, kind: str = "") -> list[dict[str, An
     sql = (
         "SELECT s.*, COUNT(cs.claim_id) AS claim_count "
         "FROM sections s LEFT JOIN claim_sections cs ON cs.section_slug = s.slug "
+        "AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = cs.claim_id) "      # (as the catalog counts)
     )
     params: list[Any] = []
     if kind:
@@ -960,7 +1028,22 @@ def resolve_claim_id(conn: sqlite3.Connection, ref: str) -> str:
     raise StoreError(404, f"claim {s!r} not found")
 
 
-def post_claim(conn: sqlite3.Connection, profile: profm.ProjectProfile, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
+def post_claim(
+    conn: sqlite3.Connection,
+    profile: profm.ProjectProfile,
+    actor: Actor,
+    data: dict[str, Any],
+    *,
+    forced_id: str | None = None,
+    from_sync: bool = False,
+    from_seed: bool = False,
+    infer_tags: bool = True,
+) -> dict[str, Any]:
+    """Post a claim. `forced_id` and `from_sync` are for `odl sync` alone (a mirror keeps the upstream's id, and
+    only sync may write the `upstream:` labels that say which upstream claim a row is). They are keywords the
+    callers that pass a request body never set, so no API or web write can choose an id or forge such a label.
+    `from_seed` is set by seeding (`importers.seed_synthetic_probes`), which alone may write labels of the team `seed`.
+    `infer_tags=False` (a mirror's copy of an upstream claim) stores the diff tags exactly as given."""
     title = _check_clean("title", data.get("title"))
     if not title or len(title) > 200 or "\n" in title:
         raise StoreError(400, "'title' is required (single line, max 200 chars)")
@@ -1019,23 +1102,33 @@ def post_claim(conn: sqlite3.Connection, profile: profm.ProjectProfile, actor: A
 
     # A claim with a compiler probe keeps the tags it was sent with, also when there are none: they come from the
     # compiled code. Only a claim made of words alone has its tags guessed from the words, and only where left out.
-    eff_syms = syms if syms or probe_obj else list(isam.infer_symptom_scores(pack, title, tags, body, fix))
-    eff_pats = pats if pats or probe_obj else list(isam.infer_pattern_scores(pack, title, tags, body, fix))
+    eff_syms = syms if syms or probe_obj or not infer_tags else list(isam.infer_symptom_scores(pack, title, tags, body, fix))
+    eff_pats = pats if pats or probe_obj or not infer_tags else list(isam.infer_pattern_scores(pack, title, tags, body, fix))
 
     sections = [str(s).strip().lower() for s in (data.get("sections") or []) if str(s).strip()]
     if not sections and isinstance(probe_obj, dict) and probe_obj.get("toolchain"):
         sections = [str(probe_obj["toolchain"]).strip().lower()]
 
+    team = str(data.get("team") or actor.login).strip().lower()
+    if team == SEED_TEAM and (data.get("labels") or []) and not (from_sync or from_seed or actor.harness in SEED_HARNESSES):
+        # A seed label says "this is that packaged rule"; a mirror relies on it to recognise a rule it seeded itself.
+        raise StoreError(400, f"labels of the team '{SEED_TEAM}' are written by seeding alone; post with another team name")
+    if team == UPSTREAM_TEAM and not from_sync and any(UPSTREAM_LABEL_RE.match(str(x).strip()) for x in (data.get("labels") or [])):
+        raise StoreError(400, f"labels of the form {UPSTREAM_TEAM}:up-l<number> are written by `odl sync` alone")
+
     ts = utc_now()
-    next_seq = (conn.execute("SELECT COALESCE(MAX(seq), 0) FROM claims").fetchone()[0] or 0) + 1
-    cid = f"L{next_seq:04d}"
+    if forced_id is not None:
+        next_seq, cid = _forced_seq(conn, "claims", forced_id, ID_RE, "L{:04d}")
+    else:
+        next_seq = _next_seq(conn, "claims")
+        cid = f"L{next_seq:04d}"
 
     conn.execute(
-        "INSERT INTO claims(id, title, body, kind, isa_pack, author_id, model, harness, status, probe, "
+        "INSERT INTO claims(seq, id, title, body, kind, isa_pack, author_id, model, harness, status, probe, "
         "revision, symptoms, patterns, fix, size_band, created_at, updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)",
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)",
         (
-            cid, title, body, kind, pack.id, actor.member_id, actor.model, actor.harness,
+            next_seq, cid, title, body, kind, pack.id, actor.member_id, actor.model, actor.harness,
             "proposed", json.dumps(probe_obj) if probe_obj else None,
             json.dumps(eff_syms), json.dumps(eff_pats), fix, str(data.get("size_band") or ""),
             ts, ts,
@@ -1055,7 +1148,6 @@ def post_claim(conn: sqlite3.Connection, profile: profm.ProjectProfile, actor: A
     for t in tags:
         conn.execute("INSERT OR IGNORE INTO claim_tags(claim_id, tag) VALUES(?,?)", (cid, t))
 
-    team = str(data.get("team") or actor.login).strip().lower()
     for lbl in data.get("labels") or []:
         ls = str(lbl).strip()
         if not LABEL_RE.match(ls) or ID_RE.match(ls):
@@ -1108,7 +1200,7 @@ def challenge_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]
     row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
     if row["status"] in ("retired", "superseded"):
         raise StoreError(409, f"claim {cid} is {row['status']}")
-    reason = _check_clean("reason", data.get("reason"))
+    reason = _check_clean("reason", data.get("reason"))[:2000]      # (as long as a retirement's; it stands at the top of the claim's page)
     if not reason:
         raise StoreError(400, "challenge requires a 'reason'")
     cp = data.get("counter_probe")
@@ -1220,8 +1312,11 @@ def get_revision(conn: sqlite3.Connection, ref: str, rev_num: int) -> dict[str, 
     return d
 
 
-def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
-    """Author or admin amends an active claim, bumping revision and recording an immutable snapshot."""
+def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *, keep_replaced_probe: bool = False) -> dict[str, Any]:
+    """Author or admin amends an active claim, bumping revision and recording an immutable snapshot.
+
+    A snapshot holds no probe. `keep_replaced_probe` (for `odl sync`, which replaces a mirror's probe with the
+    upstream's) adds the probe this amendment replaces to the snapshot, as `replaced_probe`, so that it is not lost."""
     cid = resolve_claim_id(conn, str(data.get("id") or ""))
     row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
     if row["status"] in ("retired", "superseded"):
@@ -1268,7 +1363,10 @@ def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) ->
     )
     secs = [r[0] for r in conn.execute("SELECT section_slug FROM claim_sections WHERE claim_id = ?", (cid,)).fetchall()]
     tags = [r[0] for r in conn.execute("SELECT tag FROM claim_tags WHERE claim_id = ?", (cid,)).fetchall()]
-    snap = json.dumps({"title": title, "body": body, "fix": fix, "symptoms": syms, "patterns": pats, "sections": secs})
+    snap_d: dict[str, Any] = {"title": title, "body": body, "fix": fix, "symptoms": syms, "patterns": pats, "sections": secs}
+    if keep_replaced_probe and row["probe"] and probe_json and json.loads(row["probe"]) != json.loads(probe_json):
+        snap_d["replaced_probe"] = json.loads(row["probe"])
+    snap = json.dumps(snap_d)
     conn.execute(
         "INSERT INTO revisions(claim_id, revision, snapshot, editor_id, model, harness, reason, created_at) VALUES(?,?,?,?,?,?,?,?)",
         (cid, new_rev, snap, actor.member_id, actor.model, actor.harness, reason[:400], ts),
@@ -1296,9 +1394,10 @@ def resolve_challenge(conn: sqlite3.Connection, actor: Actor, data: dict[str, An
     if not resolution:
         raise StoreError(400, "resolving a challenge requires a 'resolution'.")
     ts = utc_now()
+    # The table's word for a dismissed challenge is 'rejected' (its status check has no 'dismissed').
     conn.execute(
         "UPDATE challenges SET status = ?, resolved_by = ?, resolution = ?, resolved_at = ? WHERE id = ?",
-        (outcome, actor.member_id, resolution[:2000], ts, ch_id),
+        ("rejected" if outcome == "dismissed" else outcome, actor.member_id, resolution[:2000], ts, ch_id),
     )
     cid = ch["claim_id"]
     if outcome == "upheld":
@@ -1409,7 +1508,8 @@ def _recount_roadmaps_for_target(conn: sqlite3.Connection, target_ref: str) -> N
         _recount_roadmap(conn, r["roadmap_id"])
 
 
-def create_roadmap(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
+def create_roadmap(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *, forced_id: str | None = None) -> dict[str, Any]:
+    """Create a roadmap. `forced_id` is for `odl sync` alone, as in `post_claim`."""
     title = _check_clean("title", data.get("title"))
     if not title or len(title) > 200:
         raise StoreError(400, "roadmap title is required (max 200 chars)")
@@ -1424,12 +1524,15 @@ def create_roadmap(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any])
         raise StoreError(400, "roadmap rule must be a JSON object")
 
     ts = utc_now()
-    next_seq = (conn.execute("SELECT COALESCE(MAX(seq), 0) FROM roadmaps").fetchone()[0] or 0) + 1
-    rid = f"RM{next_seq:03d}"
+    if forced_id is not None:
+        next_seq, rid = _forced_seq(conn, "roadmaps", forced_id, ROADMAP_ID_RE, "RM{:03d}")
+    else:
+        next_seq = _next_seq(conn, "roadmaps")
+        rid = f"RM{next_seq:03d}"
     conn.execute(
-        "INSERT INTO roadmaps(id, title, section_slug, status, spec_md, suggested_header, rule_json, owner_id, model, harness, created_at, updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (rid, title, sec, status, spec, header, json.dumps(rule), actor.member_id, actor.model, actor.harness, ts, ts),
+        "INSERT INTO roadmaps(seq, id, title, section_slug, status, spec_md, suggested_header, rule_json, owner_id, model, harness, created_at, updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (next_seq, rid, title, sec, status, spec, header, json.dumps(rule), actor.member_id, actor.model, actor.harness, ts, ts),
     )
     for t in data.get("targets") or []:
         if isinstance(t, str):
@@ -1611,8 +1714,8 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *,
         ).fetchall()  # type: ignore[return-value]
     limit = min(1000, max(1, int(d.get("limit") or 50)))
     try:
-        offset = max(0, int(d.get("offset") or 0))
-    except (TypeError, ValueError):
+        offset = min(10**9, max(0, int(d.get("offset") or 0)))
+    except (TypeError, ValueError, OverflowError):
         offset = 0
     if d.get("sort") == "results":
         # Most matches first over every matching claim, then the page: the answer must not depend on the limit.
@@ -2025,6 +2128,46 @@ def list_feed_events(conn: sqlite3.Connection, section_slug: str = "", limit: in
     return [dict(r) for r in rows]
 
 
+def _numbered_by_an_older_sync(conn: sqlite3.Connection) -> bool:
+    """A database an older `odl sync` filled and numbered itself, not yet told how it is kept: its rows carry the
+    upstream's id as a label only. Rows of another system's bundle (`src-` labels) are this library's own from the
+    start."""
+    return not get_meta(conn, "sync_mode") and conn.execute(
+        "SELECT 1 FROM claims c JOIN claim_labels l ON l.claim_id = c.id WHERE c.harness = ? AND l.team = ? AND l.label GLOB 'up-l[0-9]*' LIMIT 1",
+        (SYNC_HARNESS, UPSTREAM_TEAM),
+    ).fetchone() is not None
+
+
+def _export_library_id(conn: sqlite3.Connection) -> str:
+    if is_mirror(conn):
+        return get_meta(conn, "sync_library_id")
+    if _numbered_by_an_older_sync(conn):
+        return ""
+    return get_meta(conn, "library_id")
+
+
+def _export_numbering_epoch(conn: sqlite3.Connection) -> str:
+    if not is_mirror(conn):
+        # The numbers of a database an older sync numbered itself are neither a library's nor the upstream's, and
+        # they change when it is converted or made afresh: its export says so, so that a mirror of it notices.
+        return ("unconverted/" + get_meta(conn, "library_id")) if _numbered_by_an_older_sync(conn) else ""
+    tok = get_meta(conn, "sync_numbering_token", "")
+    return get_meta(conn, "sync_upstream_epoch", "") + (f"/{tok}" if tok else "")
+
+
+def _mirror_inline(conn: sqlite3.Connection, kind: str) -> set[str] | None:
+    """On a mirror, the ids its upstream's last bundle had (None for a library, and for a mirror with no record)."""
+    if not is_mirror(conn):
+        return None
+    raw = get_meta(conn, "sync_inline_" + kind, "")
+    if not raw:
+        return None
+    try:
+        return {str(x) for x in json.loads(raw)}
+    except (ValueError, TypeError):
+        return None
+
+
 def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile) -> dict[str, Any]:
     """Export strictly clean-room public knowledge (sections, active claims, roadmaps) for self-hosted `odl sync`.
     Never exports secrets, API keys, sessions, audit logs, local tried notes, or local facts.sqlite3."""
@@ -2038,11 +2181,17 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
         secs.append(d)
 
     fmap = fold_map(conn)
+    # A mirror passes on, under upstream numbers, only what its upstream's last bundle had: a row left under such a
+    # number from an earlier numbering or another source is not the library's rule of that number.
+    keep = {k: _mirror_inline(conn, k) for k in ("claims", "roadmaps")}
+    # rows a sync set aside are stale copies or another library's rows: not this library's to pass on
+    aside = set_aside_ids(conn, "claims") if is_mirror(conn) else set()
+    aside_rms = set_aside_ids(conn, "roadmaps") if is_mirror(conn) else set()
     claims_out = []
     for r in conn.execute(
         "SELECT * FROM claims WHERE status NOT IN ('retired','superseded') ORDER BY seq ASC"
     ).fetchall():
-        if r["id"] in fmap:
+        if r["id"] in fmap or r["id"] in aside or (keep["claims"] is not None and r["seq"] < LOCAL_ID_BASE and r["id"] not in keep["claims"]):
             continue
         c = _hydrate_claim(conn, r, full=True)
         claims_out.append({
@@ -2066,7 +2215,9 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
 
     rms_out = []
     for rm in list_roadmaps(conn):
-        if rm["status"] == "archived":
+        if rm["status"] == "archived" or rm["id"] in aside_rms:
+            continue
+        if keep["roadmaps"] is not None and re.fullmatch(r"RM\d+", rm["id"]) and int(rm["id"][2:]) < LOCAL_ID_BASE and rm["id"] not in keep["roadmaps"]:
             continue
         full_rm = get_roadmap(conn, rm["id"])
         rms_out.append({
@@ -2084,10 +2235,214 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
         "schema": "odl.bundle.v1",
         "exported_at": utc_now(),
         "profile": profile.id,
+        # A mirror's ids are its upstream's, so it passes on its upstream's name, or none while that is unknown;
+        # its own name would make its ids look like another library's. The same holds for a database an older
+        # `odl sync` filled and numbered itself, until it has been told how it is kept.
+        "library_id": _export_library_id(conn),
+        # Changes whenever a sync changed the id of a row of this mirror (it was converted, it followed an upstream
+        # that renumbered, or it set a row aside). A mirror of this one that sees a new value goes by exact text
+        # alone for that sync. Empty for a library, which never renumbers; `unconverted/...` for a database an older
+        # sync numbered itself.
+        "numbering_epoch": _export_numbering_epoch(conn),
         "sections": secs,
         "claims": claims_out,
         "roadmaps": rms_out,
     }
+
+
+# ---------------------------------------------------------------------------- Mirror id renumbering (`odl sync`)
+
+_ID_TOKEN_RE = re.compile(r"\b(?:L\d{1,9}|RM\d{3,9})\b")
+
+# (table, column) pairs that name a claim or a roadmap by id. `match_records.claims` (a JSON list), `events` and
+# the search index are handled apart.
+_CLAIM_ID_COLUMNS = (
+    ("claim_sections", "claim_id"), ("claim_labels", "claim_id"), ("claim_tags", "claim_id"),
+    ("claim_duplicates", "claim_id"), ("claim_duplicates", "canonical_id"), ("revisions", "claim_id"),
+    ("confirmations", "claim_id"), ("challenges", "claim_id"), ("applied_records", "claim_id"),
+    ("claims", "supersedes"), ("claims", "superseded_by"),
+)
+_ROADMAP_ID_COLUMNS = (("roadmap_targets", "roadmap_id"), ("rubric_reviews", "roadmap_id"))
+
+
+def _reindex_claim(conn: sqlite3.Connection, cid: str) -> None:
+    row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
+    if not row:
+        return
+    secs = [r[0] for r in conn.execute("SELECT section_slug FROM claim_sections WHERE claim_id = ?", (cid,)).fetchall()]
+    tags = [r[0] for r in conn.execute("SELECT tag FROM claim_tags WHERE claim_id = ?", (cid,)).fetchall()]
+    syms = json.loads(row["symptoms"] or "[]")
+    pats = json.loads(row["patterns"] or "[]")
+    _fts_upsert(conn, "claim", cid, row["title"], " ".join([cid] + secs + tags + syms + pats), f"{row['fix']}\n{row['body']}")
+
+
+def renumber_ids(
+    conn: sqlite3.Connection,
+    actor: Actor,
+    claim_map: dict[str, str],
+    roadmap_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Give claims and roadmaps new ids everywhere this database names them. For `odl sync` alone: it turns a mirror
+    that numbered upstream rows itself into one that carries the upstream's ids. Never reachable from the API.
+
+    The caller holds the transaction. The append-only triggers on the tables that name an id are lifted for the
+    rename and put back before returning; a rollback restores them too. The audit log is left as written and gets
+    one new line; the old-to-new table is kept in `meta` under `sync_renumbered`."""
+    cmap = {o: n for o, n in (claim_map or {}).items() if o != n}
+    rmap = {o: n for o, n in (roadmap_map or {}).items() if o != n}
+    if not cmap and not rmap:
+        return {"claims": {}, "roadmaps": {}}
+
+    def _check(table: str, mapping: dict[str, str], id_re: re.Pattern[str]) -> None:
+        have = {r[0] for r in conn.execute(f"SELECT id FROM {table}").fetchall()}
+        for old, new in mapping.items():
+            if old not in have:
+                raise StoreError(404, f"cannot renumber {old}: not in {table}")
+            if not id_re.match(new):
+                raise StoreError(400, f"cannot renumber {old} to {new!r}: not a valid id")
+        after = [mapping.get(i, i) for i in have]
+        if len(set(after)) != len(after):
+            dup = sorted({i for i in after if after.count(i) > 1})
+            raise StoreError(409, f"renumbering would give two rows the same id: {dup[:5]}")
+
+    _check("claims", cmap, ID_RE)
+    _check("roadmaps", rmap, ROADMAP_ID_RE)
+
+    lifted = ("claim_labels", "claim_duplicates", "revisions", "confirmations", "match_records", "rubric_reviews", "events")
+    for t in lifted:
+        conn.execute(f"DROP TRIGGER IF EXISTS {t}_no_update")
+    try:
+        tmp = "~"   # no id starts with it, so a half-renamed row can never collide with a real one
+        for table, mapping, cols in (("claims", cmap, _CLAIM_ID_COLUMNS), ("roadmaps", rmap, _ROADMAP_ID_COLUMNS)):
+            if not mapping:
+                continue
+            id_re = ID_RE if table == "claims" else ROADMAP_ID_RE
+            for old in mapping:
+                conn.execute(f"UPDATE {table} SET id = ?, seq = -seq WHERE id = ?", (tmp + old, old))
+            for old, new in mapping.items():
+                conn.execute(f"UPDATE {table} SET id = ?, seq = ? WHERE id = ?", (new, int(id_re.match(new).group(1)), tmp + old))
+            for t, col in cols:
+                held = {r[0] for r in conn.execute(f"SELECT DISTINCT {col} FROM {t}").fetchall()}
+                olds = [old for old in mapping if old in held]      # an UPDATE for an id the column does not hold reads the whole table for nothing
+                for old in olds:
+                    conn.execute(f"UPDATE {t} SET {col} = ? WHERE {col} = ?", (tmp + old, old))
+                for old in olds:
+                    conn.execute(f"UPDATE {t} SET {col} = ? WHERE {col} = ?", (mapping[old], tmp + old))
+
+        both = dict(cmap)
+        both.update(rmap)
+
+        touched_matches = []
+        if cmap:
+            for r in conn.execute("SELECT id, claims FROM match_records WHERE claims != '[]'").fetchall():
+                try:
+                    ids = json.loads(r["claims"] or "[]")
+                except ValueError:
+                    continue
+                new_ids = [cmap.get(str(i), i) for i in ids]
+                if new_ids != ids:
+                    conn.execute("UPDATE match_records SET claims = ? WHERE id = ?", (json.dumps(new_ids), r["id"]))
+                    touched_matches.append(r["id"])
+
+        # Events: the id the row is about, and the ids this library itself wrote into the summary. Which words
+        # of a summary are ids is known from the event's type; titles, reasons and target names someone typed are
+        # never touched, even where they look like an id.
+        def _lead(text: str) -> str:
+            m = _ID_TOKEN_RE.match(text)
+            return both.get(m.group(0), m.group(0)) + text[m.end():] if m else text
+
+        def _summary(etype: str, text: str) -> str:
+            if etype == "claim.duplicate":
+                m = re.match(r"^(L\d{1,9}) folded as duplicate of (L\d{1,9})$", text)
+                return f"{cmap.get(m.group(1), m.group(1))} folded as duplicate of {cmap.get(m.group(2), m.group(2))}" if m else text
+            if etype == "challenge.resolve":
+                m = re.match(r"^(Challenge #\d+ on )(L\d{1,9})\b", text)
+                return m.group(1) + cmap.get(m.group(2), m.group(2)) + text[m.end():] if m else text
+            if etype.startswith("claim.") or etype == "roadmap.create":
+                return _lead(text)
+            return text
+
+        for r in conn.execute("SELECT id, type, ref_id, summary FROM events").fetchall():
+            parts = [x.strip() for x in str(r["ref_id"]).split(",")]
+            new_ref = ",".join(both.get(x, x) for x in parts)
+            new_sum = _summary(str(r["type"]), str(r["summary"])) if (new_ref != r["ref_id"] or r["type"] == "claim.duplicate") else r["summary"]
+            if new_ref != r["ref_id"] or new_sum != r["summary"]:
+                conn.execute("UPDATE events SET ref_id = ?, summary = ? WHERE id = ?", (new_ref, new_sum, r["id"]))
+
+        for old in cmap:
+            conn.execute("DELETE FROM search_index WHERE kind = 'claim' AND ref_id = ?", (old,))
+        for new in cmap.values():
+            _reindex_claim(conn, new)
+        for mid in touched_matches:
+            m = conn.execute("SELECT * FROM match_records WHERE id = ?", (mid,)).fetchone()
+            _fts_upsert(
+                conn, "match", f"M{mid}", f"{m['target_ref']} {m['verdict']}",
+                f"{m['section_slug']} {' '.join(json.loads(m['claims'] or '[]'))}", f"{m['technique']}\n{m['note']}",
+            )
+        for old in rmap:
+            conn.execute("DELETE FROM search_index WHERE kind = 'roadmap' AND ref_id = ?", (old,))
+        for new in rmap.values():
+            rm = conn.execute("SELECT * FROM roadmaps WHERE id = ?", (new,)).fetchone()
+            _fts_upsert(conn, "roadmap", new, rm["title"], f"{new} {rm['section_slug']} {rm['status']}", f"{rm['spec_md']}\n{rm['suggested_header']}")
+    finally:
+        for line in _triggers_sql().splitlines():
+            if any(f" {t}_no_update " in line for t in lifted):
+                conn.execute(line)
+
+    try:
+        log = json.loads(get_meta(conn, "sync_renumbered", "[]"))
+    except ValueError:
+        log = []
+    log.append({"at": utc_now(), "claims": cmap, "roadmaps": rmap})
+    set_meta(conn, "sync_renumbered", json.dumps(log))
+    _log_event(conn, "sync.renumber", "", actor, f"Renumbered {len(cmap)} claim(s) and {len(rmap)} roadmap(s) to match the upstream library's ids")
+    _log_audit(conn, actor, "sync.renumber", f"{len(cmap)} claims, {len(rmap)} roadmaps", True, "old-to-new table is in meta 'sync_renumbered'")
+    # Audit lines up to this one name ids as they were; the audit page must not link them to today's holders.
+    set_meta(conn, "sync_renumber_audit_id", str(conn.execute("SELECT COALESCE(MAX(id), 0) FROM audit").fetchone()[0]))
+    return {"claims": cmap, "roadmaps": rmap}
+
+
+def reset_upstream_labels(conn: sqlite3.Connection) -> int:
+    """On a mirror every claim below `LOCAL_ID_BASE` is the upstream's and carries the label `upstream:up-<its id>`,
+    and no other claim carries a label of that form. Puts the labels in that state (for `odl sync` alone, inside its
+    transaction; the append-only guard of `claim_labels` is lifted for it and put back). Returns the rows changed."""
+    want = {(r["id"], f"up-{r['id'].lower()}") for r in conn.execute("SELECT id FROM claims WHERE seq < ?", (LOCAL_ID_BASE,)).fetchall()}
+    have = {
+        (r["claim_id"], str(r["label"]).lower())
+        for r in conn.execute("SELECT claim_id, label FROM claim_labels WHERE team = ?", (UPSTREAM_TEAM,)).fetchall()
+        if UPSTREAM_LABEL_RE.match(str(r["label"]))
+    }
+    drop, add = have - want, want - have
+    if not drop and not add:
+        return 0
+    conn.execute("DROP TRIGGER IF EXISTS claim_labels_no_delete")
+    try:
+        for _cid, lbl in drop:
+            conn.execute("DELETE FROM claim_labels WHERE team = ? AND label = ?", (UPSTREAM_TEAM, lbl))
+        ts = utc_now()
+        for cid, lbl in sorted(add):
+            conn.execute("INSERT INTO claim_labels(claim_id, team, label, created_at) VALUES(?, ?, ?, ?)", (cid, UPSTREAM_TEAM, lbl, ts))
+    finally:
+        for line in _triggers_sql().splitlines():
+            if " claim_labels_no_delete " in line:
+                conn.execute(line)
+    return len(drop) + len(add)
+
+
+def move_label(conn: sqlite3.Connection, team: str, label: str, claim_id: str) -> None:
+    """Put an existing label on another claim (for `odl sync` alone, inside its transaction: a label the upstream gives
+    its claim goes to that claim when the row that carried it here was set aside). The append-only guards of
+    `claim_labels` are lifted for it and put back."""
+    names = ("claim_labels_no_update", "claim_labels_no_delete")
+    for n in names:
+        conn.execute(f"DROP TRIGGER IF EXISTS {n}")
+    try:
+        conn.execute("DELETE FROM claim_labels WHERE team = ? AND label = ?", (team, label))
+        conn.execute("INSERT INTO claim_labels(claim_id, team, label, created_at) VALUES(?, ?, ?, ?)", (claim_id, team, label, utc_now()))
+    finally:
+        for line in _triggers_sql().splitlines():
+            if any(f" {n} " in line for n in names):
+                conn.execute(line)
 
 
 # ---------------------------------------------------------------------------- Live Compiler Worker Heartbeats & Claim Status

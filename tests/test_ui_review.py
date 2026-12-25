@@ -156,6 +156,132 @@ class ImpactSortTests(unittest.TestCase):
         self.assertIn('rel="prev">&laquo; Previous', pages_html[1])
 
 
+class ShownStateTests(unittest.TestCase):
+    """What a square, a badge and a banner may say about a claim. Its own library: folds and retirements stay."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        prof = profiles.load_profile("commons")
+        self.app = server.LibraryApp(pathlib.Path(self._td.name) / "odl.sqlite3", prof)
+        self.conn = store.connect(str(self.app.db_path))
+        self.addCleanup(self.conn.close)
+        m = store.ensure_member(self.conn, "boss", trusted=True, is_admin=True)
+        self.boss = store.Actor(member_id=m["id"], login="boss", is_admin=True, model="m", harness="h")
+        b = store.ensure_member(self.conn, "checker", trusted=True)
+        self.bot = store.Actor(member_id=b["id"], login="checker", model="bot", harness="h")
+        self.prof = prof
+
+    def claim(self, title: str, **extra) -> str:
+        return store.post_claim(self.conn, self.prof, self.boss, {
+            "title": title, "body": "Invented.", "sections": ["x64/msvc-17.00"], "symptoms": ["register-swap"], "fix": "Do it so.", **extra})["id"]
+
+    def check(self, cid: str, agrees: bool, kit: str = "test-kit 1.0") -> None:
+        store.confirm_claim(self.conn, self.bot, {"id": cid, "agrees": agrees, "kit_version": kit}, is_machine=True)
+
+    def squares(self) -> dict[str, str]:
+        html = self.app.render_shelves("blue", "cozy").decode("utf-8")
+        return {m[1]: (m[0] or "").replace("cur", "").strip() for m in re.findall(r'<a(?: class="([a-z ]*)")? href="/claim/(L\d+)" aria-label', html)}
+
+    def test_the_newest_check_decides_and_a_retired_claim_is_never_gold(self):
+        never, good, broke, mended, retired, upheld = (self.claim(f"Invented rule {w}") for w in ("one", "two", "three", "four", "five", "six"))
+        for cid in (good, broke, mended, retired, upheld):
+            self.check(cid, True, "test-kit old")
+        self.check(broke, False)
+        self.check(mended, False)
+        self.check(mended, True, "test-kit new")
+        store.retire_claim(self.conn, self.boss, {"id": retired, "reason": "no longer true"})
+        ch = store.challenge_claim(self.conn, self.bot, {"id": upheld, "reason": "Does not hold."})
+        self.assertEqual(self.squares()[upheld], "d")
+        store.resolve_challenge(self.conn, self.boss, {"challenge_id": ch["challenge_id"], "outcome": "upheld", "resolution": "Right."})
+        self.assertEqual(self.squares(), {never: "", good: "v", broke: "f", mended: "v", retired: "x", upheld: "x"})
+        kits = {k: v[3] for k, v in self.app.build_wall_index()["claims"].items()}
+        self.assertEqual({k for k, v in kits.items() if v}, {good, mended})      # only these read CERTIFIED
+        self.assertIn("new", kits[mended])
+        home = self.app.render_shelves("blue", "cozy").decode("utf-8")
+        self.assertIn("last check failed", home)
+        self.assertIn("</i> retired", home)
+        # The number stays the footer's: claims with an agreeing check.
+        self.assertEqual(sum(1 for c in wall.claim_cells(self.conn) if c["verified"]), server._library_counts(self.conn)["machine_verified"])
+
+    def test_one_post_counts_a_symptom_once(self):
+        cid = self.claim("Invented rule that repeats itself", symptoms=["register-swap"] * 40)
+        self.claim("Invented rule", symptoms=["stack-layout"])
+        cells = wall.claim_cells(self.conn)
+        self.assertEqual(next(c for c in cells if c["id"] == cid)["symptoms"], ["register-swap"])
+        self.assertEqual(dict(wall.symptom_counts(cells)), {"register-swap": 1, "stack-layout": 1})
+
+    def test_a_long_challenge_does_not_push_the_claim_off_its_page(self):
+        cid = self.claim("Invented rule")
+        ch = store.challenge_claim(self.conn, self.bot, {"id": cid, "reason": "word " * 5000})
+        self.assertLessEqual(len(self.conn.execute("SELECT reason FROM challenges WHERE id = ?", (ch["challenge_id"],)).fetchone()[0]), 2000)
+        page = self.app.render_claim(cid, "blue", "cozy")[1].decode("utf-8")
+        top = page[page.index("dispute-banner"):page.index("Finding &amp; Fix")]
+        self.assertLess(len(top), 1500)
+
+    def test_the_pass_pages_notice_ids_that_a_sync_changed(self):
+        a = self.claim("Invented rule")
+        app = self.app
+        self.addCleanup(setattr, server, "PASS_CACHE_MIN_SECONDS", server.PASS_CACHE_MIN_SECONDS)
+        server.PASS_CACHE_MIN_SECONDS = 0
+        ids = lambda: set(re.findall(r"L\d+", json.dumps(app.pass_atlas(self.conn))))
+        self.assertEqual(ids(), {a})
+        store.renumber_ids(self.conn, self.boss, {a: "L0777"})
+        self.assertEqual(ids(), {"L0777"})
+
+    def test_a_label_of_two_teams_is_not_called_missing(self):
+        a, b = self.claim("Invented rule one"), self.claim("Invented rule two")
+        for cid, team in ((a, "teamone"), (b, "teamtwo")):
+            self.conn.execute("INSERT INTO claim_labels(claim_id, team, label, created_at) VALUES(?, ?, 'my-label', 'x')", (cid, team))
+        st, page = self.app.render_claim("my-label", "blue", "cozy")
+        page = page.decode("utf-8")
+        self.assertEqual(st, 409)
+        self.assertIn("ambiguous", page)
+        self.assertNotIn("Nothing lives at this address", page)
+        self.assertNotIn("Claim not found", page)
+        self.assertIn("Nothing lives at this address", self.app.render_claim("L9999", "blue", "cozy")[1].decode("utf-8"))
+
+    def test_an_offset_that_is_no_offset(self):
+        self.claim("Invented rule")
+        for bad in (10**30, float("inf"), float("nan"), -5, "x", None):
+            with self.subTest(offset=bad):
+                st, out = self.app.execute_tool("list_claims", {"offset": bad}, None)
+                self.assertEqual((st, len(out["claims"])), (200, 0 if bad in (10**30,) else 1))
+
+    def test_a_section_counts_as_the_catalog_does(self):
+        a, b = self.claim("Invented rule one"), self.claim("Invented rule two")
+        store.mark_duplicate(self.conn, self.boss, {"id": b, "duplicate_of": a})
+        n = next(x["claim_count"] for x in store.list_sections(self.conn) if x["slug"] == "x64/msvc-17.00")
+        self.assertEqual((n, store.count_claims(self.conn, {"section": "x64/msvc-17.00"})), (1, 1))
+
+    def test_the_number_of_compilers_counts_compilers(self):
+        self.claim("Invented rule one")
+        n = lambda: int(re.search(r'COMPILERS</span><span class="n">(\d+)<', self.app.render_shelves("blue", "cozy").decode("utf-8"))[1])
+        self.assertEqual(n(), 1)
+        self.claim("Invented rule two", sections=["abi"])
+        self.claim("Invented rule three", sections=["x64/made-up.9"])
+        self.assertEqual(n(), 1)
+
+    def test_a_mistyped_address_with_a_dot_gets_the_page_and_a_file_does_not(self):
+        srv = server.create_server(self.app, "127.0.0.1", 0)
+        base = self.app.base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for path, styled in (("/section/x64/msvc-17.00", True), ("/nothing", True), ("/wp-login.php", False), ("/old.css", False), ("/.env", False)):
+                with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(base + path)
+                self.assertEqual((cm.exception.code, b"Nothing lives at this address" in cm.exception.read()), (404, styled))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_tap_is_judged_by_what_was_picked_before_it(self):
+        # (the order of events was tried in a browser with touch emulation; this keeps the handler in place)
+        js = (REPO_ROOT / "odl" / "static" / "odl.js").read_text(encoding="utf-8")
+        self.assertIn('wallBody.addEventListener("pointerdown", function () { pickedBefore = activeCell; });', js)
+        self.assertIn("touchOnly && a !== pickedBefore", js)
+
+
 class UIReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -226,7 +352,7 @@ class UIReviewTests(unittest.TestCase):
         self.assertIn(f'data-total="{n}"', html)
         self.assertRegex(html, rf'id="odl-dos-claims">\d+ OF {n} CLAIMS \(\d+%\)<')
         proj_list = html[html.index('id="odl-proj-scroll"'):html.index('id="odl-proj-dossier"')]
-        self.assertEqual(proj_list.count('tabindex="0"'), 1)
+        self.assertNotIn("tabindex", proj_list)      # odl.js makes it one tab stop; without a script every row is one
         self.assertNotIn(" style=", html)
         self.assertNotRegex(html, re.compile(r"<script(?![^>]*\bsrc=)", re.I))
 

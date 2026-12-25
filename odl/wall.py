@@ -34,8 +34,10 @@ def _json_list(text: str | None) -> list[str]:
 def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[str, Any]]:
     """Every non-duplicate claim, oldest first, as a small dict.
 
-    Keys: id, title, fix, status, isa_pack, sections, symptoms, verified, kit.
-    `verified` means at least one agreeing machine check, the same test the page footer counts.
+    Keys: id, title, fix, status, isa_pack, sections, symptoms, verified, check, kit.
+    `verified` means at least one agreeing machine check, the same test the page footer counts. `check` is what
+    the newest machine check said ("ok", "failed", or "" for none): what the claim's own page and the catalog show.
+    `kit` is the compiler of that newest check when it agreed.
 
     With detail=True each dict also has tags, patterns and latest_machine_check ({"agrees",
     "kit_version"} or None), named as store.list_claims() names them: what the compiler-pass
@@ -44,14 +46,14 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
     secs: dict[str, list[str]] = {}
     for cid, slug in conn.execute("SELECT claim_id, section_slug FROM claim_sections ORDER BY section_slug"):
         secs.setdefault(cid, []).append(slug)
-    kits: dict[str, str] = {}
+    agreed: set[str] = set()
     latest: dict[str, dict[str, Any]] = {}
     for cid, agrees, kit in conn.execute(
         "SELECT claim_id, agrees, kit_version FROM confirmations WHERE is_machine = 1 ORDER BY id"
     ):
         latest[cid] = {"agrees": bool(agrees), "kit_version": kit or ""}
         if agrees:
-            kits[cid] = kit or ""
+            agreed.add(cid)
     tags: dict[str, list[str]] = {}
     if detail:
         for cid, tag in conn.execute("SELECT claim_id, tag FROM claim_tags ORDER BY tag"):
@@ -61,7 +63,8 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
         f"SELECT c.id, c.title, c.fix, c.status, c.isa_pack, c.symptoms, c.patterns FROM claims c WHERE {_NOT_DUP} ORDER BY c.seq"
     ):
         cid = r[0]
-        syms = _json_list(r[5])
+        syms = list(dict.fromkeys(_json_list(r[5])))      # (a post may name one symptom many times; it counts once)
+        last = latest.get(cid)
         out.append({
             "id": cid,
             "title": r[1] or "",
@@ -70,8 +73,9 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
             "isa_pack": r[4] or "",
             "sections": secs.get(cid, []),
             "symptoms": syms,
-            "verified": cid in kits,
-            "kit": kits.get(cid, ""),
+            "verified": cid in agreed,
+            "check": "" if last is None else ("ok" if last["agrees"] else "failed"),
+            "kit": last["kit_version"] if last and last["agrees"] else "",
         })
         if detail:
             out[-1].update(tags=tags.get(cid, []), patterns=_json_list(r[6]), latest_machine_check=latest.get(cid))
@@ -95,6 +99,16 @@ def group_cells(cells: list[dict[str, Any]], sections: list[dict[str, Any]]) -> 
     return [(g, str((by_slug.get(g) or {}).get("title") or g), groups[g]) for g in order]
 
 
+def shown_as(cell: dict[str, Any]) -> str:
+    """How a claim is drawn: "x" retired, "d" disputed, "v" its newest compiler check agrees, "f" that check failed,
+    "" no check yet. A retired claim is never drawn as verified, whatever its checks said."""
+    if cell["status"] in ("retired", "superseded"):
+        return "x"
+    if cell["status"] == "disputed":
+        return "d"
+    return {"ok": "v", "failed": "f"}.get(cell["check"], "")
+
+
 def symptom_counts(cells: list[dict[str, Any]]) -> list[tuple[str, int]]:
     cnt: collections.Counter[str] = collections.Counter(s for c in cells for s in c["symptoms"])
     return sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -108,12 +122,14 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
     disputed = sum(1 for c in cells if c["status"] == "disputed")
     groups = group_cells(cells, sections)
     pct = f"{100.0 * ver / total:.1f}%" if total else "0%"
+    # Groups that name a compiler. (A claim without one is grouped by its ISA, or by a section somebody made up.)
+    compilers = sum(1 for s in sections if s["slug"] in {g[0] for g in groups} and s["kind"] == "toolchain" and s.get("compiler"))
 
     kpis = (
         '<div class="wall-kpis">'
         f'<a class="kpi" href="/catalog"><span class="k">CLAIMS</span><span class="n">{total:,}</span></a>'
         f'<div class="kpi cert"><span class="k">COMPILER-VERIFIED</span><span class="n">{ver:,}</span><span class="f">{pct}</span></div>'
-        f'<a class="kpi" href="/sections"><span class="k">COMPILERS</span><span class="n">{len(groups)}</span></a>'
+        f'<a class="kpi" href="/sections"><span class="k">COMPILERS</span><span class="n">{compilers}</span></a>'
         f'<div class="kpi{" bad" if disputed else ""}"><span class="k">DISPUTED</span><span class="n">{disputed}</span></div>'
         '</div>'
     )
@@ -127,6 +143,8 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
         '<span><i class="wsw v"></i> compiler-verified</span>'
         '<span><i class="wsw"></i> awaiting a check</span>'
         '<span><i class="wsw d"></i> disputed</span>'
+        + ('<span><i class="wsw f"></i> last check failed</span>' if any(shown_as(c) == "f" for c in cells) else "")
+        + ('<span><i class="wsw x"></i> retired</span>' if any(shown_as(c) == "x" for c in cells) else "") +
         '<span class="grow" id="odl-wall-hint">One square is one claim. Arrow keys move, Enter opens.</span>'
         '</div>'
     )
@@ -136,7 +154,7 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
     for slug, title, cs in groups:
         links: list[str] = []
         for c in cs:
-            cls = "d" if c["status"] == "disputed" else ("v" if c["verified"] else "")
+            cls = shown_as(c)
             if c["id"] == newest:
                 cls = (cls + " cur").strip()
             cid = esc(c["id"])
@@ -167,7 +185,7 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
     f_fix = (first["fix"] or "Open the claim to inspect the clean-room A/B compiler probe.") if first else ""
     f_href = f"/claim/{first['id']}" if first else "/catalog"
     f_cert = ""
-    if first and first["verified"]:
+    if first and shown_as(first) == "v":
         kit = short_kit(first["kit"])
         f_cert = f' <span class="pill cert">CERTIFIED{(" // " + esc(kit)) if kit else ""}</span>'
     deck = (
@@ -206,11 +224,11 @@ def _cut(text: str, limit: int = FIX_CHARS) -> str:
 def wall_index(cells: list[dict[str, Any]], *, short_kit: Callable[[str], str] = str) -> dict[str, Any]:
     """Titles and fix lines for the wall's readout, fetched once by the page script (/wall.json).
 
-    Each value is [title, fix, isa_pack, kit, sections].
+    Each value is [title, fix, isa_pack, kit, sections]; kit is empty unless the claim is drawn as verified.
     """
     return {
         "claims": {
-            c["id"]: [c["title"], _cut(c["fix"]), c["isa_pack"], short_kit(c["kit"]) if c["verified"] else "", c["sections"]]
+            c["id"]: [c["title"], _cut(c["fix"]), c["isa_pack"], short_kit(c["kit"]) if shown_as(c) == "v" else "", c["sections"]]
             for c in cells
         }
     }

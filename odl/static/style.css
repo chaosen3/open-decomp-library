@@ -666,6 +666,8 @@ a.wg-name:hover { color: var(--accent-ink); }
   background: linear-gradient(180deg, var(--cert-ink) 0 2px, var(--cert-border) 2px);
 }
 .wg-cells a.d, .wsw.d { border-color: var(--bad); background: var(--bad); }
+.wg-cells a.f, .wsw.f { border-color: var(--bad); }
+.wg-cells a.x, .wsw.x { border-style: dotted; opacity: 0.55; }
 .wg-cells a:hover, .wg-cells a.cur { position: relative; z-index: 1; outline: 2px solid var(--accent-ink); outline-offset: 1px; }
 .wg-cells a:focus-visible { position: relative; z-index: 2; outline: 2px solid var(--ink); outline-offset: 2px; }
 .wall-body.lit .wg-cells a { opacity: 0.2; }
@@ -679,6 +681,8 @@ a.wg-name:hover { color: var(--accent-ink); }
 @media (hover: none) {
   .wg-cells { gap: 3px; }
   .wg-cells a { width: 11px; height: 11px; }
+  /* the readout stays in view under the wall, so that the first tap has something to show */
+  .wall .tape-deck { position: sticky; bottom: 0; z-index: 3; }
 }
 @media (max-width: 640px) {
   .wall-body { grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: 0.9rem 1rem; padding: 0.9rem 0.8rem 1rem; }

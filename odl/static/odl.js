@@ -398,10 +398,14 @@
       if (a && a !== activeCell) selectCell(a, false);
       else if (a) loadWallData();
     });
+    // On touch screens the first tap picks the square and the second opens it. A tap also sends mouseover and focusin,
+    // which pick the square before the click arrives, so the square that was picked when the finger went down counts.
+    var pickedBefore = null;
+    wallBody.addEventListener("pointerdown", function () { pickedBefore = activeCell; });
     wallBody.addEventListener("click", function (e) {
-      // On touch screens the first tap picks the square and the second opens it.
       var a = e.target.closest && e.target.closest(".wg-cells a");
-      if (a && touchOnly && a !== activeCell) { e.preventDefault(); selectCell(a, false); }
+      if (a && touchOnly && a !== pickedBefore) { e.preventDefault(); selectCell(a, false); }
+      pickedBefore = activeCell;
     });
     wallBody.addEventListener("keydown", function (e) {
       var a = e.target.closest && e.target.closest(".wg-cells a");
@@ -462,6 +466,8 @@
     var dOpen = doc.getElementById("odl-dos-open");
     var activeProjPlat = "all";
     var activeProjEl = projItems[0] || null;
+    // One tab stop, moved with the arrow keys. Set here and not by the server: without this script every row stays reachable.
+    projItems.forEach(function (x) { x.setAttribute("tabindex", x === activeProjEl ? "0" : "-1"); });
 
     function selectProj(el) {
       if (!el) return;
@@ -930,7 +936,10 @@
 
     function finishBanner(ok, headTxt, detailTxt, metaTxt) {
       if (timer) { clearInterval(timer); timer = null; }
-      pollBanner.className = ok ? "verified-banner" : "notice bad";
+      // An open challenge outranks a passed check, here as in the page the server sends.
+      var held = ok && !!doc.querySelector(".dispute-banner");
+      pollBanner.className = ok ? (held ? "verified-banner held" : "verified-banner") : "notice bad";
+      if (held) headTxt = headTxt.replace("Verified by compiler", "Compiler check passed, but challenged");
       if (pollHead) pollHead.textContent = headTxt;
       if (pollDetail) pollDetail.textContent = detailTxt;
       if (pollState) {

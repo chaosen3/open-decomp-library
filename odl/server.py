@@ -216,6 +216,10 @@ PASS_CACHE_SECONDS = 300
 PASS_CACHE_MIN_SECONDS = 15
 
 
+#: An address that asks for a file gets a plain 404. (Section names such as x64/msvc-17.00 hold a dot too.)
+_FILE_NAME_RE = re.compile(r"\.(?:css|js|mjs|map|json|xml|txt|png|jpe?g|gif|svg|ico|webp|woff2?|php|aspx?|env|git|zip|gz|sql|sqlite3?|ya?ml|ini|bak)$", re.I)
+
+
 def _library_counts(conn) -> dict[str, int]:
     """The library's headline counts: the one definition the footer, the workers page and /healthz share.
 
@@ -561,6 +565,9 @@ class LibraryApp:
                 v = data.get(f)
                 if not isinstance(v, str) or not v.strip() or len(v) > 80 or "\n" in v:
                     return 400, {"ok": False, "error": f"'{f}' is required on writes (single line, max 80 chars)"}
+            if data["harness"].strip().lower() in store.RESERVED_HARNESSES:
+                # `odl sync` tells the rows it wrote from the rows made here by this name; a request may not borrow it.
+                return 400, {"ok": False, "error": f"the harness name {data['harness'].strip()!r} is reserved; name the tool you are writing from"}
             actor = store.Actor(
                 member_id=key["member_id"],
                 login=key["login"],
@@ -1186,19 +1193,20 @@ class LibraryApp:
         PASS_CACHE_MIN_SECONDS and never for longer than PASS_CACHE_SECONDS.
         """
         with self._pass_lock:  # held while building: a second request waits instead of building too
-            now = time.time()
+            now = time.monotonic()      # (a clock that is set back must not keep an old answer)
             hit = self._pass_cache.get(key)
             if hit and now - hit[1] < PASS_CACHE_MIN_SECONDS:
                 return hit[2]
             stamp = tuple(conn.execute(
                 "SELECT (SELECT COUNT(*) FROM claims), (SELECT COALESCE(MAX(updated_at), '') FROM claims), "
+                "(SELECT COALESCE(MAX(id), 0) FROM events), "      # (a sync that renames ids changes no date and no count)
                 "(SELECT COALESCE(MAX(id), 0) FROM confirmations), (SELECT COUNT(*) FROM claim_duplicates), "
                 "(SELECT COUNT(*) FROM claim_sections), (SELECT COUNT(*) FROM claim_tags)"
             ).fetchone())
             if hit and hit[0] == stamp and now - hit[1] < PASS_CACHE_SECONDS:
                 return hit[2]
             val = build(_claims_for_passes(conn))
-            self._pass_cache[key] = (stamp, time.time(), val)
+            self._pass_cache[key] = (stamp, time.monotonic(), val)
             return val
 
     def c2_pass_index(self, conn) -> dict[str, Any]:
@@ -1224,12 +1232,12 @@ class LibraryApp:
             "passes": shown,
         }
 
-    def _not_found_html(self, heading: str, detail: str, *, q: str = "") -> str:
+    def _not_found_html(self, heading: str, detail: str, *, q: str = "", missing: bool = True) -> str:
         """Body of a not-found page: what was asked for, a search box and the main ways back in."""
         return (
             f'<div class="head"><div><h1>{ui.esc(heading)}</h1><div class="sub">{ui.esc(detail)}</div></div></div>'
             '<div class="card"><div class="body">'
-            '<p>Nothing lives at this address. It may have been renamed, merged into another claim, or mistyped.</p>'
+            + ('<p>Nothing lives at this address. It may have been renamed, merged into another claim, or mistyped.</p>' if missing else "") +
             '<form class="nf-search" method="get" action="/search" role="search">'
             f'<input type="search" name="q" value="{ui.esc(q)}" aria-label="Search the library" placeholder="Search claims, sections and roadmaps...">'
             '<button type="submit" class="btn primary">Search</button></form>'
@@ -1320,7 +1328,7 @@ class LibraryApp:
                 "oracles": oracles, "claims": inh, "pct": pct, "href": f"/shelf/{pr.id}",
             })
             proj_rows.append(
-                f'<a class="term-item" href="/shelf/{ui.esc(pr.id)}" role="option" aria-selected="{sel_attr}" tabindex="{0 if idx == 0 else -1}" '
+                f'<a class="term-item" href="/shelf/{ui.esc(pr.id)}" role="option" aria-selected="{sel_attr}" '
                 f'data-proj-item data-plat="{ui.esc(plat)}" data-name="{ui.esc(name)}" data-ver="{ui.esc(ver)}" data-access="{ui.esc(access)}" '
                 f'data-tc="{ui.esc(tc_label)}" data-isa="{ui.esc(pr.default_isa)}" data-mw="{ui.esc(stack_summary)}" '
                 f'data-oracles="{ui.esc(oracles)}" data-claims="{inh:,}" data-pct="{pct}" data-pid="{ui.esc(pr.id)}" '
@@ -1649,7 +1657,7 @@ class LibraryApp:
         )
         claim_rows = []
         for c in claims:
-            badge = ' <span class="pill cert">Verified</span>' if c["verified"] else ""
+            badge = ' <span class="pill cert">Verified</span>' if wallm.shown_as(c) == "v" else ""
             claim_rows.append(
                 f"<tr><td class='mono'><a href='/claim/{ui.esc(c['id'])}'>{ui.esc(c['id'])}</a></td>"
                 f"<td><a href='/claim/{ui.esc(c['id'])}'>{ui.esc(c['title'])}</a>{badge}</td>"
@@ -1743,7 +1751,8 @@ class LibraryApp:
         try:
             c = store.get_claim(conn, cid)
         except store.StoreError as e:
-            return e.status, self._page("Claim not found", self._not_found_html("Claim not found", e.message, q=str(cid)[:80]), "catalog", theme, density, user=user, notice=notice)
+            head = "Claim not found" if e.status == 404 else "This label does not name one claim"
+            return e.status, self._page(head, self._not_found_html(head, e.message, q=str(cid)[:80], missing=e.status == 404), "catalog", theme, density, user=user, notice=notice)
         finally:
             conn.close()
 
@@ -1804,7 +1813,7 @@ class LibraryApp:
                 f'<div class="vhead">{len(open_chals)} open challenge{"" if len(open_chals) == 1 else "s"} · treat this claim with care until '
                 f'{"it is" if len(open_chals) == 1 else "they are"} settled</div>'
                 + "".join(
-                    f'<p><span class="mono small">{ui.esc(ch["login"])} · {ui.uk_date(ch["created_at"])}:</span> {ui.esc(ch["reason"])}</p>'
+                    f'<p><span class="mono small">{ui.esc(ch["login"])} · {ui.uk_date(ch["created_at"])}:</span> {ui.esc(wallm._cut(ch["reason"], 300))}</p>'
                     for ch in open_chals[:3]
                 )
                 + '<div class="small"><a href="#activity">All checks and challenges &darr;</a></div></div>'
@@ -2066,7 +2075,8 @@ class LibraryApp:
         try:
             c = store.get_claim(conn, cid)
         except store.StoreError as e:
-            return e.status, self._page("Claim not found", self._not_found_html("Claim not found", e.message, q=str(cid)[:80]), "catalog", theme, density, user=user, notice=notice)
+            head = "Claim not found" if e.status == 404 else "This label does not name one claim"
+            return e.status, self._page(head, self._not_found_html(head, e.message, q=str(cid)[:80], missing=e.status == 404), "catalog", theme, density, user=user, notice=notice)
         finally:
             conn.close()
         if c["status"] in ("retired", "superseded"):
@@ -2137,6 +2147,12 @@ class LibraryApp:
             f'<div class="chips">{sec_pills}{sym_pills}{pat_pills}</div>'
             f'<p><strong>Fix:</strong> {ui.esc(snap.get("fix") or "—")}</p>'
             + (f'<p>{ui.esc(snap.get("body"))}</p>' if snap.get("body") else "")
+            # (a sync that replaced the probe with the upstream's keeps the one it replaced in this revision)
+            + (
+                '<details><summary>Probe this revision replaced</summary>'
+                f'<pre class="mono small">{ui.esc(json.dumps(snap.get("replaced_probe"), indent=2, sort_keys=True))}</pre></details>'
+                if snap.get("replaced_probe") else ""
+            )
             + (f'<p class="small muted"><strong>Status note:</strong> {ui.esc(snap.get("status"))} — {ui.esc(snap.get("reason") or "")}</p>' if snap.get("status") else "")
             + '</div></div>'
         )
@@ -3650,13 +3666,16 @@ class LibraryApp:
         conn = self._conn()
         try:
             entries = store.list_audit(conn, limit=200)
+            # Lines written before `odl sync` renumbered a mirror name ids as they were then: shown, not linked.
+            renum_cut = int(store.get_meta(conn, "sync_renumber_audit_id", "0") or 0)
         finally:
             conn.close()
         rows = []
         for a in entries:
             st_pill = '<span class="pill ok">ok</span>' if a["ok"] else '<span class="pill bad">err</span>'
             tgt = a["target"] or ""
-            tgt_html = f"<a class='mono' href='/claim/{ui.esc(tgt)}'>{ui.esc(tgt)}</a>" if re.match(r"^L\d{4,}$", tgt) else f"<span class='mono'>{ui.esc(tgt or '—')}</span>"
+            linked = re.match(r"^L\d{4,}$", tgt) and int(a["id"]) > renum_cut
+            tgt_html = f"<a class='mono' href='/claim/{ui.esc(tgt)}'>{ui.esc(tgt)}</a>" if linked else f"<span class='mono'>{ui.esc(tgt or '—')}</span>"
             who = a["login"] or "—"
             if a.get("key_label"):
                 who = f"{who} ({a['key_label']})"
@@ -4220,7 +4239,7 @@ def make_handler(app: LibraryApp):
                 fproj = (query.get("project") or [""])[0].strip()
                 st, body = app.render_fn(path[4:], theme, density, project=fproj, user=user)
                 return self._send(st, body, "text/html; charset=utf-8")
-            if not path.startswith(("/api/", "/static/", "/export/", "/mcp", "/.well-known/")) and "." not in path.rsplit("/", 1)[-1]:
+            if not path.startswith(("/api/", "/static/", "/export/", "/mcp", "/.well-known/")) and not _FILE_NAME_RE.search(path):
                 return self._send(404, app.render_not_found(path, theme, density, user=user), "text/html; charset=utf-8")
             return self._send(404, b"Not found", "text/plain; charset=utf-8")
 

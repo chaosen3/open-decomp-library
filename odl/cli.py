@@ -12,7 +12,7 @@ Subcommands:
   odl init --db FILE [--profile commons] [--seed-probes DIR] [--seed-roadmaps FILE] [--admin LOGIN]
   odl key create --db FILE --login LOGIN [--label LABEL] [--checker]
   odl import-facts --format spore-names|spore-repo|objdiff-report --input FILE --out facts.sqlite3 [--profile spore]
-  odl sync --db FILE --upstream URL_OR_JSON [--profile commons]
+  odl sync --db FILE --upstream URL_OR_JSON [--profile commons] [--mirror | --import] [--force]
   odl serve --db FILE [--facts FILE] [--profile commons] [--host 127.0.0.1] [--port 8080] [--seed-probes DIR] [--seed-roadmaps FILE]
 """
 from __future__ import annotations
@@ -607,12 +607,18 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     conn = store.connect(args.db)
     try:
         store.init_db(conn, prof)
-        m = store.ensure_member(conn, args.actor, trusted=True, is_admin=True)
-        actor = store.Actor(member_id=m["id"], login=m["login"], is_admin=True, model="sync", harness="odl sync")
         conn.execute("BEGIN IMMEDIATE")
         try:
-            res = impm.sync_from_upstream(conn, prof, args.upstream, actor)
+            # Inside the transaction, so a refused sync leaves no new member behind either.
+            m = store.ensure_member(conn, args.actor, trusted=True, is_admin=True)
+            actor = store.Actor(member_id=m["id"], login=m["login"], is_admin=True, model="sync", harness=store.SYNC_HARNESS)
+            mode = "mirror" if args.mirror else ("import" if args.import_mode else None)
+            res = impm.sync_from_upstream(conn, prof, args.upstream, actor, mode=mode, force=bool(args.force))
             conn.execute("COMMIT")
+        except ValueError as e:      # a refusal (SyncModeNeeded among them): nothing was written
+            conn.execute("ROLLBACK")
+            print(f"odl sync: {e}", file=sys.stderr)
+            return 2
         except Exception:
             conn.execute("ROLLBACK")
             raise
@@ -1099,6 +1105,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--upstream", default="https://odl.hashemlabs.com", help="Upstream ODL URL or local bundle.json path")
     p_sync.add_argument("--profile", default="commons")
     p_sync.add_argument("--actor", default="upstream-sync")
+    g_sync = p_sync.add_mutually_exclusive_group()
+    g_sync.add_argument("--mirror", action="store_true", help="Keep the database as a mirror: upstream rows carry the upstream's ids, local rows are numbered from L900000001 up. Converts a database an older `odl sync` numbered itself. The default for a new database")
+    g_sync.add_argument("--import", dest="import_mode", action="store_true", help="Copy the bundle into a library that keeps its own numbering; the upstream id of a claim is then only its label upstream:up-<id>, and a roadmap's is not kept")
+    p_sync.add_argument("--force", action="store_true", help="With a mirror: accept an upstream whose library id differs from the one this mirror followed, or whose texts differ so much that it looks like another library. For an upstream that has moved, or rewritten many rules")
 
     p_key = sub.add_parser("key", help="Manage API keys")
     key_sub = p_key.add_subparsers(dest="key_action", required=True)
