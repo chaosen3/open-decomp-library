@@ -1,0 +1,47 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_load_order_cache_field_before_call",
+  "title": "On MSVC 19.29 x64 /O2, caching a struct field in a local before an out-of-line call hoists its load before the call instead of reloading after",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "load-order"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "load-order",
+    "aliasing",
+    "call"
+  ],
+  "fix": "When MSVC 19.29 loads a struct field after an out-of-line call (keeping the struct pointer in rbx) instead of before the call (caching the loaded value in ebx), hoist the field read into a local variable before the call.",
+  "body": "MSVC 19.29 assumes an out-of-line call (`touch(n->ptr)`) may alias fields of `*n`. Reading `n->val` after the call preserves `n` in `rbx` and emits `mov eax, dword ptr [rbx+8]` after `call touch`; caching `int v = n->val;` before the call moves the load ahead of `call touch` (`mov ebx, dword ptr [rcx+8]`) and returns `mov eax, ebx`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "struct Node {\n    int* ptr;\n    int val;\n};\nextern \"C\" void touch(int* p);\nextern \"C\" int probe_fn(Node* n) {\n    int* p = n->ptr;\n    touch(p);\n    return n->val;\n}\n",
+    "source_b": "struct Node {\n    int* ptr;\n    int val;\n};\nextern \"C\" void touch(int* p);\nextern \"C\" int probe_fn(Node* n) {\n    int v = n->val;\n    touch(n->ptr);\n    return v;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_order": [
+        "^mov\\s+rcx,\\s*qword ptr \\[rcx\\]$",
+        "^call\\s+touch$",
+        "^mov\\s+eax,\\s*dword ptr \\[rbx\\+8\\]$"
+      ],
+      "b_order": [
+        "^mov\\s+ebx,\\s*dword ptr \\[rcx\\+8\\]$",
+        "^mov\\s+rcx,\\s*qword ptr \\[rcx\\]$",
+        "^call\\s+touch$"
+      ],
+      "summary": "Reading n->val after touch() emits the load post-call through rbx; caching int v = n->val hoists the load pre-call into ebx."
+    }
+  }
+}

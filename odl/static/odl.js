@@ -587,6 +587,32 @@
         a_has: "\\bsar\\b",
         b_has: "\\bshr\\b"
       },
+      "x64/msvc-19.16": {
+        label: "MSVC 2017 x64 (cl 19.16 / VS 15.9)",
+        isa: "x64-msvc",
+        sections: ["x64/msvc-19.16", "x64/msvc"],
+        symbol: "probe_fn",
+        flags: "/O2 /GS- /fp:precise",
+        flags_b: "/O2 /GS- /fp:fast",
+        summary: "MSVC 19.16 emits minss xmm1, xmm0 + movaps under /fp:precise and collapses to minss xmm0, xmm1 under /fp:fast.",
+        source_a: "extern \"C\" float probe_fn(float a, float b) {\n    return (b < a) ? b : a;\n}\n",
+        source_b: "",
+        a_has: "\\bminss\\s+xmm1,\\s*xmm0\\b",
+        b_has: "\\bminss\\s+xmm0,\\s*xmm1\\b"
+      },
+      "x64/msvc-19.29": {
+        label: "MSVC 2019 x64 (cl 19.29 / VS 16.11)",
+        isa: "x64-msvc",
+        sections: ["x64/msvc-19.29", "x64/msvc"],
+        symbol: "probe_fn",
+        flags: "/O2 /GS- /GR-",
+        flags_b: "/O2 /GS- /GR- /arch:AVX2",
+        summary: "/arch:AVX2 emits 3-operand VEX scalar ops (vmulss/vaddss) and eliminates destructive SSE2 movaps copies on MSVC 19.29.",
+        source_a: "extern \"C\" float probe_fn(float a, float b, float c, float d) {\n    float x = a * b + c;\n    float y = a * c - d;\n    return x * y + b * d;\n}\n",
+        source_b: "",
+        a_has: "\\bmovaps\\b",
+        b_has: "\\bvmulss\\b"
+      },
       "x86/msvc-17.00": {
         label: "MSVC 2012 x86",
         isa: "x86-msvc",

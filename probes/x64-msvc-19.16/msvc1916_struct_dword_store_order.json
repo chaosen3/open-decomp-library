@@ -1,0 +1,46 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_struct_dword_store_order",
+  "title": "On MSVC 19.16 x64 /O2, non-volatile 32-bit struct field assignments preserve exact source mov dword ptr store order across offsets",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "store-order"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "store-order",
+    "struct"
+  ],
+  "fix": "When identical mov dword ptr [rcx+off], reg field stores appear in a different order under MSVC 19.16 /O2, reorder the source field assignments to match the target offset sequence.",
+  "body": "Under `/O2`, MSVC 19.16 emits consecutive 32-bit struct field writes (`p->z`, `p->x`, `p->y`) in exact source statement order (`[rcx+8]`, `[rcx]`, `[rcx+4]`) rather than canonicalizing by ascending field offset. Reordering the assignments to `p->x`, `p->y`, `p->z` emits the identical three `mov dword ptr` instructions in ascending offset order.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "struct Triple {\n    int x;\n    int y;\n    int z;\n};\nextern \"C\" void probe_fn(Triple* p, int a, int b, int c) {\n    p->z = c;\n    p->x = a;\n    p->y = b;\n}\n",
+    "source_b": "struct Triple {\n    int x;\n    int y;\n    int z;\n};\nextern \"C\" void probe_fn(Triple* p, int a, int b, int c) {\n    p->x = a;\n    p->y = b;\n    p->z = c;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_order": [
+        "^mov\\s+dword ptr \\[rcx\\+8\\],\\s*r9d$",
+        "^mov\\s+dword ptr \\[rcx\\],\\s*edx$",
+        "^mov\\s+dword ptr \\[rcx\\+4\\],\\s*r8d$"
+      ],
+      "b_order": [
+        "^mov\\s+dword ptr \\[rcx\\],\\s*edx$",
+        "^mov\\s+dword ptr \\[rcx\\+4\\],\\s*r8d$",
+        "^mov\\s+dword ptr \\[rcx\\+8\\],\\s*r9d$"
+      ],
+      "summary": "Reordering Triple field assignments flips the exact mov dword ptr [rcx+off] store sequence emitted by MSVC 19.16."
+    }
+  }
+}

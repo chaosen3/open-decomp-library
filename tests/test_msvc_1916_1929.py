@@ -540,8 +540,12 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
 
         c16 = self._call("list_claims", section="x64/msvc-19.16", limit=50)
         c29 = self._call("list_claims", section="x64/msvc-19.29", limit=50)
-        self.assertEqual(len(c16["claims"]), 22)
-        self.assertEqual(len(c29["claims"]), 22)
+        n16 = len(list((REPO_ROOT / "probes" / "x64-msvc-19.16").glob("*.json")))
+        n29 = len(list((REPO_ROOT / "probes" / "x64-msvc-19.29").glob("*.json")))
+        self.assertGreaterEqual(n16, 22)
+        self.assertGreaterEqual(n29, 22)
+        self.assertEqual(len(c16["claims"]), n16)
+        self.assertEqual(len(c29["claims"]), n29)
 
         ff16 = self._call("find_fix", symptoms=["branch-layout"], patterns=["cmov-vs-branch"], toolchain="x64/msvc-19.16")
         ff29 = self._call("find_fix", symptoms=["flags"], patterns=["simd-move"], toolchain="x64/msvc-19.29")
@@ -563,6 +567,182 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
         self.assertTrue(allp["passes"])
         self.assertTrue(any("/Ob3" in p.get("flags", []) for p in allp["passes"]))
         self.assertTrue(any("/arch:AVX2" in p.get("flags", []) for p in allp["passes"]))
+
+    def test_wave11a_ui_templates_pass_card_and_importer_slugs(self):
+        # 1. Importer compiler slug mappings for modern MSVC
+        for slug, want in (
+            ("vs2015", "x64/msvc-19.00"),
+            ("vc14", "x64/msvc-19.00"),
+            ("vs2017", "x64/msvc-19.16"),
+            ("vc15", "x64/msvc-19.16"),
+            ("vc141", "x64/msvc-19.16"),
+            ("vs2019", "x64/msvc-19.29"),
+            ("vc16", "x64/msvc-19.29"),
+            ("vc142", "x64/msvc-19.29"),
+        ):
+            self.assertEqual(importers._COMPILER_SLUG_MAP.get(slug), want)
+
+        # 2. Modern MSVC matrix preset validates cleanly
+        m_ids = {m["id"]: m for m in playground.MATRIX_PRESETS}
+        self.assertIn("msvc-x64-modern-timeline", m_ids)
+        mp = m_ids["msvc-x64-modern-timeline"]
+        for cell in mp["cells"]:
+            norm = playground.validate_playground_request({
+                "toolchain": cell["toolchain"],
+                "flags": cell["flags"],
+                "symbol": mp["symbol"],
+                "lang": mp["lang"],
+                "source_a": mp["source"],
+            })
+            self.assertEqual(norm["isa_pack"], "x64-msvc")
+
+        # 3. /new page & odl.js expose 19.16 & 19.29 starter probe templates
+        user = {"id": 1, "login": "seed", "trusted": True, "is_admin": True, "csrf": "tok"}
+        new_html = self.app.render_new_claim("default", "cozy", user=user).decode("utf-8")
+        self.assertIn('data-probe-tpl="x64/msvc-19.16"', new_html)
+        self.assertIn('data-probe-tpl="x64/msvc-19.29"', new_html)
+        odl_js = (REPO_ROOT / "odl" / "static" / "odl.js").read_text(encoding="utf-8")
+        self.assertIn('"x64/msvc-19.16":', odl_js)
+        self.assertIn('"x64/msvc-19.29":', odl_js)
+
+        # 4. /c2-passes & 19.29 claim pass-insight card accurately note 17.00–19.29 coverage & 17.00.61030 anchors
+        c2_html = self.app.render_c2_passes("default", "cozy", user=user).decode("utf-8")
+        self.assertIn("c2.dll 17.00–19.29", c2_html)
+        self.assertIn("17.00.61030", c2_html)
+
+        c29_claims = self._call("list_claims", section="x64/msvc-19.29", limit=50)["claims"]
+        avx_claim = next(c for c in c29_claims if "avx2" in c["title"].lower() or "vex" in c["title"].lower())
+        st_claim, claim_bytes = self.app.render_claim(avx_claim["id"], "default", "cozy", user=user)
+        self.assertEqual(st_claim, 200)
+        claim_html = claim_bytes.decode("utf-8")
+        self.assertIn("Why Did MSVC Do That?", claim_html)
+        self.assertIn("c2.dll 17.00–19.29", claim_html)
+        self.assertIn("17.00.61030", claim_html)
+        self.assertIn("x64/msvc-19.29", claim_html)
+        self.assertIn("matched by tag · not measured", claim_html)
+
+    def test_closed_loop_blind_provenance_bisect_diff_and_mcp_find_fix(self):
+        """End-to-end offline CI-safe loop: Fingerprint -> Bisect -> Diff -> MCP find_fix."""
+        src = (
+            'extern "C" float probe_fn(float a, float b, float c, float d) {\n'
+            "    float x = a * b + c;\n"
+            "    float y = a * c - d;\n"
+            "    return x * y + b * d;\n"
+            "}\n"
+        )
+        # Clean-room synthetic target ASM: MSVC 19.29 /O2 /GS- /GR- /fp:precise /arch:AVX2 (VEX, zero movaps)
+        vex_1929 = [
+            "vmulss xmm4, xmm0, xmm1",
+            "vmulss xmm0, xmm0, xmm2",
+            "vaddss xmm4, xmm4, xmm2",
+            "vsubss xmm0, xmm0, xmm3",
+            "vmulss xmm1, xmm1, xmm3",
+            "vmulss xmm0, xmm4, xmm0",
+            "vaddss xmm0, xmm0, xmm1",
+            "ret 0",
+        ]
+        # Distinct SSE2 baseline (19.29 without /arch:AVX2: destructive movaps copies)
+        sse2_1929 = [
+            "movaps xmm4, xmm0",
+            "mulss xmm4, xmm1",
+            "mulss xmm0, xmm2",
+            "addss xmm4, xmm2",
+            "subss xmm0, xmm3",
+            "mulss xmm1, xmm3",
+            "mulss xmm0, xmm4",
+            "addss xmm0, xmm1",
+            "ret 0",
+        ]
+        # Distinct 19.16 /arch:AVX2 (extra vmovaps) and 17.00 legacy SSE2 (different reg order)
+        vex_1916 = ["vmovaps xmm5, xmm0"] + vex_1929
+        sse2_1700 = [
+            "movaps xmm5, xmm0",
+            "movaps xmm4, xmm1",
+            "mulss xmm5, xmm1",
+            "mulss xmm0, xmm2",
+            "addss xmm5, xmm2",
+            "subss xmm0, xmm3",
+            "mulss xmm4, xmm3",
+            "mulss xmm0, xmm5",
+            "addss xmm0, xmm4",
+            "ret 0",
+        ]
+
+        def fake_offline_compile(source, symbol, lang, cells, *, toolchains_path=None):
+            out = []
+            for c in cells:
+                tc = c["toolchain"]
+                fl = c["flags"]
+                has_avx2 = "/arch:AVX2" in fl
+                if tc == "x64/msvc-19.29":
+                    insns = vex_1929 if has_avx2 else sse2_1929
+                elif tc == "x64/msvc-19.16":
+                    insns = vex_1916 if has_avx2 else sse2_1929
+                else:
+                    insns = sse2_1700
+                out.append({
+                    "label": c["label"],
+                    "toolchain": tc,
+                    "flags": fl,
+                    "status": "done",
+                    "result": {
+                        "ok": True,
+                        "toolchain": tc,
+                        "compiler_version": "synthetic-mock",
+                        "a_instructions": list(insns),
+                    },
+                })
+            return out
+
+        target_asm = "\n".join(vex_1929)
+        with mock.patch.object(fingerprint, "_compile_cells_offline", side_effect=fake_offline_compile):
+            # Step 1: Blind compiler provenance via x64-msvc-modern suite (strictly zero-leak offline)
+            fp = fingerprint.run_fingerprint(
+                src,
+                target_asm,
+                symbol="probe_fn",
+                lang="cpp",
+                suite_id="x64-msvc-modern",
+                offline=True,
+            )
+            self.assertTrue(fp["zero_leak"])
+            self.assertEqual(fp["mode"], "offline")
+            self.assertEqual(fp["best"]["toolchain"], "x64/msvc-19.29")
+            self.assertEqual(fp["best"]["verdict"], "EXACT MATCH")
+            self.assertEqual(fp["best"]["score"], 100.0)
+
+            # Step 2: Flag bisection on the identified 19.29 toolchain from SSE2 baseline -> /arch:AVX2
+            bs = bisectm.run_bisect(
+                src,
+                target_asm,
+                toolchain=fp["best"]["toolchain"],
+                symbol="probe_fn",
+                lang="cpp",
+                base_flags="/O2 /GS- /GR- /fp:precise",
+                offline=True,
+            )
+            self.assertEqual(bs["best"]["verdict"], "EXACT MATCH")
+            self.assertEqual(bs["best"]["score"], 100.0)
+            self.assertIn("/arch:AVX2", bs["best"]["flags"])
+
+        # Step 3: Diff analysis between baseline SSE2 and target AVX2 VEX
+        da = diff.analyse_diff(_ab("\n".join(sse2_1929), "\n".join(vex_1929)), isa.load_pack("x64-msvc"))
+        self.assertIn("flags", da["symptoms"])
+        self.assertIn("simd-move", da["patterns"])
+
+        # Step 4: MCP JSON-RPC find_fix using detected symptoms/patterns & identified toolchain
+        ff = self._call(
+            "find_fix",
+            symptoms=da["symptoms"],
+            patterns=da["patterns"],
+            toolchain=fp["best"]["toolchain"],
+            limit=10,
+        )
+        self.assertTrue(ff["results"])
+        self.assertTrue(
+            any("avx2" in r["title"].lower() or "vex" in r["title"].lower() for r in ff["results"]),
+            f"Expected AVX2/VEX 19.29 fix in top results, got {[r['title'] for r in ff['results']]}",
+        )
 
 
 if __name__ == "__main__":

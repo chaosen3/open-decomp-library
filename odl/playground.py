@@ -716,6 +716,21 @@ MATRIX_PRESETS: tuple[dict[str, Any], ...] = (
         ],
     },
     {
+        "id": "msvc-x64-modern-timeline",
+        "label": "MSVC x64 Modern Timeline (2012 -> 2019 / AVX2)",
+        "kind": "compiler-matrix",
+        "description": "Compare Win64 MSVC codegen across VS 2012 (17.00), VS 2017 (19.16), and VS 2019 (19.29 + /arch:AVX2).",
+        "symbol": "probe_fn",
+        "lang": "cpp",
+        "source": "extern \"C\" float probe_fn(float a, float b, float c, float d) {\n    float x = a * b + c;\n    float y = a * c - d;\n    return x * y + b * d;\n}\n",
+        "cells": [
+            {"label": "MSVC 2012 (17.00)", "toolchain": "x64/msvc-17.00", "flags": "/O2 /GS- /GR- /fp:precise"},
+            {"label": "MSVC 2017 (19.16)", "toolchain": "x64/msvc-19.16", "flags": "/O2 /GS- /GR- /fp:precise"},
+            {"label": "MSVC 2019 (19.29)", "toolchain": "x64/msvc-19.29", "flags": "/O2 /GS- /GR- /fp:precise"},
+            {"label": "MSVC 2019 (/arch:AVX2)", "toolchain": "x64/msvc-19.29", "flags": "/O2 /GS- /GR- /fp:precise /arch:AVX2"},
+        ],
+    },
+    {
         "id": "mwcc-ppc-timeline",
         "label": "MWCC PowerPC Matrix (GC 1.2.5n -> Wii 1.7)",
         "kind": "compiler-matrix",

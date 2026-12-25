@@ -1,0 +1,61 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_alignas32_rbp_push_save_order",
+  "title": "On MSVC 19.16 x64 /O2, an alignas(32) local promotes rbp to frame pointer and pushes rbp before rbx instead of rbx before rbp",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "register-swap",
+    "home-slot",
+    "frame-size",
+    "dead-store"
+  ],
+  "patterns": [
+    "save-order"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "save-order",
+    "alignas",
+    "frame-pointer",
+    "prologue"
+  ],
+  "fix": "When MSVC 19.16 saves the exact same 8 callee-saved GPRs but pushes rbp before rbx (with lea rbp / and rbp, -32 and reversed pop rbx; pop rbp), check for an over-aligned local (alignas(32) / __declspec(align(32)) / __m256) forcing dynamic stack alignment.",
+  "body": "When all 8 Win64 callee-saved GPRs are live across a call with home slots occupied by address-taken register parameters, MSVC 19.16 `/O2` pushes them in canonical order (`push rbx; push rbp; push rsi; ...; pop rbp; pop rbx`) on a standard frame. Adding `alignas(32)` to a local buffer forces `rbp` to become a dynamic-alignment frame pointer (`lea rbp, [rsp+80]; and rbp, -32`), which moves `push rbp` ahead of `push rbx` in the prologue and flips the matching epilogue tail to `pop rbx; pop rbp`.",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS-",
+    "source_a": "extern \"C\" unsigned int sink(void* buf, unsigned int* a, unsigned int* b, unsigned int* c, unsigned int* d);\nextern \"C\" unsigned int probe_fn(unsigned int a, unsigned int b, unsigned int c, unsigned int d, const unsigned int* arr) {\n    alignas(32) unsigned int buf[8];\n    buf[0] = a;\n    unsigned int v0 = arr[0];\n    unsigned int v1 = arr[1];\n    unsigned int v2 = arr[2];\n    unsigned int v3 = arr[3];\n    unsigned int v4 = arr[4];\n    unsigned int v5 = arr[5];\n    unsigned int v6 = arr[6];\n    unsigned int v7 = arr[7];\n    unsigned int r = sink(buf, &a, &b, &c, &d);\n    return r + buf[0] + a + b + c + d + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;\n}\n",
+    "source_b": "extern \"C\" unsigned int sink(void* buf, unsigned int* a, unsigned int* b, unsigned int* c, unsigned int* d);\nextern \"C\" unsigned int probe_fn(unsigned int a, unsigned int b, unsigned int c, unsigned int d, const unsigned int* arr) {\n    unsigned int buf[8];\n    buf[0] = a;\n    unsigned int v0 = arr[0];\n    unsigned int v1 = arr[1];\n    unsigned int v2 = arr[2];\n    unsigned int v3 = arr[3];\n    unsigned int v4 = arr[4];\n    unsigned int v5 = arr[5];\n    unsigned int v6 = arr[6];\n    unsigned int v7 = arr[7];\n    unsigned int r = sink(buf, &a, &b, &c, &d);\n    return r + buf[0] + a + b + c + d + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^and\\s+rbp,\\s*-32$"
+      ],
+      "a_order": [
+        "^push\\s+rbp$",
+        "^push\\s+rbx$",
+        "^pop\\s+rbx$",
+        "^pop\\s+rbp$"
+      ],
+      "b_order": [
+        "^push\\s+rbx$",
+        "^push\\s+rbp$",
+        "^pop\\s+rbp$",
+        "^pop\\s+rbx$"
+      ],
+      "b_absent": [
+        "^and\\s+rbp,\\s*-32$"
+      ],
+      "summary": "alignas(32) promotes rbp to a dynamic-alignment frame pointer, swapping push rbp/rbx (and pop rbx/rbp) across the same 8 callee-saved GPRs."
+    }
+  }
+}
