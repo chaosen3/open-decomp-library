@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from odl import importers, profiles, server, store, wall
+from odl import c2_passes, importers, passes, profiles, server, store, wall
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -176,6 +176,71 @@ class UIReviewTests(unittest.TestCase):
         self.assertIn("Why Did MSVC Do That?", html)
         self.assertIn("matched by tag · not measured", html)
         self.assertIn("not a measurement of this claim", html)
+
+    def test_pass_pages_read_every_claim_and_cap_their_lists(self):
+        conn = store.connect(str(self.app.db_path))
+        try:
+            cells = server._claims_for_passes(conn)
+            full = store.list_claims(conn, {"limit": 1000})
+            self.assertEqual([c["id"] for c in cells], [c["id"] for c in full])
+            # the compact read gives the matchers exactly what a hydrated claim gives them
+            self.assertEqual(passes.build_pass_atlas(cells), passes.build_pass_atlas(full))
+            self.assertEqual(c2_passes.build_pass_index(cells), c2_passes.build_pass_index(full))
+            atlas = self.app.pass_atlas(conn)
+            top_id = max(atlas["passes"], key=lambda p: p["claim_count"])["id"]
+            # every filtered view equals a fresh build with the same filters
+            for fam, pid, cap in (("", "", 0), ("msvc", "", 0), ("mwcc", "", 2), ("", top_id, 6), ("nope", "", 0), ("", "nope", 1), ("", "", 1)):
+                self.assertEqual(
+                    self.app.pass_atlas(conn, family=fam, pass_id=pid, max_claims_per_pass=cap),
+                    passes.build_pass_atlas(cells, family=fam, pass_id=pid, max_claims_per_pass=cap),
+                    (fam, pid, cap),
+                )
+            idx = self.app.c2_pass_index(conn)
+            self.assertEqual(idx, c2_passes.build_pass_index(cells))
+            idx["passes"] = []  # the API handlers narrow their own copy; the cached index must not change
+            self.assertEqual(len(self.app.c2_pass_index(conn)["passes"]), 12)
+            # the build is reused...
+            self.assertIs(self.app.pass_atlas(conn)["passes"][0], atlas["passes"][0])
+            # ...until the library changes. The change is a failed check on a claim that had none,
+            # which leaves what the other tests read from this shared library alone.
+            bot = store.Actor(member_id=store.ensure_member(conn, "checker", trusted=True)["id"], login="checker", model="bot", harness="test")
+            store.confirm_claim(conn, bot, {"id": self.ids[-1], "agrees": False, "note": "did not reproduce"}, is_machine=True)
+            conn.commit()
+            old_min = server.PASS_CACHE_MIN_SECONDS
+            try:
+                server.PASS_CACHE_MIN_SECONDS = 3600
+                self.assertIs(self.app.pass_atlas(conn)["passes"][0], atlas["passes"][0])  # inside the no-look window
+                server.PASS_CACHE_MIN_SECONDS = 0
+                rebuilt = self.app.pass_atlas(conn)
+            finally:
+                server.PASS_CACHE_MIN_SECONDS = old_min
+            self.assertIsNot(rebuilt["passes"][0], atlas["passes"][0])
+            self.assertEqual(rebuilt["passes"], atlas["passes"])
+            self.assertFalse(next(c for c in wall.claim_cells(conn) if c["id"] == self.ids[-1])["verified"])
+        finally:
+            conn.close()
+        top = max(atlas["passes"], key=lambda p: p["claim_count"])
+        self.assertGreaterEqual(top["claim_count"], 2)
+        old = server.PASS_LIST
+        server.PASS_LIST = 1
+        try:
+            _, _, html = _get(f"{self.base}/passes")
+            self.assertIn(f'Newest 1 of {top["claim_count"]} shown', html)
+            self.assertIn(f'href="/passes?pass_id={top["id"]}"', html)
+            self.assertIn(f'{top["claim_count"]} claims</span>', html)  # the pill keeps the true count
+            _, _, one = _get(f"{self.base}/passes?pass_id={top['id']}")
+            self.assertEqual(one.count('class="card c2-pass"'), 1)
+            self.assertEqual(one.count('class="c2-claim"'), top["claim_count"])
+            self.assertNotIn("shown. <a", one)
+            self.assertIn("All ", one[one.index('aria-label="Jump to compiler pass"'):][:200])
+            _, _, c2 = _get(f"{self.base}/c2-passes")
+            self.assertEqual(c2.count('class="card c2-pass"'), 12)
+            _, _, c2one = _get(f"{self.base}/c2-passes?pass_id=regalloc-ncolor")
+            self.assertEqual(c2one.count('class="card c2-pass"'), 1)
+            _, _, c2bad = _get(f"{self.base}/c2-passes?pass_id=nope")
+            self.assertEqual(c2bad.count('class="card c2-pass"'), 12)
+        finally:
+            server.PASS_LIST = old
 
     def test_not_found_pages_are_styled_and_keep_their_status(self):
         st, hdr, html = _get(f"{self.base}/no/such-page")

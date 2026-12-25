@@ -24,29 +24,44 @@ BIG_GROUP = 60
 FIX_CHARS = 240
 
 
-def claim_cells(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def _json_list(text: str | None) -> list[str]:
+    try:
+        return [str(s) for s in json.loads(text or "[]")]
+    except ValueError:
+        return []
+
+
+def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[str, Any]]:
     """Every non-duplicate claim, oldest first, as a small dict.
 
     Keys: id, title, fix, status, isa_pack, sections, symptoms, verified, kit.
     `verified` means at least one agreeing machine check, the same test the page footer counts.
+
+    With detail=True each dict also has tags, patterns and latest_machine_check ({"agrees",
+    "kit_version"} or None), named as store.list_claims() names them: what the compiler-pass
+    matchers read.
     """
     secs: dict[str, list[str]] = {}
     for cid, slug in conn.execute("SELECT claim_id, section_slug FROM claim_sections ORDER BY section_slug"):
         secs.setdefault(cid, []).append(slug)
     kits: dict[str, str] = {}
-    for cid, kit in conn.execute(
-        "SELECT claim_id, kit_version FROM confirmations WHERE is_machine = 1 AND agrees = 1 ORDER BY id"
+    latest: dict[str, dict[str, Any]] = {}
+    for cid, agrees, kit in conn.execute(
+        "SELECT claim_id, agrees, kit_version FROM confirmations WHERE is_machine = 1 ORDER BY id"
     ):
-        kits[cid] = kit or ""
+        latest[cid] = {"agrees": bool(agrees), "kit_version": kit or ""}
+        if agrees:
+            kits[cid] = kit or ""
+    tags: dict[str, list[str]] = {}
+    if detail:
+        for cid, tag in conn.execute("SELECT claim_id, tag FROM claim_tags ORDER BY tag"):
+            tags.setdefault(cid, []).append(tag)
     out: list[dict[str, Any]] = []
     for r in conn.execute(
-        f"SELECT c.id, c.title, c.fix, c.status, c.isa_pack, c.symptoms FROM claims c WHERE {_NOT_DUP} ORDER BY c.seq"
+        f"SELECT c.id, c.title, c.fix, c.status, c.isa_pack, c.symptoms, c.patterns FROM claims c WHERE {_NOT_DUP} ORDER BY c.seq"
     ):
         cid = r[0]
-        try:
-            syms = [str(s) for s in json.loads(r[5] or "[]")]
-        except ValueError:
-            syms = []
+        syms = _json_list(r[5])
         out.append({
             "id": cid,
             "title": r[1] or "",
@@ -58,6 +73,8 @@ def claim_cells(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "verified": cid in kits,
             "kit": kits.get(cid, ""),
         })
+        if detail:
+            out[-1].update(tags=tags.get(cid, []), patterns=_json_list(r[6]), latest_machine_check=latest.get(cid))
     return out
 
 

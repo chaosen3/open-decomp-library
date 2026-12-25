@@ -208,6 +208,17 @@ def _split_csv(raw: str) -> list[str]:
 CATALOG_PAGE = 500
 #: Claims listed on a project page before it points at the catalog.
 SHELF_LIST = 200
+#: Claims listed under one pass on the pass pages before a link to that pass's full list.
+PASS_LIST = 12
+#: A built pass index is reused for at most this long, and only while no claim or check has changed.
+PASS_CACHE_SECONDS = 300
+#: ...and for this long without looking, so a burst of new checks costs one rebuild, not one per request.
+PASS_CACHE_MIN_SECONDS = 15
+
+
+def _claims_for_passes(conn) -> list[dict[str, Any]]:
+    """Every claim, newest first, with the fields the pass matchers read (not only the newest 500)."""
+    return list(reversed(wallm.claim_cells(conn, detail=True)))
 
 
 def _short_kit(kit_version: str) -> str:
@@ -347,6 +358,8 @@ class LibraryApp:
         self._new_keys: dict[str, tuple[float, str, str]] = {}
         self._static_cache: dict[str, bytes] = {}
         self._static_versions: dict[str, str] = {}
+        self._pass_lock = threading.Lock()
+        self._pass_cache: dict[str, tuple[tuple, float, dict[str, Any]]] = {}
         for name in ("style.css", "odl.js", "search.js", "playground.js", "highlight.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png"):
             fp = STATIC_DIR / name
             if fp.is_file():
@@ -656,7 +669,7 @@ class LibraryApp:
                     "title": c["title"],
                     "passes": c2pm.match_claim_passes(c, max_passes=5),
                 }
-            idx = c2pm.build_pass_index(store.list_claims(conn, {"limit": 500}))
+            idx = self.c2_pass_index(conn)
             pid = str(data.get("pass_id") or "").strip().lower()
             if pid:
                 idx["passes"] = [p for p in idx["passes"] if p["id"] == pid]
@@ -673,8 +686,8 @@ class LibraryApp:
                     "passes": passm.match_claim_passes(c, max_passes=5),
                 }
             pid_q = str(data.get("pass_id") or "")
-            return passm.build_pass_atlas(
-                store.list_claims(conn, {"limit": 500}),
+            return self.pass_atlas(
+                conn,
                 family=str(data.get("family") or ""),
                 pass_id=pid_q,
                 max_claims_per_pass=0 if pid_q else 6,
@@ -1151,6 +1164,52 @@ class LibraryApp:
         for c in claims:
             items.append({"kind": "claim", "title": f"{c['id']}: {c['title']}", "sub": c["status"], "href": f"/claim/{c['id']}"})
         return {"items": items}
+
+    def _cached_passes(self, conn, key: str, build) -> dict[str, Any]:
+        """Run `build` over every claim, or reuse its last result. Callers must not change the result.
+
+        Matching passes is a keyword scan per claim, so a result is kept until a claim, a check, a
+        section link, a tag or a duplicate mark changes. It is reused without looking for
+        PASS_CACHE_MIN_SECONDS and never for longer than PASS_CACHE_SECONDS.
+        """
+        with self._pass_lock:  # held while building: a second request waits instead of building too
+            now = time.time()
+            hit = self._pass_cache.get(key)
+            if hit and now - hit[1] < PASS_CACHE_MIN_SECONDS:
+                return hit[2]
+            stamp = tuple(conn.execute(
+                "SELECT (SELECT COUNT(*) FROM claims), (SELECT COALESCE(MAX(updated_at), '') FROM claims), "
+                "(SELECT COALESCE(MAX(id), 0) FROM confirmations), (SELECT COUNT(*) FROM claim_duplicates), "
+                "(SELECT COUNT(*) FROM claim_sections), (SELECT COUNT(*) FROM claim_tags)"
+            ).fetchone())
+            if hit and hit[0] == stamp and now - hit[1] < PASS_CACHE_SECONDS:
+                return hit[2]
+            val = build(_claims_for_passes(conn))
+            self._pass_cache[key] = (stamp, time.time(), val)
+            return val
+
+    def c2_pass_index(self, conn) -> dict[str, Any]:
+        """The c2.dll pass index over every claim (not only the newest 500). The dict is the caller's."""
+        return dict(self._cached_passes(conn, "c2", c2pm.build_pass_index))
+
+    def pass_atlas(self, conn, *, family: str = "", pass_id: str = "", max_claims_per_pass: int = 0) -> dict[str, Any]:
+        """The multi-compiler pass atlas over every claim (not only the newest 500).
+
+        Equal to passm.build_pass_atlas() with the same filters, cut from one cached full build.
+        """
+        full = self._cached_passes(conn, "atlas", passm.build_pass_atlas)
+        fam, pid = family.strip().lower(), pass_id.strip().lower()
+        shown = [p for p in full["passes"] if (not fam or p["family"] == fam) and (not pid or p["id"] == pid)]
+        if max_claims_per_pass > 0 and not pid:
+            shown = [{**p, "claims": p["claims"][:max_claims_per_pass]} for p in shown]
+        fam_linked = {f["id"]: f["linked_claims"] for f in full["families"]}
+        return {
+            **full,
+            "family_filter": fam,
+            "pass_count": len(shown),
+            "linked_claims": fam_linked.get(fam, full["total_linked_claims"]),
+            "passes": shown,
+        }
 
     def _not_found_html(self, heading: str, detail: str, *, q: str = "") -> str:
         """Body of a not-found page: what was asked for, a search box and the main ways back in."""
@@ -2378,13 +2437,17 @@ class LibraryApp:
         )
         return self._page("Workers", body, "workers", theme, density, user=user)
 
-    def render_c2_passes(self, theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
+    def render_c2_passes(self, theme: str, density: str, *, user: dict[str, Any] | None = None, pass_id: str = "") -> bytes:
         conn = self._conn()
         try:
-            claims = store.list_claims(conn, {"limit": 500})
+            idx = self.c2_pass_index(conn)
         finally:
             conn.close()
-        idx = c2pm.build_pass_index(claims)
+        # ?pass_id= shows one pass with every linked claim; the full page lists the newest few per pass.
+        pid_q = pass_id.strip().lower()
+        if not any(p["id"] == pid_q for p in idx["passes"]):
+            pid_q = ""
+        shown_passes = [p for p in idx["passes"] if p["id"] == pid_q] if pid_q else idx["passes"]
         c2_facts = next((d for d in factsm.list_facts_dbs(self.facts_path) if d["project"] == "msvc2012-c2"), None) if self.facts_path else None
         c2_fn_cnt = int(c2_facts["functions"]) if c2_facts else 0
 
@@ -2395,13 +2458,13 @@ class LibraryApp:
             {"label": "Backend Family", "value": "MSVC 03–12", "sub": "x86 & x64 c2.dll codegen lineage", "tone": "warn"},
         ])
 
-        jump_chips = "".join(
+        jump_chips = '<a class="chip" href="/c2-passes">&larr; All 12 passes</a>' if pid_q else "".join(
             f'<a class="chip" href="#{ui.esc(p["id"])}">{ui.esc(p["stage"])}: {ui.esc(p["id"])} <span class="num">{p["claim_count"]}</span></a>'
             for p in idx["passes"]
         )
 
         pass_cards = []
-        for p in idx["passes"]:
+        for p in shown_passes:
             u_pills = "".join(
                 f'<a class="pill sec mono" href="{ui.esc(u["href"])}">{ui.esc(u["unit"])}</a>'
                 for u in p["units"]
@@ -2413,7 +2476,8 @@ class LibraryApp:
             )
             if p["claims"]:
                 cl_rows = []
-                for cl in p["claims"]:
+                shown_claims = p["claims"] if pid_q else p["claims"][:PASS_LIST]
+                for cl in shown_claims:
                     ver_b = ' <span class="pill cert">VERIFIED</span>' if cl["verified"] else ""
                     cl_rows.append(
                         f'<a class="c2-claim" href="{ui.esc(cl["href"])}">'
@@ -2423,6 +2487,11 @@ class LibraryApp:
                         '</a>'
                     )
                 claims_html = f'<div class="c2-claims">{"".join(cl_rows)}</div>'
+                if p["claim_count"] > len(shown_claims):
+                    claims_html += (
+                        f'<div class="small list-more">Newest {len(shown_claims)} of {p["claim_count"]:,} shown. '
+                        f'<a href="/c2-passes?pass_id={ui.esc(p["id"])}">All {p["claim_count"]:,} claims for this pass &rarr;</a></div>'
+                    )
             else:
                 claims_html = '<div class="small muted">No MSVC claims linked to this pass yet. <a href="/new?tpl=x64/msvc-17.00">+ Submit a clean-room probe</a></div>'
 
@@ -2461,12 +2530,15 @@ class LibraryApp:
         fam_q = (query.get("family") or [""])[0].strip().lower()
         if fam_q and fam_q not in passm.FAMILY_BY_ID:
             fam_q = ""
+        # ?pass_id= shows one pass with every linked claim; the full page lists the newest few per pass.
+        pid_q = (query.get("pass_id") or [""])[0].strip().lower()
+        if not any(p.id == pid_q for p in passm.ALL_PASSES):
+            pid_q = ""
         conn = self._conn()
         try:
-            claims = store.list_claims(conn, {"limit": 500})
+            atlas = self.pass_atlas(conn, family="" if pid_q else fam_q, pass_id=pid_q, max_claims_per_pass=PASS_LIST)
         finally:
             conn.close()
-        atlas = passm.build_pass_atlas(claims, family=fam_q)
         active_fam = passm.FAMILY_BY_ID.get(fam_q) if fam_q else None
 
         stats = ui.stat_cards([
@@ -2486,7 +2558,7 @@ class LibraryApp:
                 f'<span class="num">{fm["pass_count"]}p · {fm["linked_claims"]}c</span></a>'
             )
 
-        jump_chips = "".join(
+        jump_chips = f'<a class="chip" href="/passes">&larr; All {atlas["total_passes"]} passes</a>' if pid_q else "".join(
             f'<a class="chip" href="#{ui.esc(p["id"])}">{ui.esc(p["family_short"])}: {ui.esc(p["stage"])} '
             f'<span class="num">{p["claim_count"]}</span></a>'
             for p in atlas["passes"]
@@ -2519,6 +2591,11 @@ class LibraryApp:
                         '</a>'
                     )
                 claims_html = f'<div class="c2-claims">{"".join(cl_rows)}</div>'
+                if p["claim_count"] > len(p["claims"]):
+                    claims_html += (
+                        f'<div class="small list-more">Newest {len(p["claims"])} of {p["claim_count"]:,} shown. '
+                        f'<a href="/passes?pass_id={ui.esc(p["id"])}">All {p["claim_count"]:,} claims for this pass &rarr;</a></div>'
+                    )
             else:
                 tpl_q = urllib.parse.quote(fam.default_tpl) if fam.default_tpl else ""
                 claims_html = f'<div class="small muted">No claims linked to this pass yet. <a href="/new?tpl={tpl_q}">+ Submit a clean-room probe</a></div>'
@@ -3958,7 +4035,7 @@ def make_handler(app: LibraryApp):
                     conn.close()
 
             if path == "/c2-passes":
-                return self._send(200, app.render_c2_passes(theme, density, user=user), "text/html; charset=utf-8")
+                return self._send(200, app.render_c2_passes(theme, density, user=user, pass_id=(query.get("pass_id") or [""])[0]), "text/html; charset=utf-8")
 
             if path == "/passes":
                 return self._send(200, app.render_passes(query, theme, density, user=user), "text/html; charset=utf-8")
@@ -3978,7 +4055,7 @@ def make_handler(app: LibraryApp):
                         })
                     fam_q = (query.get("family") or [""])[0].strip().lower()
                     pid_q = (query.get("pass_id") or [""])[0].strip().lower()
-                    atlas = passm.build_pass_atlas(store.list_claims(conn, {"limit": 500}), family=fam_q, pass_id=pid_q)
+                    atlas = app.pass_atlas(conn, family=fam_q, pass_id=pid_q)
                     return self._send_json(200, {"ok": True, **atlas})
                 except store.StoreError as e:
                     return self._send_json(e.status, {"ok": False, "error": e.message})
@@ -3998,7 +4075,7 @@ def make_handler(app: LibraryApp):
                             "title": c["title"],
                             "passes": c2pm.match_claim_passes(c, max_passes=5),
                         })
-                    idx = c2pm.build_pass_index(store.list_claims(conn, {"limit": 500}))
+                    idx = app.c2_pass_index(conn)
                     pid_q = (query.get("pass_id") or [""])[0].strip().lower()
                     if pid_q:
                         idx["passes"] = [p for p in idx["passes"] if p["id"] == pid_q]
