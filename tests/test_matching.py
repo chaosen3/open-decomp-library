@@ -2,6 +2,7 @@
 import json
 import pathlib
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -192,13 +193,343 @@ class OperandOrderTests(unittest.TestCase):
 
 class NullResultProbeTests(unittest.TestCase):
     def _asm(self, *ins):
-        return probe.CompiledAsm("f", list(ins), "", "\n".join(ins))
+        return probe.extract_msvc_proc("\n".join(["f PROC", *("\t" + i for i in ins), "$LN6@f:", "$LN90@f:", "f ENDP"]), "f")
 
     def test_asm_same_fails_on_any_real_difference_but_ignores_label_numbers(self):
         exp = {"asm_differs": False, "asm_same": True}
         a = self._asm("jle short $LN6@f", "add eax, ecx")
         self.assertTrue(probe._eval_expect(exp, a, self._asm("jle short $LN90@f", "add eax, ecx"))[0])
         self.assertFalse(probe._eval_expect(exp, a, self._asm("jle short $LN6@f", "add ecx, eax"))[0])
+
+    def _same(self, extract, a, b):
+        return probe._same_code(extract(a, "f"), extract(b, "f"))
+
+    def test_msvc_names_become_offsets_and_labels_become_places(self):
+        def listing(equates, body):
+            return "\n".join(["g PROC", "a$ = 96", "g ENDP", *equates, "f PROC", *body, "f ENDP", ""])
+
+        use = ["\tlea\trcx, QWORD PTR a$[rsp]", "\tcall\ttake"]
+        base = listing(["a$ = 32\t; size = 8"], use)
+        same, differ = self.assertTrue, self.assertFalse
+        x = probe.extract_msvc_proc
+        for check, other in (
+            (same, listing(["b$1 = 32"], [use[0].replace("a$", "b$1"), use[1]])),
+            (same, listing(["b$ = 24"], [use[0].replace("a$[rsp]", "b$[rsp+8]"), use[1]])),
+            (differ, listing(["a$ = 40"], use)),
+            (differ, listing(["a$ = 32"], [use[0], "\tcall\tTake"])),
+            (differ, listing(["a$ = 32"], [use[0], "\tnpad\t2", use[1]])),
+            (differ, listing(["a$ = 32", "a$ = 48"], use)),
+            (same, listing(["a$ = 32"], [use[0].replace("a$[rsp]", "32[rsp]"), use[1]])),
+        ):
+            with self.subTest(other):
+                check(self._same(x, base, other))
+        twice = listing(["a$ = 32", "a$ = 48"], use)     # which offset the row means is not known
+        self.assertIn("a$", x(twice, "f").uncompared)
+        differ(self._same(x, twice, twice))
+        ebp = [f"\tlea\teax, DWORD PTR _a$[ebp+{n}]" for n in (0, 4)]
+        differ(self._same(x, listing(["_a$ = -8"], ebp), listing(["_a$ = 8"], ebp)))
+        same(self._same(x, listing(["_a$ = -8"], ebp[1:]), listing(["_b$ = -4"], [ebp[0].replace("_a$", "_b$")])))
+        differ(self._same(x, *(listing([], [f"\tlea\teax, DWORD PTR [{r}+rcx*4+8]"]) for r in ("rax", "rdx"))))
+        # The printed instructions stay as they were.
+        self.assertEqual(x(base, "f").instructions, ["lea rcx, qword ptr a$[rsp]", "call take"])
+
+        def table(first, second, extra=()):
+            return listing([], ["\tjmp\tDWORD PTR $LN9@f[eax*4]", "$LN1@f:", *extra, "\tinc\teax", "$LN2@f:", "\tret\t0",
+                                "$LN9@f:", f"\tDD\t{first}", f"\tDD\t{second}"])
+        same(self._same(x, table("$LN1@f", "$LN2@f"), table("$LN1@f", "$LN2@f").replace("$LN1", "$LN71")))
+        same(self._same(x, table("$LN1@f", "$LN2@f"), table("$L5", "$LN2@f", ["$L5:"])))
+        differ(self._same(x, table("$LN1@f", "$LN2@f"), table("$LN2@f", "$LN1@f")))
+
+    # What cl writes for `int f(int x) { try { get(x); } catch (int) { r = 0; } }` on x64, shortened.
+    HANDLER = """
+pdata\tSEGMENT
+$pdata$?f@@YAHH@Z DD imagerel $LN9
+\tDD\timagerel $LN9+20
+\tDD\timagerel $unwind$?f@@YAHH@Z
+pdata\tENDS
+xdata\tSEGMENT
+$handlerMap$0$?f@@YAHH@Z DD 00H
+\tDD\tFLAT:??_R0H@8
+\tDD\timagerel ?catch$0@?0??f@@YAHH@Z@4HA
+$tryMap$?f@@YAHH@Z DD 01H
+\tDD\timagerel $handlerMap$0$?f@@YAHH@Z
+$unwind$?f@@YAHH@Z DD 020f19H
+\tDD\timagerel $tryMap$?f@@YAHH@Z
+xdata\tENDS
+_TEXT\tSEGMENT
+r$ = 64
+?f@@YAHH@Z PROC\t\t\t; f, COMDAT
+$LN9:
+\tcall\t?get@@YAHH@Z
+$LN5@f:
+\tmov\teax, DWORD PTR r$[rsp]
+$LN4@f:
+\tret\t0
+?f@@YAHH@Z ENDP
+_TEXT\tENDS
+text$x\tSEGMENT
+r$ = 64
+?catch$0@?0??f@@YAHH@Z@4HA PROC\t; `f'::`1'::catch$0
+\tmov\tDWORD PTR r$[rbp], 0
+\tlea\trax, $LN5@catch$0
+\tret\t0
+?catch$0@?0??f@@YAHH@Z@4HA ENDP
+text$x\tENDS
+"""
+
+    def test_msvc_handlers_and_their_tables_belong_to_the_function(self):
+        x, base = probe.extract_msvc_proc, self.HANDLER
+        self.assertEqual(x(base, "f").instructions, ["call ?get@@yahh@z", "mov eax, dword ptr r$[rsp]", "ret 0"])
+        plain_c = (base.replace("?catch$0@?0??f@@YAHH@Z@4HA", "f$catch$0").replace("?f@@YAHH@Z", "f"))
+        for name, listing in (("C++", base), ("extern C", plain_c)):
+            self.assertTrue(self._same(x, listing, listing.replace("r$", "other$").replace("$LN5", "$LN75")), name)
+            for what, old, new in (
+                ("catch block", "[rbp], 0", "[rbp], -1"), ("catch type", "??_R0H@8", "??_R0J@8"),
+                ("where it goes on", "$LN5@catch$0", "$LN4@catch$0"), ("try map", "DD 01H", "DD 02H"),
+                ("unwind data", "020f19H", "020f1aH"), ("length", "$LN9+20", "$LN9+24"),
+            ):
+                with self.subTest(what, name=name):
+                    self.assertIn(old, listing)
+                    self.assertFalse(self._same(x, listing, listing.replace(old, new)))
+        self.assertFalse(self._same(x, base, base.replace("catch$", "dtor$")))      # a cleanup with the same rows
+        twice = base.replace("r$[rbp], 0\n", "r$[rbp], 0\n$LN5@x:\n")     # which $LN5 the handler means is not known
+        self.assertNotEqual(twice, base)
+        self.assertFalse(self._same(x, twice, twice))
+        # Another function's handler does not count, and a listing without the handler shows nothing.
+        other = base + base.replace("f@@", "g@@").replace("[rbp], 0", "[rbp], 7")
+        self.assertTrue(self._same(x, base, other))
+        cut = base[:base.index("text$x\tSEGMENT")]
+        self.assertIn("catch$0", x(cut, "f").uncompared)
+        self.assertFalse(self._same(x, cut, cut))
+        self.assertTrue(self._same(x, base, base + base[base.index("text$x\tSEGMENT"):]))     # cl 19 lists it twice
+
+    def test_msvc_handlers_inside_or_after_the_function(self):
+        x = probe.extract_msvc_proc
+        x86 = ("xdata$x\tSEGMENT\n__ehfuncinfo$f DD 01H\n\tDD\tFLAT:__catch$f$0\n\tDD\tFLAT:??_R0H@8\nxdata$x\tENDS\n"
+               "_TEXT\tSEGMENT\nf PROC\n\tret\t0\n__catch$f$0:\n\tmov\teax, 1\n_TEXT\tENDS\ntext$x\tSEGMENT\n"
+               "__ehhandler$f:\n\tmov\teax, OFFSET __ehfuncinfo$f\n\tjmp\thandler\ntext$x\tENDS\nf ENDP\n")
+        x360 = (".xdata\tSEGMENT\n$T25\tDD\t02H\n\tDD\t$LN6@f\n\t.code\nf PROC NEAR\n\t DCD |$T25|\n\t blr\nf ENDP\n"
+                "\t\t; f\n$LN6@f:\n\t li           r3,5\n\t blr\nPUBLIC\tg\n")
+        for text, edits in ((x86, (("eax, 1", "eax, 2"), ("??_R0H@8", "??_R0J@8"), ("jmp\thandler", "jmp\tother"))),
+                            (x360, (("r3,5", "r3,6"), ("DD\t02H", "DD\t03H")))):
+            self.assertTrue(self._same(x, text, text.replace("$T25", "$T99").replace("$LN6", "$LN8")))
+            for old, new in edits:
+                with self.subTest(old):
+                    self.assertIn(old, text)
+                    self.assertFalse(self._same(x, text, text.replace(old, new)))
+
+    def test_msvc_made_up_names_do_not_count(self):
+        x = probe.extract_msvc_proc
+
+        def listing(number, first, hashed, before=""):
+            return (f"CONST\tSEGMENT\n{before}$SG{number} DB '{first}', 00H\n$SG{number + 1} DB 'b', 00H\nCONST\tENDS\nf PROC\n"
+                    f"\tlea\trcx, OFFSET FLAT:$SG{number}\n\tcall\t?w@?A0x{hashed}@@YAXPEBD@Z\nf ENDP\n")
+        a = listing(10, "a;1", "bd41066c")
+        self.assertTrue(self._same(x, a, listing(13, "a;1", "e6deff1e", "$SG10 DB 'x', 00H\n")))
+        self.assertFalse(self._same(x, a, listing(10, "a;2", "bd41066c")))
+        self.assertFalse(self._same(x, a, a.replace("FLAT:$SG10", "FLAT:$SG11")))
+        self.assertFalse(self._same(x, a, a.replace("?w@", "?v@")))
+        gone = a.replace("$SG10 DB", "$SG12 DB")
+        self.assertFalse(self._same(x, gone, gone))
+
+        three = a.replace("\tcall", "\tlea\trdx, OFFSET FLAT:$SG11\n\tlea\tr8, OFFSET FLAT:$SG10\n\tcall")
+        self.assertTrue(self._same(x, three, three))
+        self.assertFalse(self._same(x, three, three.replace("r8, OFFSET FLAT:$SG10", "r8, OFFSET FLAT:$SG11")))
+
+    def test_msvc_throw_tables_belong_to_the_function(self):
+        # What cl writes for `throw K(1);`, shortened. These names have no `$`; the segment tells what they are.
+        text = """
+xdata$x\tSEGMENT
+_CT??_R0?AUK@@@8 DD 00H
+\tDD\timagerel ??_R0?AUK@@@8
+\tORG $+4
+\tDD\t04H
+_TI1?AUK@@ DD\t00H
+\tDD\t00H
+\tDD\timagerel _CT??_R0?AUK@@@8
+xdata$x\tENDS
+_TEXT\tSEGMENT
+f PROC
+\tlea\trdx, OFFSET FLAT:_TI1?AUK@@
+\tcall\t_CxxThrowException
+f ENDP
+_TEXT\tENDS
+"""
+        x = probe.extract_msvc_proc
+        self.assertTrue(self._same(x, text, text))
+        for what, old, new in (("destructor", "DD\t00H\n\tDD\timagerel _CT", "DD\timagerel ??1K@@QEAA@XZ\n\tDD\timagerel _CT"),
+                               ("type", "imagerel ??_R0?AUK@@@8", "imagerel ??_R0?AUM@@@8"), ("size, after a gap", "04H", "08H")):
+            with self.subTest(what):
+                self.assertIn(old, text)
+                self.assertFalse(self._same(x, text, text.replace(old, new)))
+
+    def test_text_in_quotes_is_compared_to_the_letter(self):
+        def msvc(text):
+            return f"CONST\tSEGMENT\n$SG7\tDB\t'{text}', 00H\nCONST\tENDS\nf PROC\n\tlea\trcx, OFFSET FLAT:$SG7\n\tcall\ttake\nf ENDP\n"
+
+        def in_catch(text):
+            return msvc(text).replace("f PROC", "f$catch$0 PROC").replace("f ENDP", "f$catch$0 ENDP\nf PROC\n\tcall\tg\nf ENDP")
+
+        def gnu(text):
+            return f'\t.section\t.rodata.str1.1\n.LC0:\n\t.string\t"{text}"\n\t.text\nf:\n\tleaq\t.LC0(%rip), %rdi\n\tjmp\ttake\n'
+
+        pairs = [("%d,%d", "%d, %d"), ("a  b", "a b"), ("ab  ", "ab "), (" ab", "  ab"), ("a\tb", "a b")]
+        for extract, listing, more in (
+            (probe.extract_msvc_proc, msvc, [("it''s  a", "it''s a"), ("[a+0]", "[a]"), ("n 4[a]", "n [a+4]")]),
+            (probe.extract_msvc_proc, in_catch, [("it''s  a", "it''s a")]),
+            (probe.extract_gnu_proc, gnu, [('say \\"a  b', 'say \\"a b'), ("it's  a", "it's a")]),
+        ):
+            for a, b in pairs + more:
+                with self.subTest(listing.__name__, a=a, b=b):
+                    self.assertTrue(self._same(extract, listing(a), listing(a)))
+                    self.assertFalse(self._same(extract, listing(a), listing(b)))
+        for row in ("\tDB\t'a  b'", "$L1:\tDB\t'a  b'", "\tcmp\teax, 'a  b'"):
+            code = f"f PROC\n{row}\nf ENDP\n"
+            self.assertFalse(self._same(probe.extract_msvc_proc, code, code.replace("a  b", "a b")), row)
+        # Blanks around the text do not count.
+        self.assertTrue(self._same(probe.extract_msvc_proc, msvc("ab"), msvc("ab").replace("DB\t'ab', 00H", "DB 'ab',00H")))
+        # A quote that is not closed runs to the end of the row.
+        cut = msvc("a; 1").replace("1', 00H", "1")
+        self.assertTrue(self._same(probe.extract_msvc_proc, cut, cut))
+        for new in ("; 2", ";  1"):
+            self.assertFalse(self._same(probe.extract_msvc_proc, cut, cut.replace("; 1", new)))
+
+    def test_gnu_tables_constants_and_cold_part_belong_to_the_function(self):
+        x = probe.extract_gnu_proc
+        text = """
+\t.section .rodata.str1.1
+.LC0:
+\t.string "left # 1"
+.LC1:
+\t.string "unrelated"
+\t.text
+f:
+.LFB0:
+\t.cfi_personality 0x3,__gxx_personality_v0
+\t.cfi_lsda 0x3,.LLSDA0
+\tlea rdi, .LC0[rip]
+.LEHB0:
+\tcall g
+.LEHE0:
+\tjmp [QWORD PTR .LJTI0[0+rax*8]]
+.L4:
+\tret
+\t.section .text.unlikely
+f.cold:
+.L5:
+\tcall one
+\t.cfi_endproc
+\t.section .gcc_except_table
+.LLSDA0:
+\t.uleb128 .LLSDATT0-.LLSDATTD0
+.LLSDATTD0:
+\t.uleb128 .L5-.LFB0
+\t.align 4
+\t.long _ZTIi
+.LLSDATT0:
+\t.section .rodata
+.LJTI0:
+\t.quad .L4
+\t.quad .L5
+"""
+        self.assertEqual(x(text, "f").uncompared, "")
+        self.assertTrue(self._same(x, text, text.replace(".LC0", ".LC7").replace(".L4", ".L9").replace("unrelated", "other")))
+        for old, new in (("left # 1", "left # 2"), ("_ZTIi", "_ZTIl"), ("call one", "call two"), ("quad .L4", "quad .L5"),
+                         (".L5-.LFB0", ".L4-.LFB0")):
+            with self.subTest(old):
+                self.assertFalse(self._same(x, text, text.replace(old, new)))
+        far = "f:\n\tjmp f.cold\n\t.cfi_endproc\nf.cold:\n\tcall one\n\t.cfi_endproc\n"
+        self.assertTrue(self._same(x, far, far))
+        self.assertFalse(self._same(x, far, far.replace("one", "two")))
+        cut = text[:text.index("\t.section .gcc_except_table")]
+        self.assertFalse(self._same(x, cut, cut))
+        arm = "f:\n\t@ frame = 0\n\tldr\tr0, .L3\t@ one\n\tbx\tlr\n.L3:\t@ two\n\t.word\t1\n"
+        self.assertTrue(self._same(x, arm, arm.replace("one", "x").replace("two", "y").replace("frame = 0", "frame = 8")))
+        self.assertFalse(self._same(x, arm, arm.replace("word\t1", "word\t2")))
+
+    def test_disassembly_is_completed_with_the_data_of_the_object(self):
+        def section(name, kind, flags, body=b"", link=0, info=0, size=0):
+            return name, kind, flags, body, link, info, size
+
+        def elf(table, symbol_at=0, target=1, data_name="extab"):
+            names, body, heads = b"\0", b"", b"\0" * 40
+            symbols = b"\0" * 16 + struct.pack(">IIIBBH", 1, symbol_at, 4, 0, 0, 1) + struct.pack(">IIIBBH", 4, 0, 4, 0, 0, 1)
+            parts = [section(data_name, 1, 2, table), section(".text", 1, 6, b"\x4e\x80\x00\x20"),
+                     section(".symtab", 2, 0, symbols, 4, 0, 16), section(".strtab", 3, 0, b"\0@9\0@7\0"),
+                     section(".relaextab", 4, 0, struct.pack(">IIi", 0, target << 8 | 1, 0), 3, 1, 12), section(".names", 3, 0)]
+            for i, (name, kind, flags, content, link, info, size) in enumerate(parts):
+                at = len(names)
+                names += name.encode() + b"\0"
+                if i == len(parts) - 1:
+                    content = names
+                heads += struct.pack(">10I", at, kind, flags, 0, 52 + len(body), len(content), link, info, 4, size)
+                body += content
+            head = b"\x7fELF\x01\x02\x01" + b"\0" * 9
+            head += struct.pack(">HHIIIIIHHHHHH", 1, 20, 1, 0, 0, 52 + len(body), 0, 52, 0, 0, 40, len(parts) + 1, len(parts))
+            return head + body + heads
+
+        ret = "00000000 <f>:\n   0:\t4e 80 00 20 \tblr\n"
+        jump = "00000000 <f>:\n   0:\t4e 80 04 20 \tbctr\n"
+        constant = "00000000 <f>:\n   0:\tc0 00 00 00 \tlfs     f0,0(0)\n\t\t\t0: R_PPC_EMB_SDA21\t@9\n"
+
+        def same(text, a, b):
+            with tempfile.TemporaryDirectory() as d:
+                sides = []
+                for data in (a, b):
+                    path = pathlib.Path(d) / "side.o"
+                    if data is not None:
+                        path.write_bytes(data)
+                    sides.append(probe._add_object_data(probe.extract_objdump_proc(text, "f"), path))
+                    path.unlink(missing_ok=True)
+                return probe.same_code(*sides)
+
+        one = elf(b"\0\0\0\1")
+        self.assertTrue(same(ret, one, one))
+        self.assertFalse(same(ret, one, elf(b"\0\0\0\2")))
+        self.assertFalse(same(ret, one, elf(b"\0\0\0\1", symbol_at=2)))
+        self.assertFalse(same(ret, one, elf(b"\0\0\0\1", target=2)))
+        plain, changed = (elf(b"\0\0\0" + n, data_name=".data") for n in (b"\1", b"\2"))
+        self.assertTrue(same(ret, plain, changed))
+        for text in (jump, constant):
+            self.assertTrue(probe.extract_objdump_proc(text, "f").uncompared)
+            self.assertTrue(same(text, plain, plain))
+            self.assertFalse(same(text, plain, changed))
+        for unreadable in (None, b"\x7fELF\x01\x02", b"MZ .gcc_except_table"):
+            self.assertFalse(same(ret, unreadable, unreadable))
+        cold = ret + "\t\t\t0: R_X86_64_PC32\t.text.unlikely-0x4\n"
+        self.assertFalse(self._same(probe.extract_objdump_proc, cold, cold))
+        cold += "00000000 <f.cold>:\n   0:\t90 \tnop\n"
+        self.assertTrue(self._same(probe.extract_objdump_proc, cold, cold))
+        self.assertFalse(self._same(probe.extract_objdump_proc, cold, cold.replace("nop", "ud2")))
+        jumps = cold.replace("90 \tnop", "ff e0 \tjmp    rax")
+        self.assertIn("jump table", probe.extract_objdump_proc(jumps, "f").uncompared)
+        self.assertFalse(self._same(probe.extract_objdump_proc, jumps, jumps))
+
+    def test_nothing_is_the_same_without_a_listing(self):
+        by_hand = probe.CompiledAsm("f", ["ret 0"], "ret 0", "ret 0")
+        self.assertFalse(probe.same_code(by_hand, by_hand))
+
+    def test_other_parsers_keep_jump_targets_and_name_case(self):
+        def gnu(*rows):
+            return "\n".join(["f:", *rows, "\t.size f, .-f", ""])
+
+        def mwcc(*rows):
+            return "\n".join(["f:", *rows, ".endfn f", ""])
+
+        for extract, wrap in ((probe.extract_gnu_proc, gnu), (probe.extract_mwcc_proc, mwcc)):
+            with self.subTest(extract.__name__):
+                a = wrap("\tjne .L3", "\tcall one", ".L3:", "\tcall two", "\tret")
+                self.assertTrue(self._same(extract, a, a.replace(".L3", ".L8")))
+                self.assertFalse(self._same(extract, a, wrap("\tjne .L3", "\tcall one", "\tcall two", ".L3:", "\tret")))
+                self.assertFalse(self._same(extract, a, a.replace("one", "One")))
+        self.assertFalse(self._same(probe.extract_gnu_proc, gnu("\tret", "\t.word 1"), gnu("\tret", "\t.word 2")))
+        for kind in (".byte", ".2byte"):
+            self.assertFalse(self._same(probe.extract_gnu_proc, gnu("\tret", f"\t{kind} 1"), gnu("\tret", f"\t{kind} 2")))
+        for row in ("\tbctr", "\tlfs f0, @5@sda21(r2)"):
+            self.assertFalse(self._same(probe.extract_mwcc_proc, mwcc(row), mwcc(row)), row)
+        dump = "00000000 <f>:\n   0:\te8 00 00 00 00\tcall   5 <f+0x5>\n\t\t\t1: R_386_PC32\tone\n   5:\tc3\tret\n"
+        self.assertTrue(self._same(probe.extract_objdump_proc, dump, dump))
+        self.assertFalse(self._same(probe.extract_objdump_proc, dump, dump.replace("one", "One")))
 
     def test_asm_same_needs_asm_differs_false(self):
         doc = json.loads((REPO_ROOT / "probes/x64-msvc-17.00/msvc17_source_operand_swap_no_effect.json").read_text("utf-8"))

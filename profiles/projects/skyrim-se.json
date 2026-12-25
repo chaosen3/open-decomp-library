@@ -1,0 +1,108 @@
+{
+  "id": "skyrim-se",
+  "title": "Skyrim Special Edition (PC 1.7.104 Steam) Shelf",
+  "subtitle": "The Open Decompilation Library — MSVC 2017 (cl 19.16.27054 x64) and MSVC 2015 (cl 19.00.23918) reproduce matches; the game's own compiler is inferred, not established · Creation Engine",
+  "mode": "project",
+  "public_read": true,
+  "default_isa": "x64-msvc",
+  "isa_packs": [
+    "x64-msvc"
+  ],
+  "inherits_sections": [
+    "x64/msvc",
+    "x64/msvc-19.16",
+    "x64/msvc-19.00",
+    "mw/havok",
+    "mw/gamebryo",
+    "mw/scaleform"
+  ],
+  "oracles": [
+    "byte-match",
+    "asm-contrast"
+  ],
+  "upstream_repo": "https://github.com/Mudcrab-Team/skyrim_decomp",
+  "sections": [
+    {
+      "slug": "x64/msvc-19.16",
+      "kind": "toolchain",
+      "title": "Win64 x64 MSVC 2017 (cl 19.16.27054 / VS 15.9)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.16.27054",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc"
+    },
+    {
+      "slug": "x64/msvc-19.00",
+      "kind": "toolchain",
+      "title": "MSVC 2015 x64 (cl 19.00)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.00",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc"
+    },
+    {
+      "slug": "mw/havok",
+      "kind": "middleware",
+      "title": "Havok (version not identified here)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/gamebryo",
+      "kind": "middleware",
+      "title": "Gamebryo / Creation Engine",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/scaleform",
+      "kind": "middleware",
+      "title": "Scaleform GFx",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "proj/skyrim-se",
+      "kind": "project",
+      "title": "Skyrim Special Edition (PC 1.7.104 Steam)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.16.27054",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc-19.16"
+    }
+  ],
+  "flag_variants": {},
+  "policy": {
+    "forbidden_note": "Never post SkyrimSE.exe bytes, disassembly listings, decompiler output, or API keys. The upstream reconstruction is CC0 1.0 with exceptions: units with GPL-3.0 (powerof3/CommonLibSSE) or fo4-private material are not CC0, and names from CommonLibSSE, the Address Library list, the CrashLogger PDB or other builds' debug symbols are not in this shelf's facts."
+  },
+  "rubric": {
+    "version": "skyrim-se-v1",
+    "summary": "Clean-room C++ matching standards for Skyrim Special Edition (Win64, MSVC 2017 and 2015).",
+    "checks": [
+      {
+        "id": "SK-1",
+        "severity": "blocker",
+        "title": "Clean-room probes only",
+        "rule": "Zero retail binary bytes, disassembly listings, or proprietary game code in shared claims or probes."
+      },
+      {
+        "id": "SK-2",
+        "severity": "blocker",
+        "title": "No codegen steering",
+        "rule": "Refuse inline asm, raw byte arrays, code-generation pragmas, dead code, or helpers whose only reason is forcing bytes."
+      },
+      {
+        "id": "SK-3",
+        "severity": "warning",
+        "title": "State the compiler and flags you measured with",
+        "rule": "Upstream infers cl 19.16.27054 from the image headers and rates every flag low confidence. Its recipes (mostly /O2 /MD /GS- /EHsc /GR /fp:precise /Gy) reproduce matched functions; do not present them as the game's known flags."
+      }
+    ]
+  }
+}

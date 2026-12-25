@@ -8,16 +8,20 @@ Includes:
 from __future__ import annotations
 
 import bisect
+import contextlib
 import hashlib
+import itertools
 import json
+import os
 import secrets
 import pathlib
 import re
 import sqlite3
+import unicodedata
 import urllib.request
 from typing import Any, Iterable
 
-from . import facts as factsm, pdb_reader as pdbm, probe as probem, profiles as profm, store
+from . import facts as factsm, msvcname, pdb_reader as pdbm, probe as probem, profiles as profm, store
 
 # Flexible parser for symbols/names.txt formats:
 #   0x00401230 cCreature::Update // Spore ModAPI
@@ -1447,6 +1451,8 @@ def plan_roadmap_sync(matched: Iterable[str], roadmaps: Iterable[dict[str, Any]]
 
     A repo scan can hold tens of thousands of addresses; a roadmap lists a handful. Only the overlap is worth
     sending to a server, and it is all a preview needs. `roadmaps` are `get_roadmap` results (with `targets`).
+    `to_update` is what will change. `to_confirm` holds targets that only a match record marked as matched
+    (`from_record`): a sync confirms them, and withdrawing the record later does not reopen them. The rest needs no write.
     """
     want: set[str] = set()
     for t in matched:
@@ -1465,6 +1471,7 @@ def plan_roadmap_sync(matched: Iterable[str], roadmaps: Iterable[dict[str, Any]]
             "matched_before": sum(1 for t in targets if t.get("state") == "matched"),
             "matched_in_source": len(hit),
             "to_update": sorted(str(t.get("target") or t.get("target_ref")) for t in hit if t.get("state") != "matched"),
+            "to_confirm": sorted(str(t.get("target") or t.get("target_ref")) for t in hit if t.get("from_record")),
         })
     return plan
 
@@ -1788,7 +1795,8 @@ def distill_f4board_db(
                         "closer": "partial", "partial": "partial",
                         "no effect": "missed", "missed": "missed",
                     }
-                    for ar in conn.execute(f"SELECT {col} AS v, COUNT(*) AS n FROM applied_records WHERE claim_id = ? GROUP BY {col}", (cid,)).fetchall():
+                    live = " AND COALESCE(withdrawn_at, '') = ''" if "withdrawn_at" in ar_cols else ""
+                    for ar in conn.execute(f"SELECT {col} AS v, COUNT(*) AS n FROM applied_records WHERE claim_id = ?{live} GROUP BY {col}", (cid,)).fetchall():
                         key = vmap.get(str(ar["v"] or "").strip().lower())
                         if key:
                             applied_counts[key] += int(ar["n"] or 0)
@@ -1848,6 +1856,9 @@ def _msvc_clean_name(sym: str) -> tuple[str, str]:
     s = (sym or "").strip()
     if not s.startswith("?"):
         return s, ""
+    decoded = msvcname.decode(s)
+    if decoded is not None:
+        return decoded.name, decoded.scope
     if s.startswith("??_7"):
         # vftable: ??_7Class@NS@@6B@
         head = s[4:].split("@@", 1)[0]
@@ -3159,4 +3170,566 @@ def import_cro_symbols(
     )
 
 
+# ---------------------------------------------------------------------------- Names CSV + layouts (cp2077-symbols)
+_UNASSIGNED = "_unassigned/"        # that repo's folders of definitions whose source file is not known
+_CSV_COLUMNS = ("ea", "name", "class", "kind", "size", "tier", "toolchain", "source")
+_CSV_IGNORED = "x_"                 # a column whose name starts with this is the author's own, and not read
+_SIDE_KEYS = (
+    "source", "licence", "credit", "source_repo", "source_commit", "toolchain", "licence_text", "licence_file",
+    "title", "game_version", "image_base", "address_note", "names_note", "units_note", "not_imported",
+)
+_CSV_TIERS = ("high", "medium", "low")
+_CSV_EA = re.compile(r"(?:0x)?[0-9a-f]{1,16}", re.I)
+_CSV_TOOLCHAIN = re.compile(r"(?=.{3,64}\Z)[a-z0-9]+/[a-z0-9][a-z0-9._+-]*")
+_CSV_MAX_SIZE = 1 << 31
+_LICENCE_NAME = re.compile(r"(?:LICEN[CS]E|COPYING)(?:[._-][A-Za-z0-9._-]*)?", re.I)
+_LICENCE_MAX_BYTES = 256 * 1024
+# The head of an MIT licence, whose group is the copyright holder, and all that may follow it: a text that goes on after
+# this may take back what it grants. The repeats are bounded because the file is somebody else's.
+_MIT_HEAD = re.compile(
+    r"(?:The )?MIT License(?: \(MIT\))? Copyright (?:\(c\)|\u00a9) [0-9][0-9, -]{0,60} (.{1,200}?)"
+    r"(?:\.? All rights reserved\.?)?,? (?=Permission is hereby granted)", re.I)
+_MIT_BODY = (
+    'Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated '
+    'documentation files (the "Software"), to deal in the Software without restriction, including without limitation the '
+    'rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit '
+    'persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice '
+    'and this permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS '
+    'PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF '
+    'MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT '
+    'HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, '
+    'ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.')
+# The address of a repository: scheme, a user name or token (which is never kept), host and path.
+_REPO_ADDRESS = re.compile(r"""(https?://)([^/@]*@)?([A-Za-z0-9.-]+(?::[0-9]+)?/[^\s?#@"'<>\\]+?)(?:\.git)?/?""")
+# A drive path, or one that leads into a home folder (`/c/Users/...` too, but not `https://example.org/home/`).
+_LOCAL_PATH = re.compile(
+    r"(?<![a-z])[a-z]:[\\/]|file:/|\\(?:home|users)\\|(?<![\w.~%:/-])/(?:[\w.-]+/)*(?:home|users)/|(?<![\w/])~[\\/]", re.I)
+_TYPE_KINDS = ("class", "struct", "union", "enum")
 
+
+def _not_text(s: str) -> bool:
+    """True for a control character, a line break, an invisible or text-direction character (Unicode category Cf), half
+    of a surrogate pair, or the mark that a byte which is not UTF-8 is read as."""
+    if s.isascii():
+        return not s.isprintable()
+    return any(c == "\ufffd" or unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in s)
+
+
+def _read_git_origin(repo: pathlib.Path) -> str:
+    """The http(s) address a clone came from, read from `.git/config` as text. A user name or token in it is dropped."""
+    try:
+        text = (repo / ".git" / "config").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    section = re.search(r'^\[remote "origin"\][ \t]*\n((?:[ \t]+.*\n?)*)', text, re.M)
+    url = re.search(r"^[ \t]+url[ \t]*=[ \t]*(\S+)[ \t]*$", section[1], re.M) if section else None
+    m = _REPO_ADDRESS.fullmatch(url[1]) if url else None
+    return m[1] + m[3] if m else ""
+
+
+def _mit_holder(licence_text: str) -> str:
+    """The copyright holder if the text is the MIT licence and nothing else, with one copyright line; else ''."""
+    text = " ".join(licence_text.split())
+    m = _MIT_HEAD.match(text)
+    if not m or text[m.end():].casefold() != _MIT_BODY.casefold() or "copyright" in m[1].lower():
+        return ""       # several holders: somebody must say
+    return m[1]
+
+
+def _read_git_commit(repo: pathlib.Path) -> str:
+    """The commit a clone is at, read from `.git` as text (git itself is never run inside a clone we do not trust)."""
+    git = repo / ".git"
+    try:
+        head = (git / "HEAD").read_text(encoding="ascii").strip()
+        if not head.startswith("ref: "):
+            return head if re.fullmatch(r"[0-9a-f]{40,64}", head) else ""
+        ref = head[5:].strip()
+        if not re.fullmatch(r"refs/[A-Za-z0-9_./-]+", ref) or ".." in ref:
+            return ""
+        if (git / ref).is_file():
+            commit = (git / ref).read_text(encoding="ascii").strip()
+            return commit if re.fullmatch(r"[0-9a-f]{40,64}", commit) else ""
+        for line in (git / "packed-refs").read_text(encoding="ascii").splitlines():
+            commit, _, name = line.partition(" ")
+            if name == ref and re.fullmatch(r"[0-9a-f]{40,64}", commit):
+                return commit
+    except (OSError, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def _source_units_by_address(source_dir: pathlib.Path) -> tuple[dict[int, str], int]:
+    """Map address -> source file from the `// 0x<address>` that ends a line. Nothing else on the line is used.
+
+    An address that several files claim (identical functions folded into one) belongs to none of them: it is left
+    out, and the number of such addresses is returned.
+    """
+    units: dict[int, str] = {}
+    shared: set[int] = set()
+    for root, dirs, files in os.walk(source_dir):
+        dirs.sort()
+        for fname in sorted(files):
+            path = pathlib.Path(root) / fname
+            if path.suffix.lower() != ".cpp" or path.is_symlink():
+                continue
+            unit = path.relative_to(source_dir).as_posix()
+            if _not_text(unit):
+                continue
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    _, sep, tail = line.rpartition("// 0x")
+                    if not sep:
+                        continue
+                    try:
+                        ea = int(tail, 16)
+                    except ValueError:
+                        continue
+                    have = units.setdefault(ea, unit)
+                    if have == unit:
+                        continue
+                    if have.startswith(_UNASSIGNED):
+                        units[ea] = unit
+                    elif not unit.startswith(_UNASSIGNED):
+                        shared.add(ea)
+    for ea in shared:
+        del units[ea]
+    return units, len(shared)
+
+
+def _read_layouts(layouts_dir: pathlib.Path, stats: dict[str, int]) -> tuple[list[dict[str, Any]], str]:
+    """The types of a clone's layout files (without their `source`), and the game version the files name."""
+    out: list[dict[str, Any]] = []
+    version = ""
+    for path in sorted(layouts_dir.glob("*.json")):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            named = doc.get("game_version")
+            if not isinstance(named, (str, type(None))):
+                raise ValueError("game_version is not a string")
+            version = version or named or ""
+            out += _exact_layout_types(doc["types"], stats)
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError) as e:
+            raise ValueError(f"{path.name} is not a layout file ({type(e).__name__}: {e})") from None
+    return out, version
+
+
+def _exact_layout_types(types: dict[str, Any], stats: dict[str, int]) -> Iterable[dict[str, Any]]:
+    """Types whose size is graded `exact`, or that have a field whose offset is; other fields and sizes are dropped."""
+    def small(n: Any) -> int:
+        if type(n) is not int or not 0 <= n <= _CSV_MAX_SIZE:
+            raise ValueError(f"{str(n)[:40]!r} is not a size or an offset")
+        return n
+
+    for name, t in types.items():
+        fields: list[dict[str, Any]] = []
+        for f in t.get("fields") or []:
+            if not f.get("grades") or f["grades"][0] != "exact":
+                stats["fields_left_out"] += 1
+                continue
+            item: dict[str, Any] = {
+                "offset": f"0x{small(f['offset']):x}", "type": str(f.get("type") or ""), "name": str(f.get("name") or ""),
+            }
+            if f.get("size") is not None:
+                item["size"] = small(f["size"])
+            fields.append(item)
+        sized = t.get("size_grade") == "exact"
+        texts = [name, *(str(b) for b in t.get("bases") or []), *(f[k] for f in fields for k in ("type", "name"))]
+        if (not sized and not fields) or any(_not_text(x) for x in texts):
+            stats["types_left_out"] += 1
+            continue
+        kind = "struct" if t.get("kind") is None else t["kind"]
+        if kind not in _TYPE_KINDS:
+            raise ValueError(f"kind {str(kind)[:40]!r} is not one of {', '.join(_TYPE_KINDS)}")
+        stats["fields"] += len(fields)
+        yield {
+            "name": name,
+            "kind": kind,
+            "size": small(t["size"]) if sized else None,
+            "bases": [str(b) for b in t.get("bases") or []],
+            "fields": fields,
+            "header": "",
+        }
+
+
+def _read_licence_text(path: pathlib.Path) -> str:
+    """The text of a licence file. The path can come from a side file, so only a file named like a licence is read."""
+    if not _LICENCE_NAME.fullmatch(path.name):
+        raise ValueError(f"licence file {path.name!r}: the name must start with LICENSE, LICENCE or COPYING")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"licence file {path.name!r} is not a regular file")
+    if path.stat().st_size > _LICENCE_MAX_BYTES:
+        raise ValueError(f"licence file {path.name!r} is over {_LICENCE_MAX_BYTES} bytes")
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"licence file {path.name!r} is not UTF-8: {e}") from None
+
+
+def _read_names_side_file(path: pathlib.Path) -> dict[str, str]:
+    """`<csv name>.meta.json`: an object of strings that become entries of the database's meta. All of it is published,
+    so only the keys in `_SIDE_KEYS` are taken; any other is an error."""
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError) as e:       # bad JSON, or not UTF-8
+        raise ValueError(f"{path.name}: {e}") from None
+    if not isinstance(doc, dict) or not all(isinstance(v, str) for v in doc.values()):
+        raise ValueError(f"{path.name} must be an object of strings")
+    unknown = [k for k in doc if k not in _SIDE_KEYS]
+    if unknown:
+        raise ValueError(f"{path.name} has {_some_names(unknown)}, which is not one of its keys: {', '.join(_SIDE_KEYS)}")
+    return doc
+
+
+def _some_names(names: list[str]) -> str:
+    """The first few names, quoted and cut, for a message."""
+    return ", ".join(repr(n[:40]) for n in names[:5]) + (", ..." if len(names) > 5 else "")
+
+
+def _check_names_header(csv_name: str, header: list[str]) -> None:
+    """A column that is misspelled or there twice would change the result without a word, so it is an error."""
+    wrong = [f"no column {c}" for c in ("ea", "name") if c not in header]
+    need_kind = [c for c in _CSV_COLUMNS[2:] if c in header]
+    if need_kind and "kind" not in header:
+        wrong.append(f"no column kind (without it {', '.join(need_kind)} cannot be used)")
+    unknown = [c for c in header if c not in _CSV_COLUMNS and not c.startswith(_CSV_IGNORED)]
+    repeated = sorted({c for c in header if header.count(c) > 1})
+    if unknown:
+        wrong.append(f"unknown column {_some_names(unknown)}")
+    if repeated:
+        wrong.append(f"repeated column {_some_names(repeated)}")
+    if wrong:
+        raise ValueError(f"{csv_name} has {' and '.join(wrong)}; its first line must be a header with ea and name, and "
+                         f"may have {', '.join(_CSV_COLUMNS[2:])}, and columns to be ignored named {_CSV_IGNORED}...")
+
+
+def import_names_csv(
+    repo_dir: str | pathlib.Path,
+    dest_path: str | pathlib.Path,
+    *,
+    profile: profm.ProjectProfile | str,
+    toolchain: str = "",
+    source_label: str = "",
+    layouts: bool = True,
+    credit: str = "",
+    licence: str = "",
+    commit: str = "",
+    max_unit_names: int = 2000,
+    unassigned_units: bool = False,
+) -> dict[str, Any]:
+    """Build a read-only `facts.sqlite3` from an `ea,name` CSV of MSVC-mangled names (`bartmoss/cp2077-symbols`).
+
+    The repo's source files are its own reconstruction: it cuts the image into files where the layout shows a
+    boundary and names each after a class in it. A file is kept as a unit only while it can be one: its `_unassigned`
+    folders are groups by namespace, not files, and a "file" of thousands of names is a stretch the repo could not
+    cut. Both are left out unless asked for (`unassigned_units`, `max_unit_names=0`), and the count is recorded.
+
+    `repo_dir` is the clone, or the CSV alone. From a clone it takes the names and addresses, the source file of an
+    address (from the comment that ends each line of `source/**/*.cpp`; the generated definitions themselves are not
+    read), the class layouts the repo grades `exact`, and what says where it comes from: `LICENSE`, and the commit and
+    address in `.git`. Everything else in the clone is left out. The clone is data: nothing in it is run. A CSV given
+    alone is taken alone, wherever it lies: nothing around it is read but its side file.
+
+    A CSV prepared from another project may say more. With a `kind` column (`function` or `global`) the row's own word
+    is used in place of the guess from its address, and `class`, `size`, `tier`, `toolchain` and `source` (where the
+    name comes from) are taken from their columns; a name that cannot be read is then an error of that CSV, and counted.
+    A column this function does not know, or one that is there twice, is an error, unless its name starts with `x_`:
+    such a column is ignored. A `<csv name>.meta.json` beside the CSV replaces entries of the database's meta (licence,
+    credit, notes, ...; `_SIDE_KEYS` lists them all). The arguments of this function win over it.
+
+    Source, licence and credit are never guessed, whatever the profile. The arguments or the side file state them, or
+    the clone does: its address and the game version in its layouts are the source, and a `LICENSE` with the MIT text
+    gives the licence and the copyright holder to credit. What nobody states is an error. The full text of the licence
+    is stored as `licence_text`: from the side file (`licence_text`, or a path in `licence_file`, relative to the side
+    file), else from the `LICENSE` in the clone.
+
+    Everything in the meta is published, so a path into a drive or a home folder in it is an error, and so is a
+    `source_repo` that is not a plain http(s) address without a user name.
+
+    A row with a bad cell is counted as `bad row`, and a row with the address and name of an earlier one as
+    `duplicate row`. A CSV without the two columns, or without one usable row, is an error, and `dest_path` stays.
+    `dest_path` may be an older database, but not a file that is read here, nor any file inside the clone.
+    """
+    import csv as _csv
+
+    given = pathlib.Path(repo_dir)
+    clone = given if given.is_dir() else None
+    csv_path = clone / "data" / "names_by_address.csv" if clone else given
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"{csv_path} does not exist or is not a file")
+    if isinstance(profile, str):
+        profile = profm.load_profile(profile)
+    beside = csv_path.with_name(csv_path.stem + ".meta.json")
+    dest = pathlib.Path(dest_path)
+    own_meta = _read_names_side_file(beside)
+
+    stats = {"fields": 0, "fields_left_out": 0, "types_left_out": 0}
+    types: list[dict[str, Any]] = []
+    version = ""
+    if clone and (clone / "data" / "layouts").is_dir():
+        types, version = _read_layouts(clone / "data" / "layouts", stats)
+    if not layouts:
+        types, stats = [], dict.fromkeys(stats, 0)
+    version = own_meta.get("game_version", "") or version
+
+    licence_text = own_meta.get("licence_text", "")
+    inputs = [csv_path, beside]
+    if not licence_text.strip() and (own_meta.get("licence_file") or (clone and (clone / "LICENSE").exists())):
+        inputs.append(beside.parent / own_meta["licence_file"] if own_meta.get("licence_file") else clone / "LICENSE")
+        licence_text = _read_licence_text(inputs[-1])
+    for written in (dest, dest.with_name(dest.name + ".new")):
+        if not written.exists():
+            continue
+        for path in inputs:
+            if path.exists() and path.samefile(written):
+                raise ValueError(f"the output would overwrite the input {path.name}")
+        if clone and written.resolve().is_relative_to(clone.resolve()):
+            raise ValueError(f"the output would overwrite {written.name}, which is inside the clone; write it somewhere else")
+    if _not_text(re.sub(r"[\r\n\t\f]", "", licence_text)):
+        raise ValueError("the licence text has control or invisible characters, or is not UTF-8")
+
+    origin = _read_git_origin(clone) if clone else ""
+    is_cp2077 = origin.endswith("/cp2077-symbols")
+    holder = _mit_holder(licence_text) if clone else ""
+    source_label = source_label or own_meta.get("source", "") or (origin and f"{origin.rsplit('/', 1)[-1]} {version}".strip())
+    licence = licence or own_meta.get("licence", "") or (holder and f"MIT ({holder})")
+    toolchain = toolchain or own_meta.get("toolchain", "") or profile.suggest_toolchain()
+    if toolchain and not _CSV_TOOLCHAIN.fullmatch(toolchain):       # a profile may name none
+        raise ValueError(f"toolchain must look like x64/msvc-19.29, not {toolchain!r}")
+    credit = credit or own_meta.get("credit", "") or (
+        f"{holder} (MIT), {origin}" + ("; arch=x64 (Win64)" if toolchain.startswith("x64/msvc") else "")
+        if holder and origin else "")
+    url = own_meta.get("source_repo", "") or origin
+    address = _REPO_ADDRESS.fullmatch(url)
+    if url and (not address or address[2]):             # not repeated in the message: it may hold a token
+        raise ValueError("source_repo must be a plain http(s) address with a path, without a user name, token, query or space")
+    if not url and re.match(r"https?://", profile.upstream_repo) and profile.upstream_repo in f"{source_label} {credit}":
+        url = profile.upstream_repo         # the profile's address only where the stated source or credit names it too
+    missing = [k for k, v in (("source", source_label), ("licence", licence), ("credit", credit)) if not v.strip()]
+    if missing:
+        raise ValueError(f"nobody states the {', '.join(missing)} of {csv_path.name}: "
+                         f"put it in {beside.name} beside the CSV, or give it on the command line")
+    commit = commit or own_meta.get("source_commit", "") or (_read_git_commit(clone) if clone else "")
+    if commit and not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+        raise ValueError(f"source_commit must be a hexadecimal commit id, not {commit!r}")
+    place = f"{source_label}, {url.split('://', 1)[-1]}" if url else source_label
+
+    unit_at, shared = _source_units_by_address(clone / "source") if clone else ({}, 0)
+    left_out: dict[str, int] = {}
+    functions: list[tuple[int, str, str, str]] = []         # address, name, mangled, class
+    globals_: list[tuple[int, str, str, str]] = []          # the same four
+    code_end = 0
+    rows = 0
+
+    def skip(reason: str) -> None:
+        left_out[reason] = left_out.get(reason, 0) + 1
+
+    plain: list[tuple[int, int, str, str, str]] = []        # position in `functions`, then the same four
+    told: dict[tuple[int, str], dict[str, Any]] = {}        # address, name in the CSV -> that row, if it has a `kind`
+    seen: set[tuple[int, str]] = set()
+
+    def read_cells(row: dict[Any, Any]) -> tuple[int, str, dict[str, Any]] | None:
+        """Address, name and (with a `kind`) the other columns of a row; None when a cell is not what it must be."""
+        if None in row:                                     # more cells than columns: a comma that is not quoted
+            return None
+        cells = {k: (v or "").strip() for k, v in row.items()}
+        name, ea_text = cells["name"], cells["ea"]
+        if not name or _not_text(name) or not _CSV_EA.fullmatch(ea_text) or not int(ea_text, 16):
+            return None
+        kind = cells.get("kind", "")
+        if not kind:
+            return int(ea_text, 16), name, {}
+        size, tier, tc = cells.get("size", ""), cells.get("tier", ""), cells.get("toolchain", "")
+        if (
+            kind not in ("function", "global")
+            or (size and not (re.fullmatch(r"[0-9]{1,10}", size) and int(size) <= _CSV_MAX_SIZE))
+            or (tier and tier not in _CSV_TIERS)
+            or (tc and not _CSV_TOOLCHAIN.fullmatch(tc))
+            or _not_text(cells.get("class", "") + cells.get("source", ""))
+        ):
+            return None
+        return int(ea_text, 16), name, {
+            "kind": kind, "class": cells.get("class", ""), "size": int(size or 0) or None, "tier": tier,
+            "toolchain": tc, "source": cells.get("source", ""),
+        }
+
+    def csv_rows(reader: Any) -> Iterable[dict[Any, Any]]:
+        try:
+            _check_names_header(csv_path.name, list(reader.fieldnames or []))
+            yield from reader
+        except _csv.Error as e:
+            raise ValueError(f"{csv_path.name}, line {reader.reader.line_num}: {e}") from None
+
+    with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        for row in csv_rows(_csv.DictReader(fh, strict=True)):
+            cells = read_cells(row)
+            if cells is None:
+                skip("bad row")
+                continue
+            rows += 1
+            ea, mangled, more = cells
+            if (ea, mangled) in seen:
+                skip("duplicate row")
+                continue
+            seen.add((ea, mangled))
+            d = msvcname.decode(mangled)
+            if more and d is not None:
+                told[(ea, mangled)] = more
+                scope = more["class"] or d.scope
+                (functions if more["kind"] == "function" else globals_).append((ea, d.name, mangled, scope))
+            elif d is None:
+                skip("not decoded")
+            elif d.kind in ("function", "thunk"):
+                functions.append((ea, d.name, mangled, d.scope))
+                code_end = max(code_end, ea)
+            elif d.kind in ("data", "vftable", "vbtable", "rtti", "guard"):
+                globals_.append((ea, d.name, mangled, d.scope))
+            elif d.kind == "string" or d.special:
+                skip(d.special or d.kind)
+            else:
+                plain.append((len(functions), ea, d.name, mangled, d.scope))
+    # A C name does not say what it names. Code lies before data in the image, so the last decoded function's address
+    # tells the two apart.
+    c_functions = 0
+    merged: list[tuple[int, str, str, str]] = []
+    done = 0
+    for pos, ea, name, mangled, scope in plain:
+        if ea <= code_end:
+            merged += functions[done:pos]
+            done = pos
+            merged.append((ea, name, mangled, scope))
+            c_functions += 1
+        else:
+            globals_.append((ea, name, mangled, scope))
+    merged += functions[done:]
+    functions = merged
+    del plain, merged, seen
+    if not functions and not globals_:
+        raise ValueError(f"{csv_path.name} has no usable row" + (f" (left out: {left_out})" if left_out else ""))
+    if any(b[0] < a[0] for a, b in zip(globals_, globals_[1:])):
+        globals_.sort(key=lambda g: g[0])
+
+    names_at: dict[int, int] = {}
+    for ea in itertools.chain((f[0] for f in functions), (g[0] for g in globals_)):
+        names_at[ea] = names_at.get(ea, 0) + 1
+
+    file_names: dict[str, int] = {}
+    for ea in itertools.chain((f[0] for f in functions), (g[0] for g in globals_)):
+        unit = unit_at.get(ea, "")
+        if unit:
+            file_names[unit] = file_names.get(unit, 0) + 1
+    groups_out = set() if unassigned_units else {u for u in file_names if u.startswith(_UNASSIGNED)}
+    oversize = {u for u, n in file_names.items() if max_unit_names and n > max_unit_names and u not in groups_out}
+    not_units = groups_out | oversize
+
+    def unit_of(ea: int, scope: str) -> str:
+        """The linker folds identical functions, so one address can carry thousands of unrelated names while its file
+        defines one of them. A name that shares its address keeps the file only if the file is named after its class.
+        When the brackets of the class do not pair up, what it is called without its template arguments cannot be told
+        (`_strip_balanced_templates` gives '', which is no file's name): nothing ties the name to the file, so it has none."""
+        unit = unit_at.get(ea, "")
+        if unit in not_units:
+            return ""
+        if unit and names_at[ea] > 1 and unit[:-4] != factsm._strip_balanced_templates(scope).replace("::", "/"):
+            return ""
+        return unit
+
+    unit_counts: dict[str, int] = {}
+    with_unit: set[int] = set()
+    folded_without_unit = 0
+    for ea, _name, _mangled, scope in functions:
+        unit = unit_of(ea, scope)
+        if unit:
+            unit_counts[unit] = unit_counts.get(unit, 0) + 1
+            with_unit.add(ea)
+        elif ea in unit_at and unit_at[ea] not in not_units:
+            folded_without_unit += 1
+    for ea, _name, _mangled, scope in globals_:
+        unit = unit_of(ea, scope)
+        if unit:
+            unit_counts.setdefault(unit, 0)
+            with_unit.add(ea)
+
+    def function_rows() -> Iterable[dict[str, Any]]:
+        for ea, name, mangled, scope in functions:
+            ref = f"0x{ea:x}"
+            unit = unit_of(ea, scope)
+            row = told.get((ea, mangled), {})
+            yield {
+                "target_ref": ref, "address": ref, "size": row.get("size"), "name": name,
+                "decorated": mangled if mangled != name else "",
+                "unit": unit, "module": "game" if unit else "",
+                "toolchain": row.get("toolchain") or toolchain, "class_name": scope, "tier": row.get("tier") or "high",
+                "source": f"{source_label}: {row['source']}" if row.get("source") else source_label,
+                "cite": f"// @ {ref} ({place})",
+            }
+
+    def global_rows() -> Iterable[dict[str, Any]]:
+        for ea, name, mangled, scope in globals_:
+            row = told.get((ea, mangled), {})
+            yield {
+                "target_ref": f"0x{ea:x}", "name": name, "type": "", "section": "", "unit": unit_of(ea, scope),
+                "tier": row.get("tier") or "high",
+                "source": f"{source_label}: {row['source']}" if row.get("source") else source_label,
+            }
+
+    counts = {
+        "names_read": rows, "functions": len(functions), "globals": len(globals_), "types": len(types), **stats,
+        "units": len(unit_counts), "addresses_with_unit": len(with_unit), "addresses_shared_by_files": shared,
+        "folded_functions_without_unit": folded_without_unit, "plain_c_functions": c_functions,
+        "namespace_groups_not_units": len(groups_out), "names_in_namespace_groups": sum(file_names[u] for u in groups_out),
+        "oversize_files_not_units": len(oversize), "names_in_oversize_files": sum(file_names[u] for u in oversize),
+    }
+    meta = {
+        "profile": profile.id,
+        "title": re.sub(r"\s+Shelf\s*$", "", profile.title),
+        "source_repo": url,
+        "game_version": version,
+        "counts": json.dumps(counts, sort_keys=True),
+        "names_left_out": json.dumps(left_out, sort_keys=True),
+    }
+    oversize_note = (f"Files of more than {max_unit_names} names are not kept as units"
+                     + (": " + ", ".join(sorted(oversize)) if oversize else "") + ".") if max_unit_names else ""
+    if is_cp2077:
+        meta["units_note"] = ("Source files are the upstream's reconstruction from the image layout: bounds where the "
+                              "layout shows one, names after a class in the file. They are not from debug information. "
+                              + oversize_note)
+        meta["not_imported"] = (
+            "generated definitions in source/ (only file paths and addresses are used), vendor/, include/, "
+            "docs/, data/sources/, data/cnames.tsv, and layout fields and sizes not graded exact")
+    elif file_names:
+        meta["units_note"] = "Source files are taken from the address comments in the given source folder. " + oversize_note
+    meta.update({k: v for k, v in own_meta.items() if k not in ("licence_file", "licence_text")})
+    # settled above, from the arguments first
+    meta.update({"source": source_label, "licence": licence, "credit": credit, "source_repo": url,
+                 "toolchain": toolchain, "source_commit": commit})
+    for k, v in meta.items():
+        if _not_text(v):
+            raise ValueError(f"meta entry {k!r} has a control character, a line break or an invisible character")
+    if licence_text.strip():
+        meta["licence_text"] = licence_text
+    for k, v in meta.items():
+        if _LOCAL_PATH.search(v):
+            raise ValueError(f"meta entry {k!r} has a drive path or a home folder in it, and all of it is published")
+    try:
+        res = factsm.build_facts_db(
+            dest_path,
+            meta=meta,
+            functions=function_rows(),
+            types=[{**t, "source": source_label} for t in types],
+            units=[
+                {
+                    "unit": u, "module": "game", "source_file": "" if u.startswith(_UNASSIGNED) else u,
+                    "toolchain": toolchain, "function_count": n,
+                }
+                for u, n in sorted(unit_counts.items())
+            ],
+            globals_=global_rows(),
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            dest.with_name(dest.name + ".new").unlink()
+        raise
+    return {**res, "counts": counts, "names_left_out": left_out, "source_commit": commit, "game_version": version,
+            "licence": licence, "licence_text_stored": "licence_text" in meta}

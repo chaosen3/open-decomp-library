@@ -6,6 +6,8 @@ Turns a two-snippet (or two-flag) clean-room C/C++ experiment into a validated
   - Remotely via the air-gapped ODL Playground farm (`POST /api/v1/playground_compile`), OR
   - Offline locally via discovered toolchains (`--local`).
 
+`--no-effect` records the opposite finding: the change between A and B leaves the generated code the same.
+
 Strictly clean-room: enforces `guard.check_content` and `probe.validate_probe_sandbox`
 before anything compiles or leaves the machine.
 """
@@ -23,6 +25,14 @@ from typing import Any
 from . import guard, isa as isam, passes as passm, playground as pgm, probe as probem, toolchains as tcm
 
 DEFAULT_ODL_URL = "https://odl.hashemlabs.com"
+
+# What can differ although the printed instructions read the same.
+HIDDEN_DIFFERENCE = (
+    "a stack offset, a jump target or table, padding, the case of a name, a catch block or exception filter, "
+    "an exception table, a constant, a name the compiler makes up (as for a lambda), or the end of a long line"
+)
+DATA_NOT_COMPARED = "The contents of named data the function uses, such as a table, were not compared."
+_MADE_UP_NAME = re.compile(r"<lambda_[0-9a-f]+>|\?a0x[0-9a-f]{8}", re.I)
 
 
 def _read_source_arg(raw: str) -> str:
@@ -162,6 +172,42 @@ def synthesize_expect(
     return expect
 
 
+def check_no_effect(compile_res: dict[str, Any], *, mode: str = "") -> None:
+    """Refuse a null result unless the compiler side measured the same code (the rule of `expect.asm_same`) on full listings."""
+    a_insns = list(compile_res.get("a_instructions") or [])
+    b_insns = list(compile_res.get("b_instructions") or [])
+    a_full = int(compile_res.get("a_count") or len(a_insns))
+    b_full = int(compile_res.get("b_count") or len(b_insns))
+    same = compile_res.get("asm_same")
+    if not same:
+        a_rows, b_rows = (
+            probem._neutral_labels([_MADE_UP_NAME.sub("<name>", i) for i in side]) for side in (a_insns, b_insns)
+        )
+        rows = pgm.align_asm_diff(a_rows, b_rows)["diff_rows"]
+        if rows:
+            raise ValueError(
+                f"--no-effect refused: Side A ({a_full} insns) and Side B ({b_full} insns) compile to different code "
+                f"({rows} differing rows). Leave out --no-effect to record the difference"
+            )
+        if same is None:
+            raise ValueError(
+                "--no-effect refused: this compile result does not say whether the code is the same (it comes from an older "
+                "farm worker, or was stored up to 7 days ago by one); compile locally with --local"
+            )
+        raise ValueError(
+            f"--no-effect refused: Side A ({a_full} insns) and Side B ({b_full} insns) are not shown to be the same code. "
+            f"The instructions shown read the same, but one of these differs or could not be compared: {HIDDEN_DIFFERENCE}"
+        )
+    advice = "shorten the probe" if mode == "local" else "shorten the probe or compile locally"
+    # The job store keeps fewer rows than the worker's own cap, so the counts are compared as well as the flags.
+    if (compile_res.get("a_truncated") or compile_res.get("b_truncated")
+            or a_full != len(a_insns) or b_full != len(b_insns)):
+        raise ValueError(
+            f"--no-effect refused: the listing was cut short (shown A={len(a_insns)} of {a_full}, "
+            f"B={len(b_insns)} of {b_full} insns); {advice}"
+        )
+
+
 def adjust_tags(
     isa_id: str, symptoms: list[str], patterns: list[str], add: list[str], drop: list[str],
 ) -> tuple[list[str], list[str]]:
@@ -200,8 +246,14 @@ def build_probe_document(
     mode: str = "",
     add_tags: list[str] | None = None,
     drop_tags: list[str] | None = None,
+    no_effect: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build and strictly validate an `odl.probe.v1` JSON document from a compiled A/B result."""
+    """Build and strictly validate an `odl.probe.v1` JSON document from a compiled A/B result.
+
+    With `no_effect` the document states a null result (`asm_same`) and A and B must compile to the same code.
+    """
+    if no_effect and expect_override:
+        raise ValueError("no_effect sets its own expectation; do not pass expect_override with it")
     if not compile_res.get("ok"):
         raise ValueError(f"compilation failed: {compile_res.get('error') or 'unknown error'}")
     a_insns = list(compile_res.get("a_instructions") or [])
@@ -212,7 +264,9 @@ def build_probe_document(
     b_full = int(compile_res.get("b_count") or len(b_insns))
     if not a_insns or not b_insns:
         raise ValueError("compiler returned empty instruction list for Side A or Side B")
-    if a_insns == b_insns:
+    if no_effect:
+        check_no_effect(compile_res, mode=mode)
+    elif a_insns == b_insns:
         if a_trunc or b_trunc:
             advice = (
                 "shorten the probe so the full function fits within the cap"
@@ -228,7 +282,16 @@ def build_probe_document(
                 f"Side A and Side B matched across the first {len(a_insns)} instructions, but output was truncated "
                 f"(A={a_full}, B={b_full} insns) — shorten the probe so the full function is compared"
             )
-        raise ValueError("Side A and Side B compiled to identical assembly — adjust sources or flags so they diverge")
+        same = compile_res.get("asm_same")
+        if same is False:
+            raise ValueError(
+                "Side A and Side B compiled to identical assembly as far as the listing shows, but one of these differs or "
+                f"could not be compared: {HIDDEN_DIFFERENCE} — adjust sources or flags so the instructions diverge"
+            )
+        raise ValueError(
+            "Side A and Side B compiled to identical assembly — adjust sources or flags so they diverge, or pass "
+            f"{'--no-effect' if same else '--no-effect and --local'} to record that the change has no effect"
+        )
 
     pr_in = dict(pg_req["probe"])
     tc = pg_req["toolchain"]
@@ -236,22 +299,41 @@ def build_probe_document(
     flags_a = pr_in["flags"]
     flags_b = pr_in.get("flags_b") or flags_a
 
-    expect = dict(expect_override) if expect_override else synthesize_expect(
-        a_insns, b_insns, flags_a=flags_a, flags_b=flags_b,
-    )
-    ana = pgm.analyze_playground_asm(isa_id, a_insns, b_insns)
+    if no_effect:
+        what = f"Flags `{flags_a}` and `{flags_b}`" if flags_a != flags_b else "Side A and Side B"
+        expect = {
+            "asm_differs": False,
+            "asm_same": True,
+            "summary": f"Null result: {what} compile to the same {len(a_insns)} instructions. {DATA_NOT_COMPARED}",
+        }
+        # Detected tags describe a difference, and there is none.
+        ana: dict[str, Any] = {"symptoms": [], "patterns": []}
+    else:
+        expect = dict(expect_override) if expect_override else synthesize_expect(
+            a_insns, b_insns, flags_a=flags_a, flags_b=flags_b,
+        )
+        ana = pgm.analyze_playground_asm(isa_id, a_insns, b_insns)
     symptoms, patterns = adjust_tags(isa_id, ana["symptoms"], ana["patterns"], add_tags or [], drop_tags or [])
-    diff_info = pgm.align_asm_diff(a_insns, b_insns)
+    # Two listings of the same code may still name labels and locals differently. That is not a difference to report.
+    diff_info = pgm.align_asm_diff(a_insns, a_insns if no_effect else b_insns)
 
     # Verify synthesized assertions actually pass on the compiled instructions
     a_txt = "\n".join(a_insns)
     b_txt = "\n".join(b_insns)
     a_asm = probem.CompiledAsm(symbol=pg_req["symbol"], instructions=a_insns, raw_listing=a_txt, full_text=a_txt)
     b_asm = probem.CompiledAsm(symbol=pg_req["symbol"], instructions=b_insns, raw_listing=b_txt, full_text=b_txt)
-    all_ok, checks = probem._eval_expect(expect, a_asm, b_asm)
+    # (a null result was checked above, on the full code and not on these lines)
+    all_ok, checks = (True, []) if no_effect else probem._eval_expect(expect, a_asm, b_asm)
     if not all_ok:
         raise ValueError(f"synthesized assertions failed self-check: {checks}")
 
+    if no_effect:
+        title = title.strip() or (
+            f"On {tc}, `{flags_a}` vs `{flags_b}` has no effect on `{pg_req['symbol']}`"
+            if flags_a != flags_b
+            else f"On {tc}, Side A vs Side B has no effect on `{pg_req['symbol']}` codegen ({len(a_insns)} insns)"
+        )
+        fix = fix.strip() or "Do not spend tries on this change: both sides compile to the same instructions."
     auto_title = title.strip() if title.strip() else (
         f"On {tc}, `{flags_a}` vs `{flags_b}` diverges on `{pg_req['symbol']}`"
         if flags_a != flags_b
@@ -311,9 +393,12 @@ def build_probe_document(
         "notes": notes.strip() or f"Clean-room synthetic probe verified with {compile_res.get('compiler_version') or tc}.",
         "probe": probe_obj,
     }
+    if no_effect:
+        doc["tags"] = ["null-result"]
     probem.validate_probe_doc(doc)
 
-    matched_passes = passm.match_claim_passes({
+    # A pass is named as the cause of a difference, so a null result gets none.
+    matched_passes = [] if no_effect else passm.match_claim_passes({
         "title": auto_title,
         "fix": auto_fix,
         "body": doc["notes"],
@@ -366,7 +451,7 @@ def submit_proven_claim(
         "symptoms": doc.get("symptoms") or [],
         "patterns": doc.get("patterns") or [],
         "fix": doc.get("fix") or "",
-        "tags": ["synthetic-probe", doc["isa"], "odl-prove"],
+        "tags": ["synthetic-probe", doc["isa"], "odl-prove", *(doc.get("tags") or [])],
         "probe": pr,
         "model": (model or "human").strip()[:80],
         "harness": (harness or "odl prove").strip()[:80],
@@ -418,6 +503,7 @@ def prove_probe(
     opener=None,
     add_tags: list[str] | None = None,
     drop_tags: list[str] | None = None,
+    no_effect: bool = False,
 ) -> dict[str, Any]:
     """End-to-end clean-room probe authoring pipeline: validate -> compile A/B -> synthesize -> write/submit.
 
@@ -473,6 +559,7 @@ def prove_probe(
         mode=mode,
         add_tags=add_tags,
         drop_tags=drop_tags,
+        no_effect=no_effect,
     )
 
     written_path = ""
@@ -499,12 +586,16 @@ def prove_probe(
 def format_prove_report(result: dict[str, Any]) -> str:
     doc = result["document"]
     meta = result["meta"]
+    no_effect = bool(doc["probe"]["expect"].get("asm_same"))
     lines = [
         f"ODL PROVE — PROVEN CLEAN-ROOM SYNTHETIC PROBE ({result['mode'].upper()})",
         f"ID:        {doc['id']}",
         f"Title:     {doc['title']}",
         f"Toolchain: {doc['probe']['toolchain']} ({meta['compiler_version']})  |  ISA: {doc['isa']}",
-        f"Diff:      Side A = {meta['a_count']} insns, Side B = {meta['b_count']} insns ({meta['diff_rows']} differing rows)",
+        (f"Result:    no effect. Both sides compile to the same {meta['a_count']} instructions. "
+         f"{DATA_NOT_COMPARED}"
+         if no_effect else
+         f"Diff:      Side A = {meta['a_count']} insns, Side B = {meta['b_count']} insns ({meta['diff_rows']} differing rows)"),
         f"Expect:    {json.dumps(doc['probe']['expect'], ensure_ascii=False)}",
     ]
     if meta.get("truncated"):
@@ -519,11 +610,12 @@ def format_prove_report(result: dict[str, Any]) -> str:
     if meta.get("passes"):
         ps = ", ".join(f"{p['title']} ({p['family_short']})" for p in meta["passes"])
         lines.append(f"Passes:    {ps}")
-    lines.append("")
-    lines.append("Aligned A vs B ASM diff (first 18 rows):")
-    for row in (meta["diff"]["rows"] or [])[:18]:
-        mark = " " if row["kind"] == "same" else ("!" if row["kind"] == "changed" else ("-" if row["kind"] == "only_a" else "+"))
-        lines.append(f"  {mark} {row['a']:<38} | {row['b']}")
+    if not no_effect:
+        lines.append("")
+        lines.append("Aligned A vs B ASM diff (first 18 rows):")
+        for row in (meta["diff"]["rows"] or [])[:18]:
+            mark = " " if row["kind"] == "same" else ("!" if row["kind"] == "changed" else ("-" if row["kind"] == "only_a" else "+"))
+            lines.append(f"  {mark} {row['a']:<38} | {row['b']}")
     if result.get("written_path"):
         lines.append(f"\nWrote valid odl.probe.v1 JSON -> {result['written_path']}")
     if result.get("submitted"):

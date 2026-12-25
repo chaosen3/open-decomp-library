@@ -35,7 +35,8 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
     "find_fix": (
         "Start here for a mismatch: describe what differs and get source-level fixes proven for your compiler. "
         "Plain words work ('operand order swapped', 'stack slots moved') and so do vocabulary IDs ('register-swap'). "
-        "Only claims for the given toolchain and isa are returned. An empty list with a note means nothing is recorded. "
+        "Only claims for the given toolchain and isa are in results; cross_checked lists rules of other compilers whose "
+        "probe also holds on yours. An empty list with a note means nothing is recorded. "
         "Send words only, never bytes or disassembly.", {
             "type": "object",
             "properties": {
@@ -57,6 +58,20 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
                 "limit": {"type": "integer", "description": "Default 8"},
             }, "required": ["q"],
         }),
+    "list_cross_checks": (
+        "How rules behave on compilers other than the one they were written for: a claim's results (id), or every rule "
+        "tried on one compiler (toolchain), newest result per pair. Outcomes: holds; differs_otherwise (the code still "
+        "differs, but not as the probe expects); no_difference; compile_error. For a null-result rule (the edit changes "
+        "nothing) differs_otherwise means that the edit has an effect there.", {
+            "type": "object", "properties": {
+                "id": {"type": "string", "description": "Claim ID (L0001) or team:label"},
+                "toolchain": {"type": "string", "description": "The compiler the rules were run on, e.g. x64/msvc-19.29"},
+                "outcome": {"type": "string", "enum": ["holds", "differs_otherwise", "no_difference", "compile_error"]},
+                "history": {"type": "boolean", "description": "With id: every result ever posted, not only the newest"},
+                "limit": {"type": "integer", "description": "Default 20"},
+                "offset": {"type": "integer", "description": "Skip this many; next_offset in the reply gives the next page"},
+            },
+        }),
     "search_terms": ("Most common identifiers in live claims (used by `odl diff` to pick safe search terms; rarely useful to call yourself).", GENERIC),
     "brief": ("Single-call token-budgeted briefing for one function target (facts, toolchain/flags, roadmaps, likely claims, tried dead-ends, reviews; never bytes).", {
         "type": "object", "properties": {
@@ -70,7 +85,7 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
             "project": {"type": "string"},
         }, "required": ["targets"],
     }),
-    "facts_function": ("Read-only symbol facts for one function target with explicit provenance and cite tag.", {
+    "facts_function": ("Read-only symbol facts for one function target with explicit provenance and cite tag. Games share address ranges: pass project, or read `note` / `other_projects` for the other games that match.", {
         "type": "object", "properties": {"target": {"type": "string"}, "project": {"type": "string"}}, "required": ["target"],
     }),
     "facts_type": ("Read-only class/struct layout lookup (forgiving class/struct/namespace prefixes, unambiguous ::Name suffix fallback, and namespace-scope hints).", {
@@ -123,6 +138,13 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
     }),
     "tried_list": ("List prior dead-end tried notes for a target so agents do not repeat failed attempts.", {
         "type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"],
+    }),
+    "my_records": ("List your own applied and match records, withdrawn ones marked, to find what to withdraw. Needs an API key.", {
+        "type": "object", "properties": {
+            "claim": {"type": "string", "description": "Only records on this claim (L0001 or team:label)"},
+            "target": {"type": "string", "description": "Only records for this target"},
+            "limit": {"type": "integer", "description": "Per kind, newest first (default 50, max 200)"},
+        },
     }),
     "get_rubric": ("Return the project's adversarial quality review rubric checks.", GENERIC),
     "pending_checks": ("List measured synthetic probes awaiting compiler machine verification.", {

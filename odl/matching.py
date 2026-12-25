@@ -217,6 +217,198 @@ def toolchain_tier(asked: ToolchainId, sections: Iterable[str]) -> int:
     return best if seen else 1
 
 
+# ---------------------------------------------------------------------------- one name per compiler
+
+# Product names of a Visual C++ version. `parse_toolchain` knows most of them; these are the ones it leaves as they are
+# (2005 to 2010 only for the Xbox 360 compiler).
+_MSVC_NAMES = {
+    "2017": "19.16", "vc15": "19.16", "2013": "18.00", "vc12": "18.00", "2010": "16.00", "2008": "15.00", "2005": "14.00",
+    "2002": "13.00", "10.0": "16.00", "9.0": "15.00", "8.0": "14.00", "7.1": "13.10", "vs6": "12.00", "msvc-6": "12.00",
+}
+_MSVC_PRODUCTS = {"12.00": "6.0", "13.10": "2003", "14.00": "2005", "15.00": "2008", "16.00": "2010", "17.00": "2012", "18.00": "2013"}
+# Products that shipped several compiler versions: 19.<from> to 19.<to>
+_MSVC_RANGES = {"2017": (10, 19), "vc15": (10, 19), "2019": (20, 29), "vc16": (20, 29), "2022": (30, 49), "vc17": (30, 49)}
+_ARCH_NAMES = {
+    "amd64": "x64", "win64": "x64", "x86_64": "x64", "x86-64": "x64", "i386": "x86", "i686": "x86", "ia32": "x86", "win32": "x86",
+    "arm64": "aarch64", "powerpc": "ppc", "gc": "ppc", "wii": "ppc", "n64": "mips",
+}
+# Other names of the compilers `toolchains.discover_toolchains` finds (a test compares the two lists)
+_REGISTRY_ALIASES = {
+    "x86/vc6pp5": "x86/msvc-6.0",
+    "ppc/mwcc": "ppc/mwcc-2.4.7", "ppc/mwcc-gc-2.4.7": "ppc/mwcc-2.4.7", "ppc/mwcc-2.3.3": "ppc/mwcc-1.2.5n", "ppc/mwcc-gc-1.2.5n": "ppc/mwcc-1.2.5n",
+    "ppc/mwcc-4.3": "ppc/mwcc-wii-1.7", "ppc/mwcc-wii-4.3": "ppc/mwcc-wii-1.7", "ppc/mwcc-wii": "ppc/mwcc-wii-1.7",
+    "arm/mwcc-nds": "arm/mwccarm",
+    "mips/ido": "mips/ido-5.3", "mips/ido-53": "mips/ido-5.3", "mips/ido-62": "mips/ido-6.2", "mips/ido-71": "mips/ido-7.1",
+    "arm/arm-none-eabi-gcc": "arm/gcc", "switch/gcc": "aarch64/gcc", "switch/clang": "aarch64/clang",
+    "mips/mipsel-gcc": "mips/gcc", "mips/ee-gcc": "mips/gcc", "mips/psyq": "mips/gcc",
+    "ppc/powerpc-gcc": "ppc/gcc", "ppc/linux-gcc": "ppc/gcc", "x86/i686-gcc": "x86/gcc", "x86/linux-gcc": "x86/gcc",
+    "sh4/dreamcast-gcc": "sh4/gcc", "sh/gcc": "sh4/gcc", "m68k/megadrive-gcc": "m68k/gcc", "m68k/genesis-gcc": "m68k/gcc",
+    "x86/mingw": "x86/mingw-gcc", "x86/mingw-gcc-3x": "x86/mingw-gcc",
+    "x64/linux-gcc": "x64/gcc", "x64/llvm-clang": "x64/clang",
+    "arm/gba-agbcc": "arm/agbcc", "gba/agbcc": "arm/agbcc", "arm/gba-old-agbcc": "arm/old-agbcc", "gba/old-agbcc": "arm/old-agbcc",
+    "arm/old_agbcc": "arm/old-agbcc",
+}
+
+
+def _cl_version(v: str) -> str:
+    """Compiler version (19.29) from a product name, a toolset version (14.29), _MSC_VER (1929), or a full build number."""
+    v = re.sub(r"^(1[2-9])(\d\d)$", r"\1.\2", v)
+    m = re.match(r"(\d+)\.(\d+)", v)
+    if v in _MSVC_NAMES or not m:
+        return _MSVC_NAMES.get(v, "")
+    # Toolsets 14.10 and later ship cl 19.10 and later; cl 14.00 is Visual C++ 2005.
+    major = "19" if m.group(1) == "14" and int(m.group(2)) >= 10 else m.group(1)
+    return f"{major}.{int(m.group(2)):02d}"
+
+
+def _open_product(t: str) -> str:
+    """The product in a name that shipped several compiler versions (VS2022), unless the exact version is there too."""
+    m = re.search(r"(?<![\d.])(?:2017|2019|2022|vc15|vc16|vc17)(?![\d.])", t)
+    return m.group(0) if m and not re.search(r"\d\d\.\d|(?<![a-z0-9])sp[ -]?\d", t) else ""
+
+
+def _is_id(t: str) -> bool:
+    """`arch/name`, not free text such as "VS2019/x64" or "gcc 12"."""
+    return bool(re.fullmatch(r"[a-z0-9_-]+/\S+", t)) and not parse_toolchain(t.split("/")[0]).family
+
+
+@functools.lru_cache(maxsize=1024)
+def compiler_id(text: str) -> str:
+    """One name per compiler, for a toolchain id or free text: x64/msvc-2019, VS2019 x64 and x64/msvc-14.29 all give
+    x64/msvc-19.29.
+
+    A Visual C++ compiler is its architecture, its version (19.29, never the build number) and its service pack if named.
+    For other compilers everything in the name counts, so gcc-12 and gcc-13, or gcc-2.7.2-kmc and gcc-2.7.2-sn, stay apart.
+    """
+    t = re.sub(r"(?<=\d)sp(?=\d)", "-sp", (text or "").strip().lower())  # vs2008sp1
+    if not t:
+        return ""
+    is_id = _is_id(t)
+    if is_id:
+        arch, name = t.split("/", 1)
+        if arch == "wii":  # its compiler is ppc/mwcc-wii-1.7; ppc/mwcc-1.7 would be a GameCube one
+            name = re.sub(r"^mwcc(?=-|$)(?!-wii)", "mwcc-wii", name)
+        t = f"{_ARCH_NAMES.get(arch, arch)}/{name}"
+        t = _REGISTRY_ALIASES.get(t, t)
+    tc = parse_toolchain(t)
+    arch = t.split("/")[0] if is_id else tc.arch
+    if tc.family == "xenon" or (tc.family == "msvc" and arch == "ppc"):  # the Xbox 360 compiler
+        ver = _cl_version(tc.version)
+        return "ppc/msvc-x360" + (f"-{ver}" if ver not in ("", "16.00") else "")
+    if tc.family == "msvc":
+        ver = tc.version
+        if not ver:
+            m = (re.search(r"(?<!\d)(2002|2013|2017)(?!\d)", t) or re.search(r"(?<![a-z0-9])(vc1[25]|vs6|msvc-6)(?![a-z0-9.])", t)
+                 or (is_id and re.search(r"/(?:msvc|cl)-(1[24-8])$", t)))
+            ver = m.group(1) if m else ""
+            ver += ".00" if len(ver) == 2 else ""  # msvc-17: cl 17.00
+        ver = _cl_version(ver)
+        sp = re.search(r"(?<![a-z0-9])sp[ -]?(\d)(?!\d)", t)
+        if ver and sp:
+            return f"{arch}/msvc-{_MSVC_PRODUCTS.get(ver, ver)}-sp{sp.group(1)}"
+        return f"{arch}/msvc" + (f"-{ver}" if ver else "")
+    if not is_id:
+        words = re.findall(r"[^\s/_(),-]+", re.sub(_word("|".join(rx for _a, rx in _ARCH)), " ", t))
+        rest = [w for w in words if w not in ("mwcc", "codewarrior", "metrowerks")]
+        if len(rest) < len(words):  # Metrowerks: "wii" is not only the machine, it names another compiler
+            words = ["mwcc", *(["wii"] if re.search(_word("wii|broadway"), t) else []), *rest]
+        t = f"{arch}/" + "-".join(words)
+    return _REGISTRY_ALIASES.get(t, t)
+
+
+def same_toolchain(asked: str, have: str) -> bool:
+    """Whether a question about `asked` means the compiler `have`.
+
+    What the question leaves open matches anything: no architecture, no service pack, or a product that shipped several
+    versions (VS2022). Free text may also hold words that say nothing about the compiler ("VS2019 x64 /O2")."""
+    t = (asked or "").strip().lower()
+    a, h = compiler_id(t), compiler_id(have)
+    if not a.strip("/"):
+        return False
+
+    def fits(x: str) -> bool:
+        return x == a or (a.startswith("/") and x.endswith(a))
+
+    if fits(h) or fits(compiler_id(re.sub(r"-sp\d$", "", h))):
+        return True
+    p, q = parse_toolchain(t), parse_toolchain(h)
+    if p.family != q.family or (a.split("/")[0] and p.arch != q.arch):
+        return False
+    if p.family == "msvc":
+        product = _open_product(t)
+        if not product:
+            return False
+        low, high = _MSVC_RANGES[product]
+        return q.version.startswith("19.") and low <= int(q.version[3:5]) <= high
+    if _is_id(t) or not p.version or p.version != q.version or ("mwcc-wii" in a and "mwcc-wii" not in h):
+        return False
+    extra = set(h.split("/", 1)[1].split("-")) - {q.family, q.version}  # kmc in gcc-2.7.2-kmc
+    return extra <= set(re.findall(r"[a-z0-9.+]+", t))
+
+
+_CL_BUILD = re.compile(r"(?<![\d.])(1[2-9]\.\d\d)(?:\.(\d+(?:\.\d+)?))?")
+# Build number of service pack 1. Visual C++ 6.0 is not here: its service packs 5 and 6 report the same one.
+_SP1_BUILDS = {"13.10": "6030", "14.00": "50727.762", "15.00": "30729", "16.00": "40219"}
+
+
+def _reported(version: str) -> list[tuple[str, str]]:
+    """(cl version, build number or "") for each cl version in the text a compiler reports."""
+    return [(_cl_version(m.group(1)), m.group(2) or "") for m in _CL_BUILD.finditer(version)]
+
+
+def _is_sp1(ver: str, build: str) -> bool | None:
+    """Whether a build of a Visual C++ version is its service pack 1; None when the number does not tell."""
+    sp1 = _SP1_BUILDS.get(ver)
+    if not sp1 or not build or sp1.startswith(build + "."):
+        return None
+    return f"{build}.".startswith(sp1 + ".")
+
+
+def recorded_id(toolchain: str, version: str = "") -> str:
+    """The one name results of a compiler are stored under, from any of its names and the version it reports.
+
+    Raises ValueError when the version of a Visual C++ or Xbox 360 compiler is missing, or is not the one the name says."""
+    name = compiler_id(toolchain)
+    family = parse_toolchain(name).family
+    if family not in ("msvc", "xenon"):
+        return name
+    arch, _, rest = name.partition("/")
+    found, asked = _reported(version), toolchain.strip().lower()
+    if _open_product(asked):
+        found = [x for x in found if x[0].startswith("19.")]
+        if not found:
+            raise ValueError(f"{toolchain} has several compiler versions and {version!r} does not say which; "
+                             "give the version cl.exe prints, such as 19.29.30159")
+    if not found:
+        if rest == "msvc":
+            raise ValueError(f"{toolchain} does not say which version; use an id such as {arch}/msvc-19.29")
+        return name
+    ver, build = found[0]
+    actual = compiler_id(f"{'x360' if family == 'xenon' else arch}/msvc-{ver}")
+    if family == "xenon":  # ppc/msvc-x360 and ppc/xenon-msvc leave the version open
+        fits = name == actual or not _cl_version(parse_toolchain(asked).version)
+    else:
+        fits = rest == "msvc" or same_toolchain(toolchain, actual) or compiler_id(re.sub(r"-sp\d$", "", name)) == actual
+    sp, sp1 = re.search(r"-sp\d$", name), _is_sp1(ver, build)
+    if fits and sp1 is None:
+        return name if sp else actual
+    real = compiler_id(f"{arch}/msvc-{ver}-sp1") if sp1 else actual
+    if not fits or (sp and name != real):
+        raise ValueError(f"{toolchain} is not the compiler that reports version {version}; use {real}")
+    return real
+
+
+def own_compiler(rule: str, toolchain: str, version: str = "") -> bool:
+    """Whether `toolchain` (which reports `version`) is, or may be, the compiler a rule was written for: a result on it
+    says nothing new. When the build number does not tell, x86/msvc-2008 may be the compiler of an x86/msvc-2008-sp1 rule."""
+    try:
+        name = recorded_id(toolchain, version)
+    except ValueError:
+        return False
+    ver, build = next(iter(_reported(version)), ("", ""))
+    return same_toolchain(rule, name) or (_is_sp1(ver, build) is None and same_toolchain(name, rule))
+
+
 _ISA_FOR = {
     ("x64", "msvc"): "x64-msvc", ("x86", "msvc"): "x86-msvc", ("x64", "gcc"): "x64-gcc", ("x64", "clang"): "x64-gcc",
     ("x86", "gcc"): "x86-msvc", ("x86", "mingw"): "x86-msvc", ("ppc", "mwcc"): "ppc-mwcc", ("ppc", "xenon"): "ppc-mwcc",

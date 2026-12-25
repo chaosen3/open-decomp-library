@@ -227,13 +227,18 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
                 "responses": {"200": {"description": f"Result of {tname}"}},
             }
         }
+    # The one read tool about the caller, so it needs a key on public shelves too
+    read_get_paths["/api/v1/my_records"]["post"]["security"] = [{"BearerAuth": []}]
 
     for wtool, wdesc in (
         ("post_claim", "Post a new clean-room compiler quirk claim (requires Bearer API key + model & harness)."),
         ("applied", "Record whether a claim helped match a function (verdict: MATCH | closer | no effect)."),
         ("record_match", "Record a verified clean-room match summary linked to contributing claim IDs."),
+        ("withdraw_applied", "Withdraw your own applied record, by claim id and target or by record_id (admins: anyone's)."),
+        ("withdraw_match", "Withdraw your own match record by record_id (admins: anyone's)."),
         ("tried", "Record a words-only dead-end attempt for a target so agents do not repeat it."),
         ("confirm", "Confirm another contributor's claim with an independent reproduction."),
+        ("post_cross_check", "Record how a claim's probe behaves on a compiler other than its own (checker key or admin; never changes the claim)."),
         ("challenge", "Challenge a claim with counter-evidence or narrowed scope."),
     ):
         read_get_paths[f"/api/v1/{wtool}"] = {

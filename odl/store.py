@@ -2,7 +2,7 @@
 
 Carries over the proven invariants from board/:
 - Single SQLite file (WAL mode), zero external dependencies
-- Append-only auditability enforced by SQLite triggers (NO_DELETE / NO_UPDATE)
+- Append-only auditability enforced by SQLite triggers (NO_DELETE / NO_UPDATE / WITHDRAW_GUARDS)
 - Epistemic claims (measured / inferred / belief) with global L0001 IDs + team labels
 - Sections (toolchain / middleware / project) for multi-compiler & cross-project scoping
 - Dual-mode probes (synthetic clean-room compiler probes AND project-local probes)
@@ -22,7 +22,7 @@ import math
 import re
 import secrets
 import sqlite3
-from typing import Any
+from typing import Any, Iterable
 
 from . import guard, isa as isam, matching as matchm, profiles as profm
 
@@ -31,8 +31,10 @@ STATUSES = ("proposed", "confirmed", "disputed", "retired", "superseded")
 SECTION_KINDS = ("toolchain", "middleware", "project")
 VERDICTS = ("MATCH", "closer", "no effect")
 MATCH_VERDICTS = ("MATCH", "verified", "submitted", "difftest-pass")
+ROADMAP_MATCH_VERDICTS = ("MATCH", "verified", "submitted")  # these mark a roadmap target as matched
 ROADMAP_STATUSES = ("draft", "active", "completed", "archived")
 REVIEW_VERDICTS = ("ai-approved", "needs-fixes", "rejected")
+CROSS_OUTCOMES = ("holds", "differs_otherwise", "no_difference", "compile_error")
 
 ID_RE = re.compile(r"^L(\d{1,9})$", re.I)
 ROADMAP_ID_RE = re.compile(r"^RM(\d{3,9})$", re.I)
@@ -50,6 +52,7 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,63}$", re.I)
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,47}$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9.+_-]{0,31}$")
 HEX_ADDR_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]{4,16})$")
+TOOLCHAIN_RE = re.compile(r"^[a-z0-9]{2,12}/[a-z0-9][a-z0-9._+-]{0,47}$")
 UNIT_TARGET_RE = re.compile(r"^(?:unit|sym):[A-Za-z0-9_./:@$?<>~+ -]{2,200}$")
 
 HIT_RATE_MIN = 3
@@ -203,6 +206,27 @@ CREATE TABLE IF NOT EXISTS confirmations(
     created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS confirmations_claim ON confirmations(claim_id);
 
+CREATE TABLE IF NOT EXISTS cross_checks(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id TEXT NOT NULL,
+    claim_revision INTEGER NOT NULL,
+    source_toolchain TEXT NOT NULL,
+    toolchain TEXT NOT NULL,
+    compiler_version TEXT NOT NULL,
+    outcome TEXT NOT NULL
+        CHECK(outcome IN ('holds','differs_otherwise','no_difference','compile_error')),
+    a_instructions INTEGER,
+    b_instructions INTEGER,
+    checks_passed INTEGER,
+    checks_total INTEGER,
+    member_id INTEGER NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    is_machine INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS cross_checks_claim ON cross_checks(claim_id, toolchain);
+CREATE INDEX IF NOT EXISTS cross_checks_toolchain ON cross_checks(toolchain, claim_id);
+
 CREATE TABLE IF NOT EXISTS challenges(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     claim_id TEXT NOT NULL,
@@ -234,6 +258,9 @@ CREATE TABLE IF NOT EXISTS applied_records(
     kit_version TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    withdrawn_at TEXT,
+    withdrawn_by INTEGER,
+    withdraw_reason TEXT NOT NULL DEFAULT '',
     UNIQUE(claim_id, member_id, target_ref));
 CREATE INDEX IF NOT EXISTS applied_claim ON applied_records(claim_id);
 CREATE INDEX IF NOT EXISTS applied_target ON applied_records(target_ref);
@@ -311,7 +338,10 @@ CREATE TABLE IF NOT EXISTS match_records(
     member_id INTEGER NOT NULL,
     model TEXT NOT NULL DEFAULT '',
     harness TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL);
+    created_at TEXT NOT NULL,
+    withdrawn_at TEXT,
+    withdrawn_by INTEGER,
+    withdraw_reason TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS match_target ON match_records(target_ref);
 
 CREATE TABLE IF NOT EXISTS roadmaps(
@@ -339,6 +369,7 @@ CREATE TABLE IF NOT EXISTS roadmap_targets(
     target_ref TEXT NOT NULL,
     size INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','held','matched')),
+    pre_match_state TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(roadmap_id, target_ref));
 CREATE INDEX IF NOT EXISTS roadmap_targets_ref ON roadmap_targets(target_ref);
 
@@ -390,13 +421,49 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
 
 NO_DELETE = (
     "members", "api_keys", "sections", "claims", "claim_labels", "claim_duplicates", "revisions",
-    "confirmations", "challenges", "applied_records", "tried_notes",
+    "confirmations", "cross_checks", "challenges", "applied_records", "tried_notes",
     "match_records", "roadmaps", "rubric_reviews", "events", "audit",
 )
 NO_UPDATE = (
-    "claim_labels", "claim_duplicates", "revisions", "confirmations", "tried_notes",
-    "match_records", "rubric_reviews", "events", "audit",
+    "claim_labels", "claim_duplicates", "revisions", "confirmations", "cross_checks", "tried_notes",
+    "rubric_reviews", "events", "audit",
 )
+
+# Records a member can withdraw. Every column but the three withdrawal ones is listed here, so a new column must be
+# added to its tuple too (tests/test_withdraw.py checks this).
+# _APPLIED_KEY never changes; _APPLIED_CONTENT is what posting again replaces (see record_applied).
+_APPLIED_KEY = ("id", "claim_id", "member_id", "target_ref", "project_slug", "kit_version", "created_at")
+_APPLIED_CONTENT = ("section_slug", "verdict", "note", "model", "harness", "updated_at")
+_MATCH_COLS = (
+    "id", "target_ref", "section_slug", "technique", "note", "claims", "oracle", "verdict", "kit_version",
+    "member_id", "model", "harness", "created_at",
+)
+
+
+def _same(cols: tuple[str, ...]) -> str:
+    return " AND ".join(f"NEW.{c} IS OLD.{c}" for c in cols)
+
+
+_WITHDRAWS = "OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL AND NEW.withdrawn_by IS NOT NULL"
+_NOT_WITHDRAWN = "NEW.withdrawn_at IS NULL AND NEW.withdrawn_by IS NULL AND NEW.withdraw_reason = ''"
+# Table -> (trigger name, its SQL)
+WITHDRAW_GUARDS = {
+    # A match record changes once: from live to withdrawn.
+    "match_records": (
+        "match_records_withdraw_only",
+        "CREATE TRIGGER IF NOT EXISTS match_records_withdraw_only BEFORE UPDATE ON match_records "
+        f"WHEN NOT ({_WITHDRAWS} AND {_same(_MATCH_COLS)}) "
+        "BEGIN SELECT RAISE(ABORT, 'match_records is append-only (a live record can only be withdrawn)'); END;",
+    ),
+    # An applied record is posted again in place (which clears a withdrawal) or withdrawn with its content unchanged.
+    # SQLite cannot tell a new post from a direct UPDATE of the same columns, so this refuses only the rest.
+    "applied_records": (
+        "applied_records_guard",
+        "CREATE TRIGGER IF NOT EXISTS applied_records_guard BEFORE UPDATE ON applied_records "
+        f"WHEN NOT ({_same(_APPLIED_KEY)} AND (({_NOT_WITHDRAWN}) OR ({_WITHDRAWS} AND {_same(_APPLIED_CONTENT)}))) "
+        "BEGIN SELECT RAISE(ABORT, 'applied_records: only a new post or a withdrawal can change a record'); END;",
+    ),
+}
 
 
 def utc_now() -> str:
@@ -416,19 +483,55 @@ def norm_target(ref: Any) -> str:
     raise StoreError(400, f"invalid target_ref {ref!r}: use 0x<hex>, unit:<obj>::<sym>, or sym:<name>.")
 
 
-def _triggers_sql() -> str:
+def _update_guards() -> dict[str, tuple[str, str]]:
+    """Every table with a guard on updates: table -> (trigger name, its SQL). The only place they are defined."""
+    plain = {
+        t: (f"{t}_no_update", f"CREATE TRIGGER IF NOT EXISTS {t}_no_update BEFORE UPDATE ON {t} "
+                              f"BEGIN SELECT RAISE(ABORT, '{t} is append-only'); END;")
+        for t in NO_UPDATE
+    }
+    return {**plain, **WITHDRAW_GUARDS}
+
+
+def _trigger_statements() -> list[str]:
     lines = []
     for t in NO_DELETE:
         lines.append(
             f"CREATE TRIGGER IF NOT EXISTS {t}_no_delete BEFORE DELETE ON {t} "
             f"BEGIN SELECT RAISE(ABORT, '{t} is append-only'); END;"
         )
-    for t in NO_UPDATE:
-        lines.append(
-            f"CREATE TRIGGER IF NOT EXISTS {t}_no_update BEFORE UPDATE ON {t} "
-            f"BEGIN SELECT RAISE(ABORT, '{t} is append-only'); END;"
-        )
-    return "\n".join(lines)
+    lines.extend(sql for _, sql in _update_guards().values())
+    return lines
+
+
+def _triggers_sql() -> str:
+    """All triggers of a new database, one statement a line."""
+    return "\n".join(_trigger_statements())
+
+
+def lift_update_guards(conn: sqlite3.Connection, tables: Iterable[str]) -> None:
+    """Drop every update guard of `tables`, for maintenance that must rewrite guarded rows (such as renaming ids).
+
+    Call it inside a transaction and call `restore_update_guards` with the same tables before the commit: other
+    connections then never see the tables unguarded, and a crash or a rollback brings the guards back. Delete guards
+    stay. Guards are looked up in the database, so one left by an older version is dropped too.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("lift_update_guards must run inside a transaction")
+    for t in tables:
+        for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?", (t,)).fetchall():
+            if re.search(r"\bBEFORE\s+UPDATE\b", r[1], re.I):
+                conn.execute(f'DROP TRIGGER "{r[0]}"')
+
+
+def restore_update_guards(conn: sqlite3.Connection, tables: Iterable[str]) -> None:
+    """Give `tables` exactly the update guards of a new database, whatever is there now. Needs a transaction too."""
+    names = list(tables)
+    lift_update_guards(conn, names)
+    guards = _update_guards()
+    for t in names:
+        if t in guards:
+            conn.execute(guards[t][1])
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -441,7 +544,7 @@ def connect(path: str) -> sqlite3.Connection:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Additive schema upgrades for existing databases."""
+    """Additive schema upgrades for existing databases. The caller holds the write lock (see init_db)."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()}
     if "github_id" not in cols:
         conn.execute("ALTER TABLE members ADD COLUMN github_id INTEGER")
@@ -449,12 +552,34 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE members ADD COLUMN gh_created_at TEXT NOT NULL DEFAULT ''")
     if "last_seen" not in cols:
         conn.execute("ALTER TABLE members ADD COLUMN last_seen TEXT NOT NULL DEFAULT ''")
+    for table in ("applied_records", "match_records"):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "withdrawn_at" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN withdrawn_at TEXT")
+        if "withdrawn_by" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN withdrawn_by INTEGER")
+        if "withdraw_reason" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN withdraw_reason TEXT NOT NULL DEFAULT ''")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(roadmap_targets)").fetchall()}
+    if "pre_match_state" not in cols:
+        conn.execute("ALTER TABLE roadmap_targets ADD COLUMN pre_match_state TEXT NOT NULL DEFAULT ''")
+    # Up to v0.5.14 this guard refused every update; match_records_withdraw_only takes its place.
+    conn.execute("DROP TRIGGER IF EXISTS match_records_no_update")
 
 
 def init_db(conn: sqlite3.Connection, profile: profm.ProjectProfile | None = None) -> None:
     conn.executescript(SCHEMA)
-    _migrate(conn)
-    conn.executescript(_triggers_sql())
+    # Take the write lock before looking at the columns: two processes may open an old database at the same moment.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _migrate(conn)
+        for sql in _trigger_statements():
+            conn.execute(sql)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     conn.executescript(FTS_SCHEMA)
     # A name for this library that its exports carry, so a mirror can tell its upstream from another library.
     if conn.execute("SELECT 1 FROM meta WHERE key = 'library_id'").fetchone() is None:
@@ -736,8 +861,20 @@ def _fts_upsert(conn: sqlite3.Connection, kind: str, ref_id: str, title: str, ex
     )
 
 
+def int_arg(data: dict[str, Any], name: str, default: int) -> int:
+    """A whole number from a request body; anything else is the caller's mistake (400)."""
+    try:
+        return int(data.get(name) or default)
+    except (TypeError, ValueError, OverflowError):
+        raise StoreError(400, f"{name} must be a whole number.") from None
+
+
 def _check_clean(field: str, value: Any, *, words_only: bool = False) -> str:
     s = str(value or "").strip()
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:  # JSON can carry half of a surrogate pair, which SQLite cannot store
+        raise StoreError(400, f"{field} has a broken character (half of a surrogate pair); remove it and send it again.") from None
     try:
         if words_only:
             guard.check_words_only(s, field)
@@ -827,7 +964,7 @@ def _validate_probe_payload(probe_data: Any) -> dict[str, Any]:
 
 def _result_counts(conn: sqlite3.Connection, claim_id: str, author_id: int) -> dict[str, Any]:
     rows = conn.execute(
-        "SELECT member_id, verdict FROM applied_records WHERE claim_id = ?", (claim_id,)
+        "SELECT member_id, verdict FROM applied_records WHERE claim_id = ? AND withdrawn_at IS NULL", (claim_id,)
     ).fetchall()
     match_others = sum(1 for r in rows if r["verdict"] == "MATCH" and r["member_id"] != author_id)
     match_own = sum(1 for r in rows if r["verdict"] == "MATCH" and r["member_id"] == author_id)
@@ -984,6 +1121,10 @@ def _hydrate_claim(conn: sqlite3.Connection, row: sqlite3.Row, *, full: bool = F
     if full:
         out["body"] = row["body"]
         out["probe"] = probe_obj
+        out["cross_checks"] = [
+            {k: x[k] for k in ("toolchain", "outcome", "compiler_version", "created_at", "stale")}
+            for x in newest_cross_checks(conn, claim_id=cid)
+        ]
         out["confirmations"] = [dict(c) for c in confs]
         out["challenges"] = [
             dict(ch) for ch in conn.execute(
@@ -1193,6 +1334,229 @@ def confirm_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], 
     _log_event(conn, etype, cid, actor, f"{cid} {'machine-checked' if is_machine else 'confirmed'} -> {new_status}")
     _log_audit(conn, actor, "post_check" if is_machine else "confirm", cid, True)
     return _hydrate_claim(conn, conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone(), full=True)
+
+
+# ---------------------------------------------------------------------------- Cross-checks (other compilers)
+
+def _cross_count(data: dict[str, Any], field: str) -> int | None:
+    v = data.get(field)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1_000_000:
+        raise StoreError(400, f"'{field}' must be a whole number from 0 to 1000000, or left out")
+    return v
+
+
+def cross_toolchain(toolchain: str, version: str) -> str:
+    """The one name a compiler's cross-checks go under, from any toolchain id it has and the version it reports."""
+    tc = toolchain.strip().lower()
+    if not TOOLCHAIN_RE.match(tc) or not matchm.parse_toolchain(matchm.compiler_id(tc)).family:
+        raise StoreError(400, f"invalid toolchain {tc!r}: use a toolchain id such as x64/msvc-19.29")
+    if tc.startswith("host/"):
+        raise StoreError(400, f"toolchain {tc!r} does not say which architecture; use an id such as x64/gcc")
+    try:
+        return matchm.recorded_id(tc, version)
+    except ValueError as e:
+        raise StoreError(400, f"'toolchain' does not fit: {e}") from e
+
+
+def cross_check_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """The measured part of a cross-check, checked as far as possible without its claim."""
+    outcome = str(data.get("outcome") or "").strip().lower()
+    if outcome not in CROSS_OUTCOMES:
+        raise StoreError(400, f"'outcome' must be one of {', '.join(CROSS_OUTCOMES)}")
+    version = _check_clean("compiler_version", data.get("compiler_version"))
+    if not version or len(version) > 80 or "\n" in version:
+        raise StoreError(400, "'compiler_version' is required: the version the checker reported (single line, max 80 chars)")
+    counts = {f: _cross_count(data, f) for f in ("a_instructions", "b_instructions", "checks_passed", "checks_total")}
+    passed, total = counts["checks_passed"], counts["checks_total"]
+    if (passed is None) != (total is None) or (total is not None and passed > total):
+        raise StoreError(400, "'checks_passed' and 'checks_total' go together, and passed cannot exceed total")
+    if total is not None and (outcome == "holds") != (0 < total == passed):
+        raise StoreError(400, f"outcome {outcome!r} does not fit {passed}/{total} checks passed; 'holds' means all of them")
+
+    return {"toolchain": cross_toolchain(str(data.get("toolchain") or ""), version), "compiler_version": version, "outcome": outcome, **counts}
+
+
+def post_cross_check(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
+    """Record how a claim's probe behaves on another compiler. Never touches the claim or its confirmations."""
+    cid = resolve_claim_id(conn, str(data.get("id") or ""))
+    row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
+    if row["status"] in ("retired", "superseded"):
+        raise StoreError(409, f"claim {cid} is {row['status']} and cannot be cross-checked")
+    probe = json.loads(row["probe"]) if row["probe"] else None
+    if not isinstance(probe, dict) or probe.get("mode") != "synthetic":
+        raise StoreError(400, f"claim {cid} has no synthetic probe to cross-check")
+
+    rev = data.get("revision")
+    if isinstance(rev, bool) or not isinstance(rev, int) or not 1 <= rev <= row["revision"]:
+        raise StoreError(400, f"'revision' is required: the revision of {cid} the probe was taken from (1 to {row['revision']})")
+    fields = cross_check_fields(data)
+    toolchain, version, outcome = fields["toolchain"], fields["compiler_version"], fields["outcome"]
+    source = str(probe.get("toolchain") or "").strip().lower()
+    # The claim's own compiler can go by another name (x64/msvc-2012 and x64/msvc-17.00).
+    if matchm.own_compiler(source, str(data["toolchain"]), version):
+        raise StoreError(400, f"{cid} was written for {source}; use post_check for a claim's own compiler")
+    toolchain = _cross_spelling(conn, toolchain)
+
+    shown = conn.execute(
+        "SELECT claim_revision FROM cross_checks WHERE claim_id = ? AND toolchain = ? ORDER BY id DESC LIMIT 1", (cid, toolchain)
+    ).fetchone()
+    if shown and shown["claim_revision"] > rev:
+        raise StoreError(409, f"{cid} already has a result on {toolchain} for revision {shown['claim_revision']}; revision {rev} is older")
+    conn.execute(
+        "INSERT INTO cross_checks(claim_id, claim_revision, source_toolchain, toolchain, compiler_version, outcome, "
+        "a_instructions, b_instructions, checks_passed, checks_total, member_id, model, harness, is_machine, created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            cid, rev, source, toolchain, version, outcome,
+            *(fields[f] for f in ("a_instructions", "b_instructions", "checks_passed", "checks_total")),
+            actor.member_id, actor.model, actor.harness, 1 if actor.is_checker else 0, utc_now(),
+        ),
+    )
+    _log_event(conn, "claim.cross_check", cid, actor, f"{cid} cross-checked on {toolchain} -> {outcome}")
+    _log_audit(conn, actor, "post_cross_check", cid, True, f"{toolchain} {outcome}")
+    return next(x for x in newest_cross_checks(conn, claim_id=cid) if x["toolchain"] == toolchain)
+
+
+def _cross_spelling(conn: sqlite3.Connection, toolchain: str) -> str:
+    """The library's spelling of a compiler: the one earlier results use (they cannot be renamed), then a section's slug
+    (x86/msvc-2003 for x86/msvc-13.10), then the name given."""
+    want = matchm.compiler_id(toolchain)
+    for sql in ("SELECT DISTINCT toolchain FROM cross_checks ORDER BY toolchain",
+                "SELECT LOWER(slug) FROM sections WHERE kind = 'toolchain' ORDER BY slug"):
+        same = [r[0] for r in conn.execute(sql) if matchm.compiler_id(r[0]) == want]
+        if same:
+            return toolchain if toolchain in same else same[0]
+    return toolchain
+
+
+def newest_cross_checks(
+    conn: sqlite3.Connection, *, claim_id: str = "", toolchain: str = "", history: bool = False,
+) -> list[dict[str, Any]]:
+    """The newest result per (claim, compiler), for one claim and/or one compiler; `history` gives every result.
+
+    A list for a compiler leaves out retired, superseded, and folded claims. A result from an older revision of the
+    claim is marked `stale`. `written_for` is the compiler of the claim's probe today.
+    """
+    where, params = ["1=1"], []
+    if toolchain:
+        have = [r[0] for r in conn.execute("SELECT DISTINCT toolchain FROM cross_checks")]
+        names = [n for n in have if matchm.same_toolchain(toolchain, n)]
+        if not names:
+            return []
+        where.append(f"toolchain IN ({','.join('?' for _ in names)})")
+        params += names
+    if claim_id:
+        where.append("claim_id = ?")
+        params.append(claim_id)
+    cond = " AND ".join(where)
+    pick = f"SELECT id FROM cross_checks WHERE {cond}" if history else \
+        f"SELECT MAX(id) FROM cross_checks WHERE {cond} GROUP BY claim_id, toolchain"
+    live = "" if claim_id else (
+        "AND c.status NOT IN ('retired','superseded') "
+        "AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id) ")
+    out = []
+    for r in conn.execute(
+        "SELECT x.*, m.login, c.title, c.fix, c.revision, "
+        "CASE WHEN c.revision > x.claim_revision THEN c.probe END AS new_probe "
+        "FROM cross_checks x JOIN claims c ON c.id = x.claim_id JOIN members m ON m.id = x.member_id "
+        f"WHERE x.id IN ({pick}) {live}ORDER BY c.seq, x.toolchain, x.id DESC",
+        params,
+    ):
+        source = r["source_toolchain"]
+        if r["new_probe"]:
+            source = str((json.loads(r["new_probe"]) or {}).get("toolchain") or source).lower()
+            if matchm.own_compiler(source, r["toolchain"], r["compiler_version"]):
+                continue  # the claim was rewritten for this compiler since: post_check covers it now
+        out.append({
+            "claim_id": r["claim_id"], "title": r["title"], "fix": r["fix"], "written_for": source,
+            "toolchain": r["toolchain"], "compiler_version": r["compiler_version"], "outcome": r["outcome"],
+            "claim_revision": r["claim_revision"], "stale": r["revision"] > r["claim_revision"],
+            "a_instructions": r["a_instructions"], "b_instructions": r["b_instructions"],
+            "checks_passed": r["checks_passed"], "checks_total": r["checks_total"],
+            "by": r["login"], "model": r["model"], "harness": r["harness"],
+            "is_machine": bool(r["is_machine"]), "created_at": r["created_at"],
+        })
+    return out
+
+
+def list_cross_checks(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
+    """Cross-check results for a claim (`id`) or a compiler (`toolchain`), with an outcome filter and paging."""
+    ref = str(data.get("id") or "").strip()
+    toolchain = str(data.get("toolchain") or "").strip().lower()
+    outcome = str(data.get("outcome") or "").strip().lower()
+    history = data.get("history")
+    if history is None:
+        history = False
+    if not isinstance(history, bool):
+        raise StoreError(400, "'history' must be true or false")
+    if not ref and not toolchain:
+        raise StoreError(400, "list_cross_checks needs 'id' (a claim) or 'toolchain' (a compiler)")
+    if toolchain and not matchm.parse_toolchain(matchm.compiler_id(toolchain)).family:
+        raise StoreError(400, f"toolchain {toolchain!r} was not recognised; use an id such as x64/msvc-19.29")
+    if outcome and outcome not in CROSS_OUTCOMES:
+        raise StoreError(400, f"'outcome' must be one of {', '.join(CROSS_OUTCOMES)}")
+    if history and not ref:
+        raise StoreError(400, "'history' needs 'id'")
+    try:
+        limit = min(500, max(1, int(data.get("limit") or 50)))
+        offset = max(0, int(data.get("offset") or 0))
+    except (TypeError, ValueError, OverflowError) as e:
+        raise StoreError(400, "'limit' and 'offset' must be whole numbers") from e
+    rows = newest_cross_checks(conn, claim_id=resolve_claim_id(conn, ref) if ref else "", toolchain=toolchain, history=history)
+    counts = {o: sum(1 for x in rows if x["outcome"] == o) for o in CROSS_OUTCOMES}
+    if outcome:
+        rows = [x for x in rows if x["outcome"] == outcome]
+    page = rows[offset:offset + limit]
+    out: dict[str, Any] = {"cross_checks": page, "total": len(rows), "offset": offset, "counts": counts}
+    if offset + limit < len(rows):
+        out["next_offset"] = offset + limit
+    return out
+
+
+def cross_check_toolchains(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every compiler with cross-checks and how many rules had each outcome there."""
+    counts = {r[0]: dict.fromkeys(CROSS_OUTCOMES, 0) for r in conn.execute("SELECT DISTINCT toolchain FROM cross_checks ORDER BY toolchain")}
+    for x in newest_cross_checks(conn):
+        counts[x["toolchain"]][x["outcome"]] += 1
+    return [{"toolchain": tc, **c} for tc, c in counts.items()]
+
+
+def has_cross_checks(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM cross_checks LIMIT 1").fetchone() is not None
+
+
+def _cross_held(conn: sqlite3.Connection, toolchain: str, isa: str = "") -> dict[str, dict[str, Any]]:
+    """{claim id: result} for rules of other compilers that hold on `toolchain`.
+
+    `isa` only matters when `toolchain` names no architecture ("VS2019"): it then says which one is meant."""
+    asked = matchm.parse_toolchain(matchm.compiler_id(toolchain))
+    if not asked.family:
+        return {}
+
+    def fits(have: str) -> bool:
+        return not isa or bool(asked.arch) or f"{matchm.isa_for(matchm.parse_toolchain(have))}-".startswith(isa + "-")
+
+    keep = ("written_for", "toolchain", "compiler_version", "outcome", "claim_revision", "stale", "created_at")
+    return {x["claim_id"]: {k: x[k] for k in keep}
+            for x in newest_cross_checks(conn, toolchain=toolchain) if x["outcome"] == "holds" and fits(x["toolchain"])}
+
+
+def _add_cross_checked(
+    out: dict[str, Any], rows: list[dict[str, Any]], held: dict[str, dict[str, Any]], shown: str, id_key: str,
+) -> None:
+    """Put rules of other compilers that hold here in their own field; `out[shown]` stays as it was."""
+    if not rows:
+        return
+    ids = {r[id_key] for r in out[shown]}
+    for r in rows:
+        r["cross_check"] = held[r[id_key]]
+        r["also_in_results"] = r[id_key] in ids
+    out["cross_checked"] = rows
+    out["cross_checked_note"] = (
+        "Rules written for another compiler (cross_check.written_for) whose probe was also run on "
+        "cross_check.toolchain and holds there.")
 
 
 def challenge_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
@@ -1423,13 +1787,77 @@ def record_applied(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any])
         "INSERT INTO applied_records(claim_id, member_id, target_ref, section_slug, project_slug, verdict, note, model, harness, kit_version, created_at, updated_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(claim_id, member_id, target_ref) DO UPDATE SET verdict=excluded.verdict, note=excluded.note, "
-        "section_slug=excluded.section_slug, model=excluded.model, harness=excluded.harness, updated_at=excluded.updated_at",
+        "section_slug=excluded.section_slug, model=excluded.model, harness=excluded.harness, updated_at=excluded.updated_at, "
+        "withdrawn_at=NULL, withdrawn_by=NULL, withdraw_reason=''",
         (cid, actor.member_id, tgt, sec, proj, verdict, note, actor.model, actor.harness, str(data.get("kit_version") or ""), ts, ts),
     )
     _log_event(conn, "claim.applied", cid, actor, f"{cid} applied to {tgt}: {verdict}")
     _log_audit(conn, actor, "applied", f"{cid}@{tgt}", True)
     claim_row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
-    return {"claim_id": cid, "target": tgt, "verdict": verdict, "results": _result_counts(conn, cid, claim_row["author_id"])}
+    rec = conn.execute(
+        "SELECT id FROM applied_records WHERE claim_id = ? AND member_id = ? AND target_ref = ?", (cid, actor.member_id, tgt)
+    ).fetchone()
+    return {"record_id": rec["id"], "claim_id": cid, "target": tgt, "verdict": verdict,
+            "results": _result_counts(conn, cid, claim_row["author_id"])}
+
+
+def _record_id(raw: Any, prefix: str = "") -> int:
+    m = re.match(rf"^(?:{prefix})?(\d{{1,15}})$", str(raw if raw is not None else "").strip(), re.I)
+    if not m:
+        raise StoreError(400, "record_id must be a record number (see my_records).")
+    return int(m.group(1))
+
+
+def _check_withdraw(actor: Actor, row: sqlite3.Row, what: str, data: dict[str, Any]) -> str:
+    """Who may withdraw, once only, and the optional reason."""
+    if row["member_id"] != actor.member_id and not actor.is_admin:
+        raise StoreError(403, f"only the member who posted {what} or an admin can withdraw it.")
+    if row["withdrawn_at"]:
+        raise StoreError(409, f"{what} was already withdrawn on {row['withdrawn_at']}.")
+    reason = _check_clean("reason", data.get("reason"))
+    if len(reason) > 300:
+        raise StoreError(400, "reason is too long (max 300 chars).")
+    return reason
+
+
+def _check_record_target(row: sqlite3.Row, what: str, data: dict[str, Any]) -> None:
+    """A target given along with a record number must be the record's own: the number may be from the wrong list."""
+    given = data.get("target") or data.get("address")
+    if given and norm_target(given) != row["target_ref"]:
+        raise StoreError(404, f"{what} is for {row['target_ref']}, not {norm_target(given)}")
+
+
+def withdraw_applied(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
+    """Take back an applied record: your own by claim `id` and `target`, or any you may withdraw by `record_id`."""
+    if data.get("record_id") not in (None, ""):
+        rid = _record_id(data["record_id"])
+        row = conn.execute("SELECT * FROM applied_records WHERE id = ?", (rid,)).fetchone()
+        if not row:
+            raise StoreError(404, f"applied record {rid} not found")
+        if data.get("id") and resolve_claim_id(conn, str(data["id"])) != row["claim_id"]:
+            raise StoreError(404, f"applied record {rid} is not on claim {data['id']}")
+        _check_record_target(row, f"applied record {rid}", data)
+    else:
+        cid = resolve_claim_id(conn, str(data.get("id") or ""))
+        tgt = norm_target(data.get("target") or data.get("address"))
+        row = conn.execute(
+            "SELECT * FROM applied_records WHERE claim_id = ? AND member_id = ? AND target_ref = ?",
+            (cid, actor.member_id, tgt),
+        ).fetchone()
+        if not row:
+            raise StoreError(404, f"you have no applied record for {cid} on {tgt}")
+    cid, tgt = row["claim_id"], row["target_ref"]
+    reason = _check_withdraw(actor, row, f"applied record {row['id']} ({cid} on {tgt})", data)
+    ts = utc_now()
+    conn.execute(
+        "UPDATE applied_records SET withdrawn_at = ?, withdrawn_by = ?, withdraw_reason = ? WHERE id = ?",
+        (ts, actor.member_id, reason, row["id"]),
+    )
+    _log_event(conn, "applied.withdraw", cid, actor, f"{cid} result #{row['id']} for {tgt} withdrawn" + (f": {reason[:160]}" if reason else ""))
+    _log_audit(conn, actor, "withdraw_applied", f"{cid}@{tgt}", True, f"#{row['id']} {reason}".strip())
+    claim_row = conn.execute("SELECT * FROM claims WHERE id = ?", (cid,)).fetchone()
+    return {"record_id": row["id"], "claim_id": cid, "target": tgt, "withdrawn_at": ts,
+            "results": _result_counts(conn, cid, claim_row["author_id"])}
 
 
 def record_tried(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
@@ -1476,14 +1904,126 @@ def record_match(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (tgt, sec, tech, note, json.dumps(claims), oracle, verdict, str(data.get("kit_version") or ""), actor.member_id, actor.model, actor.harness, utc_now()),
     )
-    # Mark any matching roadmap target as matched
-    if verdict in ("MATCH", "verified", "submitted"):
-        conn.execute("UPDATE roadmap_targets SET state = 'matched' WHERE target_ref = ?", (tgt,))
+    # Mark any matching roadmap target as matched, and keep the state it had for withdraw_match
+    if verdict in ROADMAP_MATCH_VERDICTS:
+        conn.execute(
+            "UPDATE roadmap_targets SET pre_match_state = state, state = 'matched' WHERE target_ref = ? AND state != 'matched'",
+            (tgt,),
+        )
         _recount_roadmaps_for_target(conn, tgt)
     _log_event(conn, "match.record", tgt, actor, f"{tgt} {verdict}: {tech[:120]}")
     _fts_upsert(conn, "match", f"M{cur.lastrowid}", f"{tgt} {verdict}", f"{sec} {' '.join(claims)}", f"{tech}\n{note}")
     _log_audit(conn, actor, "record_match", tgt, True)
     return dict(conn.execute("SELECT * FROM match_records WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def _undo_roadmap_match(conn: sqlite3.Connection, tgt: str) -> tuple[list[dict[str, str]], list[str]]:
+    """Give a target back the state it had before a match record marked it, unless another live record still does.
+
+    Returns the restored states and the roadmaps where the target stays matched because `pre_match_state` is empty: a
+    sync or the roadmap itself marked it, or a match record did so before that column existed.
+    """
+    live = conn.execute(
+        f"SELECT 1 FROM match_records WHERE target_ref = ? AND withdrawn_at IS NULL "
+        f"AND verdict IN ({','.join('?' for _ in ROADMAP_MATCH_VERDICTS)}) LIMIT 1",
+        (tgt, *ROADMAP_MATCH_VERDICTS),
+    ).fetchone()
+    restored: list[dict[str, str]] = []
+    kept: list[str] = []
+    if live:
+        return restored, kept
+    for r in conn.execute(
+        "SELECT roadmap_id, pre_match_state FROM roadmap_targets WHERE target_ref = ? AND state = 'matched' ORDER BY roadmap_id",
+        (tgt,),
+    ).fetchall():
+        if not r["pre_match_state"]:
+            kept.append(r["roadmap_id"])
+            continue
+        conn.execute(
+            "UPDATE roadmap_targets SET state = pre_match_state, pre_match_state = '' WHERE roadmap_id = ? AND target_ref = ?",
+            (r["roadmap_id"], tgt),
+        )
+        _recount_roadmap(conn, r["roadmap_id"])
+        restored.append({"roadmap_id": r["roadmap_id"], "state": r["pre_match_state"]})
+    return restored, kept
+
+
+def withdraw_match(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
+    """Take back a match record by `record_id` (12 or M12). Final: post a new record if it was right after all.
+
+    A claim `id` or `target` given as well must fit the record.
+    """
+    rid = _record_id(data.get("record_id"), "M")
+    row = conn.execute("SELECT * FROM match_records WHERE id = ?", (rid,)).fetchone()
+    if not row:
+        raise StoreError(404, f"match record {rid} not found")
+    if data.get("id") and resolve_claim_id(conn, str(data["id"])) not in json.loads(row["claims"] or "[]"):
+        raise StoreError(404, f"match record {rid} does not cite claim {data['id']}")
+    _check_record_target(row, f"match record {rid}", data)
+    tgt = row["target_ref"]
+    reason = _check_withdraw(actor, row, f"match record {rid} ({tgt})", data)
+    ts = utc_now()
+    # A command of v0.5.14 or older run on this file puts its own guard back, and that one refuses withdrawals.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'match_records_no_update'").fetchone():
+        conn.execute("DROP TRIGGER match_records_no_update")
+    conn.execute(
+        "UPDATE match_records SET withdrawn_at = ?, withdrawn_by = ?, withdraw_reason = ? WHERE id = ?",
+        (ts, actor.member_id, reason, rid),
+    )
+    restored, kept = _undo_roadmap_match(conn, tgt) if row["verdict"] in ROADMAP_MATCH_VERDICTS else ([], [])
+    conn.execute("DELETE FROM search_index WHERE kind = 'match' AND ref_id = ?", (f"M{rid}",))
+    _log_event(conn, "match.withdraw", tgt, actor, f"{tgt} match record withdrawn" + (f": {reason[:160]}" if reason else ""))
+    _log_audit(conn, actor, "withdraw_match", tgt, True, f"#{rid} {reason}".strip())
+    return {"record_id": rid, "target": tgt, "withdrawn_at": ts, "roadmaps_restored": restored, "roadmaps_left_matched": kept}
+
+
+def list_records(
+    conn: sqlite3.Connection,
+    *,
+    member_id: int | None = None,
+    claim: str = "",
+    target: str = "",
+    live_only: bool = False,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Applied and match records, newest first, of one member (or everyone), optionally on one claim or target."""
+    lim = min(200, max(1, int(limit or 50)))
+    cid = resolve_claim_id(conn, claim) if claim else ""
+    tgt = norm_target(target) if target else ""
+    out: dict[str, Any] = {}
+    for name, table, cols, claim_sql, claim_arg in (
+        ("applied", "applied_records", "r.claim_id, r.verdict, r.note, r.created_at, r.updated_at", "r.claim_id = ?", cid),
+        ("matches", "match_records", "r.claims, r.verdict, r.technique, r.note, r.created_at", "r.claims LIKE ?", f'%"{cid}"%'),
+    ):
+        where, params = ["1=1"], []
+        if member_id is not None:
+            where.append("r.member_id = ?")
+            params.append(member_id)
+        if cid:
+            where.append(claim_sql)
+            params.append(claim_arg)
+        if tgt:
+            where.append("r.target_ref = ?")
+            params.append(tgt)
+        if live_only:
+            where.append("r.withdrawn_at IS NULL")
+        cond = " AND ".join(where)
+        rows = [
+            dict(r) for r in conn.execute(
+                f"SELECT r.id AS record_id, r.target_ref AS target, {cols}, m.login AS by, r.model, r.harness, "
+                "r.withdrawn_at IS NOT NULL AS withdrawn, r.withdrawn_at, w.login AS withdrawn_by, r.withdraw_reason "
+                f"FROM {table} r JOIN members m ON m.id = r.member_id LEFT JOIN members w ON w.id = r.withdrawn_by "
+                f"WHERE {cond} ORDER BY r.id DESC LIMIT ?",
+                (*params, lim),
+            ).fetchall()
+        ]
+        for r in rows:
+            r["withdrawn"] = bool(r["withdrawn"])
+            if "claims" in r:
+                r["claims"] = json.loads(r["claims"] or "[]")
+        out[name] = rows
+        out[f"{name}_total"] = conn.execute(f"SELECT COUNT(*) FROM {table} r WHERE {cond}", params).fetchone()[0]
+    return out
 
 
 # ---------------------------------------------------------------------------- Roadmaps & Adversarial Rubrics
@@ -1583,12 +2123,14 @@ def get_roadmap(conn: sqlite3.Connection, roadmap_id: str) -> dict[str, Any]:
         raise StoreError(404, f"roadmap {rid!r} not found")
     d = dict(row)
     d["rule"] = json.loads(d.pop("rule_json") or "{}")
-    targets = [
-        dict(t) for t in conn.execute(
-            "SELECT target_ref AS target, size, state FROM roadmap_targets WHERE roadmap_id = ? ORDER BY state, target_ref",
-            (rid,),
-        ).fetchall()
-    ]
+    targets = []
+    for t in conn.execute("SELECT * FROM roadmap_targets WHERE roadmap_id = ? ORDER BY state, target_ref", (rid,)).fetchall():
+        item = {"target": t["target_ref"], "size": t["size"], "state": t["state"]}
+        # Matched by a match record alone: withdrawing it reopens the target, until a sync confirms the match.
+        # A preview may read a database that is not upgraded yet, which has no such column.
+        if t["state"] == "matched" and "pre_match_state" in t.keys() and t["pre_match_state"]:
+            item["from_record"] = True
+        targets.append(item)
     d["targets"] = targets
     tot = d["total_targets"] or 0
     d["progress_pct"] = round(100.0 * (d["matched_targets"] or 0) / tot, 1) if tot else 0.0
@@ -1624,16 +2166,20 @@ def sync_roadmap_progress(
     updated = 0
     touched_rms: list[str] = []
     for rid in rm_ids:
-        rows = conn.execute("SELECT target_ref, state FROM roadmap_targets WHERE roadmap_id = ?", (rid,)).fetchall()
+        rows = conn.execute(
+            "SELECT target_ref, state, pre_match_state FROM roadmap_targets WHERE roadmap_id = ?", (rid,)
+        ).fetchall()
         rm_changed = 0
         for r in rows:
             tref = r["target_ref"]
             new_st = state_map.get(tref)
-            if new_st and new_st != r["state"]:
+            if new_st and (new_st != r["state"] or r["pre_match_state"]):
+                # The state now comes from the sync, so withdrawing a match record must not change it.
                 conn.execute(
-                    "UPDATE roadmap_targets SET state = ? WHERE roadmap_id = ? AND target_ref = ?",
+                    "UPDATE roadmap_targets SET state = ?, pre_match_state = '' WHERE roadmap_id = ? AND target_ref = ?",
                     (new_st, rid, tref),
                 )
+            if new_st and new_st != r["state"]:
                 rm_changed += 1
                 updated += 1
         if rm_changed:
@@ -1647,7 +2193,8 @@ def sync_roadmap_progress(
     return {
         "updated": updated,
         "roadmaps_touched": touched_rms,
-        "roadmaps": [get_roadmap(conn, rid) for rid in rm_ids],
+        # Without a roadmap_id this covers every active roadmap, so the target lists are left out (get_roadmap has them).
+        "roadmaps": [get_roadmap(conn, rid_filter)] if rid_filter else list_roadmaps(conn, "active"),
     }
 
 
@@ -1712,7 +2259,7 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *,
         return conn.execute(
             f"SELECT c.id, c.author_id FROM claims c WHERE {' AND '.join(where)} ORDER BY c.seq DESC", params
         ).fetchall()  # type: ignore[return-value]
-    limit = min(1000, max(1, int(d.get("limit") or 50)))
+    limit = min(1000, max(1, int_arg(d, "limit", 50)))
     try:
         offset = min(10**9, max(0, int(d.get("offset") or 0)))
     except (TypeError, ValueError, OverflowError):
@@ -1784,7 +2331,7 @@ def get_claim(conn: sqlite3.Connection, ref: str) -> dict[str, Any]:
 
 def find_fix(conn: sqlite3.Connection, data: dict[str, Any]) -> list[dict[str, Any]]:
     """Ranked claims only; see `find_fix_report` for how the question was understood."""
-    return find_fix_report(conn, data)["results"]
+    return _rank_claims(conn, data)["results"]
 
 
 def _str_list(v: Any) -> list[str]:
@@ -1796,20 +2343,66 @@ def _listing(items: list[str], limit: int = 8) -> str:
     return ", ".join(items[:limit]) + (", ..." if len(items) > limit else "")
 
 
+def _asked_toolchain(data: dict[str, Any]) -> str:
+    """The compiler a question is about: `toolchain`, or a `section` that names one."""
+    tc = str(data.get("toolchain") or "").strip().lower()
+    sec = str(data.get("section") or "").strip().lower()
+    return sec if sec and not tc and matchm.parse_toolchain(sec) else tc
+
+
 def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
+    """`_rank_claims`, plus rules of other compilers that were cross-checked on the asked one, in `cross_checked`."""
+    tables = _ClaimTables(conn)
+    out = _rank_claims(conn, data, tables=tables)
+    held = _cross_held(conn, _asked_toolchain(data), str(data.get("isa") or "").strip().lower())
+    if held:
+        _add_cross_checked(out, _rank_claims(conn, data, only=held, tables=tables)["results"], held, "results", "id")
+    return out
+
+
+class _ClaimTables:
+    """What ranking reads for every question. Two passes over the same claims share it and what they worked out."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.folds = fold_map(conn)
+        self.sections: dict[str, list[str]] = {}
+        for r in conn.execute("SELECT claim_id, section_slug FROM claim_sections"):
+            self.sections.setdefault(r["claim_id"], []).append(r["section_slug"].lower())
+        self.tags: dict[str, list[str]] = {}
+        for r in conn.execute("SELECT claim_id, tag FROM claim_tags"):
+            self.tags.setdefault(r["claim_id"], []).append(r["tag"])
+        self.rows = conn.execute("SELECT * FROM claims WHERE status NOT IN ('retired','superseded')").fetchall()
+        self._stems: dict[str, set[str]] = {}
+        self._claims: dict[str, dict[str, Any]] = {}
+
+    def stems(self, cid: str, hay: str) -> set[str]:
+        if cid not in self._stems:
+            self._stems[cid] = matchm.stems_of(hay)
+        return self._stems[cid]
+
+    def claim(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        """A copy the caller may add fields to."""
+        if row["id"] not in self._claims:
+            self._claims[row["id"]] = _hydrate_claim(conn, row, full=False)
+        return dict(self._claims[row["id"]])
+
+
+def _rank_claims(
+    conn: sqlite3.Connection, data: dict[str, Any], only: dict[str, Any] | None = None, tables: _ClaimTables | None = None,
+) -> dict[str, Any]:
     """Rank live claims for a symptom list, and say plainly how the question was read and what was left out.
 
     - `symptoms` / `patterns` take vocabulary IDs or plain words; plain words are mapped to IDs where possible.
     - `toolchain` (slug or free text) and `isa` are filters: claims for another compiler or architecture never appear.
     - A claim needs a symptom, pattern, or term hit, or most of the informative words of one phrase. Generic words
       ("order", "after", "swapped") never make a match on their own.
+    - `only` ranks just those claim IDs, whatever compiler and architecture they were written for.
+    - `tables` is `_ClaimTables(conn)` when the caller already has it.
     """
     ask_terms = _str_list(data.get("terms"))[:30]
-    ask_tc = str(data.get("toolchain") or "").strip().lower()
+    ask_tc = _asked_toolchain(data)
     ask_sec = str(data.get("section") or "").strip().lower()
-    if ask_sec and not ask_tc and matchm.parse_toolchain(ask_sec):
-        ask_tc = ask_sec
-    limit = min(50, max(1, int(data.get("limit") or 10)))
+    limit = min(50, max(1, int_arg(data, "limit", 10)))
     tcid = matchm.parse_toolchain(ask_tc)
     ask_isa = str(data.get("isa") or "").strip().lower()
     eff_isa = ask_isa or matchm.isa_for(tcid)
@@ -1833,24 +2426,20 @@ def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str,
     ]
     asked_anything = bool(phrases or ask_terms)
 
-    fmap = fold_map(conn)
-    secs_by_claim: dict[str, list[str]] = {}
-    for r in conn.execute("SELECT claim_id, section_slug FROM claim_sections"):
-        secs_by_claim.setdefault(r["claim_id"], []).append(r["section_slug"].lower())
-    tags_by_claim: dict[str, list[str]] = {}
-    for r in conn.execute("SELECT claim_id, tag FROM claim_tags"):
-        tags_by_claim.setdefault(r["claim_id"], []).append(r["tag"])
-    rows = conn.execute("SELECT * FROM claims WHERE status NOT IN ('retired','superseded')").fetchall()
+    tables = tables or _ClaimTables(conn)
+    fmap, secs_by_claim, tags_by_claim, rows = tables.folds, tables.sections, tables.tags, tables.rows
     row_by_id = {r["id"]: r for r in rows}
+    if only is not None:
+        rows = [r for r in rows if r["id"] in only]
 
     best_by_canon: dict[str, dict[str, Any]] = {}
     matched_phrases: set[str] = set()
     elsewhere: set[str] = set()
     for r in rows:
         secs = secs_by_claim.get(r["id"], [])
-        tier = matchm.toolchain_tier(tcid, secs) if tcid else 0
+        tier = matchm.toolchain_tier(tcid, secs) if tcid and only is None else 0
         isa_ok = not ask_isa or r["isa_pack"].lower() == ask_isa or r["isa_pack"].lower().startswith(ask_isa + "-")
-        eligible = (tier > 0 if tcid else True) and (isa_ok or tier == 3 or bool(ask_sec and ask_sec in secs))
+        eligible = only is not None or ((tier > 0 if tcid else True) and (isa_ok or tier == 3 or bool(ask_sec and ask_sec in secs)))
         csyms = json.loads(r["symptoms"] or "[]")
         cpats = json.loads(r["patterns"] or "[]")
         sym_hits = [x for x in sym_w if x in csyms]
@@ -1861,7 +2450,7 @@ def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str,
             hay = " ".join([r["title"], r["fix"], r["body"], *tags_by_claim.get(r["id"], []), *csyms, *cpats]).lower()
             term_hits = [t for t in ask_terms if t in hay]
             if plain:
-                stems = matchm.stems_of(hay)
+                stems = tables.stems(r["id"], hay)
                 for a, info, generic in plain:
                     tm = matchm.text_match(info, generic, stems)
                     if tm.ok:
@@ -1909,14 +2498,14 @@ def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str,
         elif tier == 1:
             why.append("another version of this compiler")
 
-        c = _hydrate_claim(conn, r, full=False)
+        c = tables.claim(conn, r)
         # Empirical hit-rate refinement (never outvotes a symptom step)
         rw = c["results"]["result_weight"]
         if rw > 0:
             score += rw
             why.append(f"matched {c['results']['match_others']} for others")
         if eff_id != r["id"]:
-            c = _hydrate_claim(conn, crow, full=False)
+            c = tables.claim(conn, crow)
             why.append(f"folded from duplicate {r['id']}")
 
         for a in phrases:
@@ -1981,10 +2570,21 @@ def search_terms(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def search_library(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict[str, Any]]:
     """Hits only; see `search_report` for how they were found."""
-    return search_report(conn, q, limit)["hits"]
+    return _search(conn, q, limit)["hits"]
 
 
 def search_report(conn: sqlite3.Connection, q: str, limit: int = 20, toolchain: str = "") -> dict[str, Any]:
+    """`_search`, plus hits among rules of other compilers that were cross-checked on `toolchain`, in `cross_checked`."""
+    out = _search(conn, q, limit, toolchain)
+    held = _cross_held(conn, toolchain) if toolchain else {}
+    if held:
+        _add_cross_checked(out, _search(conn, q, limit, toolchain, only=held)["hits"], held, "hits", "ref_id")
+    return out
+
+
+def _search(
+    conn: sqlite3.Connection, q: str, limit: int = 20, toolchain: str = "", only: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Full-text search: every word first, then the informative words of a natural question, then a plain "nothing"."""
     words = re.findall(r"[A-Za-z0-9_]{2,}", q or "")
     if not words:
@@ -1998,11 +2598,13 @@ def search_report(conn: sqlite3.Connection, q: str, limit: int = 20, toolchain: 
     )
     claims = {r["id"]: r for r in conn.execute("SELECT id, status, kind, fix FROM claims")}
     secs: dict[str, list[str]] = {}
-    if tcid:
+    if tcid and only is None:
         for r in conn.execute("SELECT claim_id, section_slug FROM claim_sections"):
             secs.setdefault(r["claim_id"], []).append(r["section_slug"])
 
     def visible(r: sqlite3.Row) -> bool:
+        if only is not None:
+            return r["kind"] == "claim" and r["ref_id"] in only
         if r["kind"] == "claim":
             c = claims.get(r["ref_id"])
             if c is not None and c["status"] in ("retired", "superseded"):
@@ -2047,7 +2649,7 @@ def search_report(conn: sqlite3.Connection, q: str, limit: int = 20, toolchain: 
         out["note"] = "No entry has every word; these have most of the main words."
         return _note_toolchain(out, toolchain, tcid)
     # Last step: read the question as a symptom ("register swap after inlining") and list claims about it.
-    by_sym = find_fix_report(conn, {"symptoms": [q], "toolchain": toolchain if tcid else "", "limit": min(lim, 5)})
+    by_sym = _rank_claims(conn, {"symptoms": [q], "toolchain": toolchain if tcid else "", "limit": min(lim, 5)}, only)
     if by_sym["results"]:
         out["mode"] = "by symptom"
         out["total"] = by_sym["total"]
@@ -2104,17 +2706,37 @@ def pending_checks(conn: sqlite3.Connection, toolchain: str = "", limit: int = 5
     return out
 
 
+# Events that a withdrawal took back. An applied event is hidden when its record was withdrawn after it, also if the
+# member has posted on that claim and target again since; the withdrawal event names the record (see withdraw_applied).
+# A match event carries no record number, so it is found by its member and exact summary (see record_match). If the same
+# member has a live match record with the same words, the event stays.
+_LIVE_EVENTS = (
+    "NOT (e.type = 'claim.applied' AND EXISTS (SELECT 1 FROM applied_records ar JOIN events w "
+    "ON w.type = 'applied.withdraw' AND w.ref_id = ar.claim_id AND w.id > e.id "
+    "AND substr(w.summary, instr(w.summary, ' result #')) LIKE ' result #' || ar.id || ' for %' "
+    "WHERE ar.claim_id = e.ref_id AND ar.member_id = e.member_id "
+    "AND substr(e.summary, instr(e.summary, ' applied to ')) IN ("
+    + ", ".join(f"' applied to ' || ar.target_ref || ': {v}'" for v in VERDICTS) + "))) "
+    "AND NOT (e.type = 'match.record' AND 1 = (SELECT COALESCE(MIN(mr.withdrawn_at IS NOT NULL), 0) FROM match_records mr "
+    "WHERE mr.target_ref = e.ref_id AND mr.member_id = e.member_id "
+    "AND e.summary = mr.target_ref || ' ' || mr.verdict || ': ' || substr(mr.technique, 1, 120)))"
+)
+
+
 def list_feed_events(conn: sqlite3.Connection, section_slug: str = "", limit: int = 60) -> list[dict[str, Any]]:
-    """Recent library events for Atom feeds (/feed.xml and /section/<slug>/feed.xml)."""
+    """Recent library events for Atom feeds (/feed.xml and /section/<slug>/feed.xml).
+
+    Cross-checks are left out: one run posts hundreds and would push every claim out of the feed."""
     lim = min(100, max(1, int(limit or 60)))
     sec = (section_slug or "").strip().lower()
     if sec:
         rows = conn.execute(
             "SELECT e.*, COALESCE(m.login, 'system') AS author "
             "FROM events e LEFT JOIN members m ON m.id = e.member_id "
-            "WHERE EXISTS (SELECT 1 FROM claim_sections cs WHERE cs.claim_id = e.ref_id AND cs.section_slug = ?) "
+            f"WHERE e.type != 'claim.cross_check' AND {_LIVE_EVENTS} "
+            "AND (EXISTS (SELECT 1 FROM claim_sections cs WHERE cs.claim_id = e.ref_id AND cs.section_slug = ?) "
             "   OR EXISTS (SELECT 1 FROM roadmaps r WHERE r.id = e.ref_id AND LOWER(r.section_slug) = ?) "
-            "   OR LOWER(e.ref_id) = ? "
+            "   OR LOWER(e.ref_id) = ?) "
             "ORDER BY e.id DESC LIMIT ?",
             (sec, sec, sec, lim),
         ).fetchall()
@@ -2122,6 +2744,7 @@ def list_feed_events(conn: sqlite3.Connection, section_slug: str = "", limit: in
         rows = conn.execute(
             "SELECT e.*, COALESCE(m.login, 'system') AS author "
             "FROM events e LEFT JOIN members m ON m.id = e.member_id "
+            f"WHERE e.type != 'claim.cross_check' AND {_LIVE_EVENTS} "
             "ORDER BY e.id DESC LIMIT ?",
             (lim,),
         ).fetchall()
@@ -2259,7 +2882,7 @@ _ID_TOKEN_RE = re.compile(r"\b(?:L\d{1,9}|RM\d{3,9})\b")
 _CLAIM_ID_COLUMNS = (
     ("claim_sections", "claim_id"), ("claim_labels", "claim_id"), ("claim_tags", "claim_id"),
     ("claim_duplicates", "claim_id"), ("claim_duplicates", "canonical_id"), ("revisions", "claim_id"),
-    ("confirmations", "claim_id"), ("challenges", "claim_id"), ("applied_records", "claim_id"),
+    ("confirmations", "claim_id"), ("cross_checks", "claim_id"), ("challenges", "claim_id"), ("applied_records", "claim_id"),
     ("claims", "supersedes"), ("claims", "superseded_by"),
 )
 _ROADMAP_ID_COLUMNS = (("roadmap_targets", "roadmap_id"), ("rubric_reviews", "roadmap_id"))
@@ -2308,9 +2931,13 @@ def renumber_ids(
     _check("claims", cmap, ID_RE)
     _check("roadmaps", rmap, ROADMAP_ID_RE)
 
-    lifted = ("claim_labels", "claim_duplicates", "revisions", "confirmations", "match_records", "rubric_reviews", "events")
-    for t in lifted:
-        conn.execute(f"DROP TRIGGER IF EXISTS {t}_no_update")
+    # Every table whose rows the rename rewrites and that has a guard on updates (the plain append-only ones, and
+    # the two that allow a withdrawal only).
+    lifted = (
+        "claim_labels", "claim_duplicates", "revisions", "confirmations", "cross_checks", "applied_records",
+        "match_records", "rubric_reviews", "events",
+    )
+    lift_update_guards(conn, lifted)
     try:
         tmp = "~"   # no id starts with it, so a half-renamed row can never collide with a real one
         for table, mapping, cols in (("claims", cmap, _CLAIM_ID_COLUMNS), ("roadmaps", rmap, _ROADMAP_ID_COLUMNS)):
@@ -2358,7 +2985,7 @@ def renumber_ids(
             if etype == "challenge.resolve":
                 m = re.match(r"^(Challenge #\d+ on )(L\d{1,9})\b", text)
                 return m.group(1) + cmap.get(m.group(2), m.group(2)) + text[m.end():] if m else text
-            if etype.startswith("claim.") or etype == "roadmap.create":
+            if etype.startswith("claim.") or etype in ("applied.withdraw", "roadmap.create"):
                 return _lead(text)
             return text
 
@@ -2375,6 +3002,8 @@ def renumber_ids(
             _reindex_claim(conn, new)
         for mid in touched_matches:
             m = conn.execute("SELECT * FROM match_records WHERE id = ?", (mid,)).fetchone()
+            if m["withdrawn_at"] is not None:
+                continue      # a withdrawn record is not searchable
             _fts_upsert(
                 conn, "match", f"M{mid}", f"{m['target_ref']} {m['verdict']}",
                 f"{m['section_slug']} {' '.join(json.loads(m['claims'] or '[]'))}", f"{m['technique']}\n{m['note']}",
@@ -2385,9 +3014,7 @@ def renumber_ids(
             rm = conn.execute("SELECT * FROM roadmaps WHERE id = ?", (new,)).fetchone()
             _fts_upsert(conn, "roadmap", new, rm["title"], f"{new} {rm['section_slug']} {rm['status']}", f"{rm['spec_md']}\n{rm['suggested_header']}")
     finally:
-        for line in _triggers_sql().splitlines():
-            if any(f" {t}_no_update " in line for t in lifted):
-                conn.execute(line)
+        restore_update_guards(conn, lifted)
 
     try:
         log = json.loads(get_meta(conn, "sync_renumbered", "[]"))
@@ -2807,6 +3434,8 @@ def complete_playground_job(conn: sqlite3.Connection, job_id: str, result: dict[
         "elapsed_ms": int(result.get("elapsed_ms") or 0),
         "error": str(result.get("error") or "")[:600],
     }
+    if "asm_same" in result:    # an older worker does not measure it
+        clean_res["asm_same"] = bool(result["asm_same"])
     ts = utc_now()
     conn.execute(
         "UPDATE playground_jobs SET status = ?, result_json = ?, updated_at = ? WHERE id = ?",

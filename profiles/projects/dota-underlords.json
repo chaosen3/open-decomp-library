@@ -22,7 +22,7 @@
     {
       "slug": "x64/msvc-19.29",
       "kind": "toolchain",
-      "title": "Win64 x64 MSVC 2019 (cl 19.29.30148 / VS 16.11)",
+      "title": "Win64 x64 MSVC 2019 (cl 19.29 / VS 16.11; 19.29.30148 is the build used for probes, not a claim about a game's own build)",
       "arch": "x64",
       "compiler": "msvc",
       "version": "19.29.30148",

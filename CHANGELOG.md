@@ -2,6 +2,130 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.15] — 2026-12-25
+
+Rules measured on more than one compiler, records that can be taken back, probes for "this changes nothing", and symbol names of Cyberpunk 2077.
+
+### Symbol names: Cyberpunk 2077 and a real MSVC name decoder
+
+Cyberpunk 2077 (2.51, MSVC 2019 x64) joins the symbol atlas, and MSVC names are now parsed properly.
+
+#### Symbol facts
+- **`import-facts --format names-csv`** builds a facts database from a clone of `cp2077-symbols`: 268,973 functions, 137,296 globals, 8,576 types and a source file for 31,945 addresses (825 files). The source files are that project's own reconstruction from the image layout, not debug information, so only what can be a file is kept as a unit: its 964 `_unassigned` namespace groups and the three "files" of more than 2,000 names (`vehicle/BaseObject.cpp`, `ISerializable.cpp`, `red/FixedSizeFunction.cpp`) are not; the names in them stay, without a unit (`max_unit_names`, `unassigned_units` change this). A name that shares its address with others (folded code) keeps the file only if the file is named after its class. Of the class layouts it keeps only the sizes and field offsets the project grades `exact`. The generated definitions, the vendor folders and the string lists are left out. The clone is only read; nothing in it is run. Credit: cp2077-symbols contributors (MIT), https://codeberg.org/bartmoss/cp2077-symbols
+- **`odl/msvcname.py`** decodes MSVC-mangled names in pure Python. It parses the whole symbol (templates, back-references, local scopes, operators, tables, thunks, initializers) and gives `None` when it meets something it does not know. On the 497,707 names of that project that `dbghelp.dll` can read, it prints the same name for 99.97%.
+- The PDB, linker-map, F4, c2 and portboard importers and the twin matcher use it, with the old rules as a fallback. Names from newly built databases keep their template arguments (`Box<int>::get`, not `Box::get`).
+- **`names-csv` takes prepared CSVs from other projects:** optional `class`, `kind`, `size`, `tier`, `toolchain` and `source` columns per name, and a `<csv name>.meta.json` beside the file for the licence, credit and notes. Without `--toolchain` the profile's own is used.
+- **`names-csv` never guesses where names come from**, whatever the profile. Source, licence and credit are read from the clone itself (its address, the game version in its layouts, and a `LICENSE` that is the MIT text and nothing more), or must be stated in the side file or with `--source`, `--licence` and `--credit`; otherwise the import stops and says which one is missing. The full text of the licence is stored in the database as `licence_text`. A CSV given alone is taken alone: nothing is read from a checkout it happens to lie in.
+- **`names-csv` refuses what it would otherwise publish or lose without a word:** an unknown or repeated column (one whose name starts with `x_` is ignored), an unknown key in the side file, a `source_repo` that holds a user name or token or is not a plain address, a drive path or home folder in any of the texts, a layout type of an unknown kind, and an `--out` that is one of the input files or a file inside the clone. The database that was there stays. Rows with a bad cell and duplicate rows are left out and counted.
+
+#### Twins and address lookups
+- **Twins:** a symbol has the same key whether a database stores it mangled or decoded (checked on 556,769 names). Members of an unnamed namespace are named by the scope around it: 2,502 get a key for the first time and 1,577 a corrected one.
+- **Twins:** a class's own `operator new` / `operator delete` (and the array forms) keep their class in the twin key, and `operator<<`, `operator->` and the other operators are read whole, also inside template arguments; before, unrelated classes shared the keys `new`, `delete` and `operator<`. 1,324 operators of a class in the seven local databases have a key for the first time, and 177 have a corrected one.
+- **Twins:** names with function types in their template arguments get the key of the method instead of the class alone (`red::Map<...>::Remove` was `red::map`), and keys that had taken a template argument for a scope are corrected; with similar cases 1,864 keys.
+- **Twins:** some names no longer have a key, because they mean nothing in another program or cannot be compared safely: dynamic initializers and atexit destructors (35,726 in the seven local databases), deleting destructors (21,013), stored names that an older importer damaged (12,613), names that involve a type local to a function (576), compiler labels such as `$E12` (434), lambdas and unnamed types (137), conversion operators and free operators other than new and delete (55), and other compiler-made or unreadable names (257).
+- **Twins:** a lambda, a local class or an unnamed type has no key, in full declarations (`void __cdecl <lambda_1>::operator()(int)`), in GCC/Clang text (`go()::{lambda()#1}::operator()() const`, older GCC's `__lambda0`) and as IDA writes it (`_lambda_1_`). Names cut off inside their parameter list, declarations of functions that return a function or member pointer, declarations that begin with `decltype(...)` or an attribute, what GCC makes for a name (`vtable for Crow`, `guard variable for x`), and raw `_Z` names whose template arguments cannot be skipped safely (vector types among them) have none either.
+- **Twins:** against v0.5.13 78,256 of 701,176 keys change on the seven local databases, 56,739 of them initializers, atexit destructors and deleting destructors. Twin pairs go from 2,095 to 2,016: 10 gained and 89 lost, 77 of the lost ones involving a damaged stored name.
+- **Decoder:** symbols and decoded text are limited to 16,384 characters and the total work per symbol is bounded; repeated constructor and destructor codes in an Itanium name no longer grow. A twin query may have at most 8,192 characters; a longer one is refused.
+- **Address lookups** without `project` say when other projects match too (`other_projects`, `note`), whether the address starts a function there or lies inside one. `brief`, `brief_many` (`note` only), the `/facts` page and the `/fn` page show it as well. The function chosen as the answer is unchanged.
+- **Address lookups** and `brief` give the number of names at a folded address (`names_at_address`) and up to ten of the others (`other_names`). For an address inside a function, `brief` names that function (`inside`) and the `/fn` page links to it. Long names in these notes are cut.
+- The size of a type is escaped on the `/facts` page like its other fields.
+- An address that is data and not a function (a class's vftable, say) is named: `facts_function` and `brief` still answer 404 for it, but say which global it is.
+
+#### Profiles
+- **Cyberpunk 2077** (`cyberpunk2077`), with sections for REDengine 4 and the larger libraries linked into the game. The game's compiler flags are not established, so the profile lists none.
+- **Skyrim Special Edition** (`skyrim-se`, 1.7.104), for `Mudcrab-Team/skyrim_decomp`. That project reproduces its matches with cl 19.16.27054 and, for some units, 19.00.23918; it infers the game's compiler and does not claim the flags, so the profile lists none.
+
+### Cross-checks
+
+Cross-checks: how a rule behaves on compilers other than its own.
+
+#### Server
+- **New append-only table `cross_checks`.** One row says how a claim's probe behaved on another compiler: `holds` (every expectation passes), `differs_otherwise` (the code still differs, but not as the probe expects), `no_difference`, or `compile_error`. It also keeps the claim revision, the compiler version, instruction and check counts, and who posted it. The newest row per claim and compiler is shown and the older ones are kept. A result from an older revision of the claim is marked `stale`. An existing database gets the table when it is opened.
+- A cross-check never changes a claim's status, confidence, or confirmation counts, and is left out of the Atom feeds.
+- **`post_cross_check`** (HTTP API) takes a checker key or an admin, like `post_check`. It refuses the claim's own compiler, also under another name, and a result older than the one shown.
+- **One compiler has one stored name.** `x64/msvc-2019`, `x64/msvc-14.29`, `x64/vs2019`, and `x64/msvc-19.29.30159` are all recorded as `x64/msvc-19.29`, and the other names that `odl toolchains` gives a compiler (`arm64/gcc`, `ppc/mwcc`) and usual spellings such as `n64/ido-5.3`, `gc/mwcc-2.4.7`, and `wii/mwcc-1.7` as its id. A question under any of these names finds the results, and so does free text such as `VC++ 2019 x64` or `mwcc wii`. `gcc-12` and `gcc-13` are kept apart.
+- **For Visual C++ and the Xbox 360 compiler the reported `compiler_version` decides the name.** A result posted as `x64/msvc-2022` from cl 19.44 is stored as `x64/msvc-19.44`, and one posted as `ppc/msvc-x360` from 14.00.2110 as `ppc/msvc-x360-14.00`. Visual C++ 2003, 2005, 2008, and 2010 are split into SP1 and the original release by the build number. A name that contradicts the version is refused with the name to use. A name that covers several versions (`x64/msvc-2022`) is refused when the version is not one that cl prints.
+- **`list_cross_checks`** (HTTP API and MCP) lists results for a claim or for a compiler, with an outcome filter and paging. `get_claim` has a short `cross_checks` list.
+- **`find_fix`, `search_library`, and `brief`** also return rules of other compilers that hold on the asked one, in a separate field: `cross_checked` (`cross_checked_claims` in `brief`). Each names the compiler it was written for, the compiler it was run on, and the date. The existing results, their order, and their fields are the same as before, and the field is absent when there is nothing to put in it.
+- The claim page has an "Other compilers" block. A toolchain's catalog page says how many rules of other toolchains hold there and links to the new `/cross-checks` page.
+
+#### CLI
+- **`odl cross-check --from <toolchain> --to <toolchain>`** runs the probes of one compiler on another local compiler. Claims come from `--url` or from an export file (`--claims`). Results are printed, written to `--out`, and posted only with `--submit`. Rules already recorded at their current revision are skipped unless `--force`, so a stopped run can be started again.
+- `--from-file` posts results measured earlier. Every row is checked before the first one is posted, except for what only the server knows (the claim and its revision). The format (`odl.cross_checks.v1`) is described at the top of `odl/crosscheck.py`.
+- The runner also checks the `a_insns_lt_b`, `b_insns_lt_a`, and `a_insns_gt_b` expectations, which `odl probe verify` and the machine checks do not evaluate. It does not count two listings that differ only in label numbers as different code, but a branch to another place or other padding is a difference. It uses the rule of `asm_same`: a changed switch table, catch block, catch type or exception filter is a difference too. A pair that looks the same but cannot be compared in full gets no result, with the reason.
+- `odl diff --query` prints the cross-checked rules under the normal results.
+
+#### Known limits
+- Cross-checks are not part of `/export/bundle.json`, so `odl sync` mirrors do not get them. A mirror counts the revisions of a claim itself, so a results file posted to a mirror needs `probe_sha256` (files that `odl cross-check` writes have it): a `revision` alone may name another probe there.
+- `brief_many` does not list cross-checked rules.
+- An id without a version, such as `x64/gcc`, keeps one shown result per rule whatever version was run, so put the version in the id (`x64/gcc-13`) when you post results of more than one version.
+- Builds of one Visual C++ version (19.29.30133 and 19.29.30159) share an entry; `compiler_version` says which build was run.
+- Service packs of Visual C++ 6.0 are told apart only when the id names them, because 5 and 6 report the same version.
+- For compilers other than Visual C++ and the Xbox 360 one, the reported version is not compared with the id, and ids of different precision (`x64/gcc-12` and `x64/gcc-12.3.0`) are separate entries, so use one of them throughout.
+
+#### Tests
+- `tests/test_cross_checks.py`: invented claims, a stand-in compiler, and a server on 127.0.0.1.
+
+### Withdrawing a record
+
+A member can take back a result or match record posted by mistake.
+
+#### Store & API
+- **`withdraw_applied`** (by claim `id` and `target`, or by `record_id`) and **`withdraw_match`** (by `record_id`) withdraw a record. The member who posted it may do this, and an admin may do it for anyone. A second withdrawal is refused, and so is a `record_id` given with a claim `id` or `target` that does not fit it. Each one writes an event and an audit line, and takes an optional short `reason`.
+- A withdrawn record stays in the database but no longer counts: result counts and ranking, `brief`, search, the Atom feeds, and `distill-board` skip it.
+- Posting `applied` again for the same claim and target brings the result back; the feeds list the new post, and the withdrawn one stays hidden. A withdrawn match record is final; post a new one instead.
+- When the last live match record of a roadmap target is withdrawn, the target returns to the state it had before the record marked it. A target that a sync or the roadmap itself marked as matched stays matched. So does one marked by a record from before this release, because the earlier state was not stored; the reply lists it under `roadmaps_left_matched`.
+- **`my_records`** (API and MCP, needs a key) lists the caller's own applied and match records, with withdrawn ones marked. `applied` now returns its `record_id`.
+- `get_roadmap` marks a target with `from_record` when only a match record marked it as matched, not a sync or the roadmap itself.
+- A `limit` or `min_projects` that is not a number now gets a 400 answer. Before, the API dropped the connection.
+- The Atom feeds leave out control characters that XML does not allow, so one in a member's text no longer breaks the feed.
+- Text with half of a surrogate pair (`"\ud800"` in JSON) in a checked text field (a reason, note, title, technique, probe source and so on) now gets a 400 answer that names the field. Before, it was a 500.
+- `sync_roadmap` without a `roadmap_id` answers with the active roadmaps and their counts, no longer with every target of each. With a `roadmap_id` the answer still has that roadmap's targets.
+- The two withdraw tools are write tools, so they are in the HTTP API (and named in its OpenAPI text) but not in the read-only MCP server.
+
+#### Database
+- `applied_records` and `match_records` gain `withdrawn_at`, `withdrawn_by`, and `withdraw_reason`; `roadmap_targets` gains `pre_match_state`. Existing databases are upgraded when opened, and two processes may open an old one at the same moment.
+- Use one version of `odl` per database file. A command of v0.5.14 or older run on an upgraded file puts its old guard on `match_records` back; `withdraw_match` and the next start of this version remove it.
+- Going back to v0.5.14 on an upgraded file works, with two limits: withdrawn records count again there, and posting `applied` again for a withdrawn record fails with a 500. Both end when this version opens the file again; the withdrawals are kept. Do not run `odl sync` of an older version on an upgraded file: where it has to rename ids it stops with an error, or leaves cross-checks under the old ids.
+- An `odl sync` that renames ids carries cross-checks and withdrawn records along; a withdrawn record stays withdrawn and out of the search index.
+- The guard on `match_records` now allows one change: a live record becoming withdrawn, with every other column the same. `applied_records` had no update guard and now has one: the claim, member, target, project, kit version, and creation time of a record are fixed, and a withdrawal cannot change anything else. The guard cannot tell a new post from a direct SQL update of the columns a new post replaces.
+- `store.lift_update_guards` and `store.restore_update_guards` drop and recreate the update guards of the named tables inside one transaction, for maintenance code that must rewrite guarded rows.
+
+#### CLI & Web
+- `odl my-records`, `odl withdraw-applied`, and `odl withdraw-match`.
+- `odl sync-roadmaps` now also sends the targets that only a match record marked as matched and the source confirms, so withdrawing the record later does not reopen them. The report lists them under `to_confirm`, next to the changes under `to_update`. A run that has neither sends no write.
+- With `--url`, `odl sync-roadmaps` sends one list for all roadmaps instead of one request per roadmap, and waits when the server's rate limit is reached. If it still has to stop, the message says to run it again, which sends only the rest. With `--db` it upgrades an older database before it writes; `--dry-run` still writes nothing.
+- The claim page has a "Withdraw your record" form, shown only to a member with live records on that claim. Admins see everyone's.
+
+#### Tests
+- `tests/test_withdraw.py`: permissions, guards, lifting and restoring them, upgrade of a v0.5.13 database, every reader, roadmap states, HTTP, MCP, CLI, and the web form.
+
+### Null results
+
+`odl prove` can record that a change has no effect.
+
+#### CLI
+- **`odl prove --no-effect`** writes a null-result probe (`"asm_differs": false, "asm_same": true`, tagged `null-result`) when Side A and Side B compile to the same instructions. Label numbers and the names of locals are ignored, as in `odl probe verify` (but where a listing gives two locals one name, the two sides are not shown to be the same, and the probe is refused). Until now such a probe had to be written by hand.
+- It refuses, with exit code 1, when the code differs or cannot be compared in full, when a side does not compile or gives no listing, and when a listing was cut short.
+- With `--remote` it needs a farm worker that has the stricter check below. It refuses the result of an older one.
+- The contents of data with a name of its own, such as a `static const` table, are not compared. The report and the document's summary, which is also in the posted text, say so.
+- No symptoms, patterns or compiler passes are detected for a null result, because they describe a difference. `--add-tags` still adds the ones you name. The report states the instruction count and prints no diff table.
+- `--submit` posts it like any other probe, and the farm checks it the same way.
+- Without the flag, only the refusal of identical code changes. It now mentions `--no-effect` or, when the instructions read the same but the code is not shown to be the same, lists what can differ.
+
+#### Checker
+- **`asm_same` is stricter.** Stack offsets, jump targets, jump tables, padding inside the function and the case of names now count. Before, two functions that differed only in one of these passed as the same code, because the listing parsers leave them out of the instructions.
+- **`asm_same` covers all of a function.** Catch blocks, exception filters, `__finally` blocks and cleanups, which x64 compilers list as separate functions, now count, and so do the exception tables (try blocks, catch types, filters), a GCC `.cold` part, and constants the compiler names itself. When the compiler's output does not show such a part, as with the jump tables of the Xbox 360 compilers at `/O1`, `asm_same` fails.
+- String literals are compared to the letter. Before, two that differed only in spaces, such as `"%d,%d"` and `"%d, %d"`, passed as the same code when the compiler did not put a hash of the text in the name (MSVC at `/Od` and `/Ox`).
+- For compilers read through a disassembler (CodeWarrior and others), a function with a jump table, an unnamed constant or exception tables is compared together with all data of its object file, so a change elsewhere in the file can make `asm_same` fail.
+- On MSVC, renaming a local no longer counts as a difference for `asm_same`, and neither do the numbers the compiler gives to strings and to anonymous namespaces. The name of a lambda still does, because it depends on the file name.
+- `odl.probe.same_code(a_asm, b_asm)` is the same comparison for other modules. Its docstring lists what is and is not compared.
+- The compile result of `POST /api/v1/playground_compile` jobs has a new field `asm_same`. The instructions shown and `asm_differs` are unchanged.
+
+#### Tests
+- `tests/test_matching.py`: the `asm_same` comparison for the MSVC, GNU, CodeWarrior and objdump parsers, with handlers, exception tables, throw tables, jump tables and string literals.
+- `tests/test_prove.py`: null results through a stand-in compiler, from `odl prove --no-effect` to `verify_probe` and a live local server, plus every refusal.
+
 ## [0.5.14] — 2026-12-25
 
 A mirror made by `odl sync` carries the upstream library's ids, and the web pages count the whole library.

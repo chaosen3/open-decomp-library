@@ -1,0 +1,132 @@
+{
+  "id": "cyberpunk2077",
+  "title": "Cyberpunk 2077 (PC 2.51 Win64) Shelf",
+  "subtitle": "The Open Decompilation Library — MSVC 2019 (cl 19.29 x64, toolset 14.29; exact build number not established) · REDengine 4",
+  "mode": "project",
+  "public_read": true,
+  "default_isa": "x64-msvc",
+  "isa_packs": [
+    "x64-msvc"
+  ],
+  "inherits_sections": [
+    "x64/msvc",
+    "x64/msvc-19.29",
+    "x64/msvc-17.00"
+  ],
+  "oracles": [
+    "byte-match",
+    "asm-contrast"
+  ],
+  "upstream_repo": "https://codeberg.org/bartmoss/cp2077-symbols",
+  "sections": [
+    {
+      "slug": "x64/msvc-19.29",
+      "kind": "toolchain",
+      "title": "Win64 x64 MSVC 2019 (cl 19.29 / VS 16.11; 19.29.30148 is the build used for probes, not a claim about a game's own build)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.29.30148",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc"
+    },
+    {
+      "slug": "mw/redengine4",
+      "kind": "middleware",
+      "title": "REDengine 4 (red:: · rtti:: · ent:: · world:: · ink::)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/physx-3.4",
+      "kind": "middleware",
+      "title": "NVIDIA PhysX 3.4.2",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "3.4.2",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/wwise",
+      "kind": "middleware",
+      "title": "Audiokinetic Wwise Sound Engine",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "2023.1",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/harfbuzz",
+      "kind": "middleware",
+      "title": "HarfBuzz 2.6.4 (Text Shaping)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "2.6.4",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/icu",
+      "kind": "middleware",
+      "title": "ICU 65 (Unicode)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "65",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/freetype",
+      "kind": "middleware",
+      "title": "FreeType 2.10.0 (Font Rasterizer)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "2.10.0",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "mw/recast",
+      "kind": "middleware",
+      "title": "Recast & Detour (Navigation Meshes; version not identified)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "isa_pack": "x64-msvc"
+    },
+    {
+      "slug": "proj/cyberpunk2077",
+      "kind": "project",
+      "title": "Cyberpunk 2077 (PC 2.51 Win64)",
+      "arch": "x64",
+      "compiler": "msvc",
+      "version": "19.29",
+      "isa_pack": "x64-msvc",
+      "parent_slug": "x64/msvc-19.29"
+    }
+  ],
+  "flag_variants": {},
+  "policy": {
+    "forbidden_note": "Never post retail binary bytes, disassembly listings, copyrighted game source, or API keys. Share clean-room synthetic MSVC 19.29 x64 probes and compiler-quirk findings only."
+  },
+  "rubric": {
+    "version": "cyberpunk2077-v1",
+    "summary": "Clean-room C++ matching standards for Cyberpunk 2077 (Win64, MSVC 19.29).",
+    "checks": [
+      {
+        "id": "CP-1",
+        "severity": "blocker",
+        "title": "Clean-room probes only",
+        "rule": "Zero retail binary bytes, disassembly listings, or proprietary game code in shared claims or probes."
+      },
+      {
+        "id": "CP-2",
+        "severity": "blocker",
+        "title": "No fake matches or codegen steering",
+        "rule": "Refuse inline asm, naked functions, #pragma optimize, barrier intrinsics, filler byte arrays, stand-in classes, or raw decompiler identifiers; descriptive inferred names must carry provenance comments."
+      },
+      {
+        "id": "CP-3",
+        "severity": "warning",
+        "title": "State the flags you measured with",
+        "rule": "The game's compiler flags are not established. Name the exact cl build and flags of every probe, and do not present them as the game's."
+      }
+    ]
+  }
+}

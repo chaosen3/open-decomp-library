@@ -22,7 +22,7 @@ See [RULES.md](RULES.md) for the full epistemic guidelines.
    - `source_a` and `source_b` (or `flags` and `flags_b`) must measurably differ in the compiled assembly for `symbol`.
    - `symptoms` and `patterns` must exist in the target ISA pack (`profiles/isa/<isa>.json`).
    - `expect` asserts `asm_differs: true` plus tight `a_contains` / `a_absent` / `b_contains` / `b_absent` regexes.
-   - To prove that an edit changes *nothing*, use `"asm_differs": false, "asm_same": true` and tag the probe `null-result`. Both sides must then compile to the same instructions.
+   - To prove that an edit changes *nothing*, use `"asm_differs": false, "asm_same": true` and tag the probe `null-result`. Both sides must then compile to the same code: instructions, stack offsets, jump targets and tables, catch blocks, exception filters and exception tables. A part the compiler's output does not show counts as not the same. The contents of data with a name of its own, such as a `static const` table, are not compared, so do not claim anything about them. `odl prove --no-effect` writes such a probe for you.
    - Put the explanation in `body` (or `notes`). State only what the probe measures, and say so when an effect needs a large function.
 3. Validate and verify locally:
 

@@ -887,6 +887,7 @@ footer.pip-status {
 .notice {
   padding: 0.65rem 0.95rem; margin-bottom: 1rem; font-size: 0.82rem;
   border: 1px solid var(--line-strong); border-left: 4px solid var(--accent); background: var(--panel);
+  overflow-wrap: anywhere;
 }
 .notice.ok { border-left-color: var(--good); background: color-mix(in oklab, var(--good) var(--tint), var(--panel)); }
 .notice.warn { border-left-color: var(--warn); background: color-mix(in oklab, var(--warn) var(--tint), var(--panel)); }

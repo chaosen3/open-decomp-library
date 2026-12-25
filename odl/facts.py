@@ -16,7 +16,7 @@ import re
 import sqlite3
 from typing import Any
 
-from . import store
+from . import msvcname, store
 
 NOT_LOADED = "Symbol facts database is not loaded yet."
 
@@ -121,6 +121,8 @@ _PROJECT_TITLES = {
     "sotn-ps1": "Castlevania: SOTN (PS1)",
     "pokeheartgold": "Pokemon HeartGold (NDS)",
     "pokemon-y-3ds": "Pokemon Y (3DS CRO0)",
+    "cyberpunk2077": "Cyberpunk 2077",
+    "skyrim-se": "Skyrim Special Edition",
 }
 
 
@@ -362,8 +364,54 @@ def _containing_function(conn: sqlite3.Connection, addr: str) -> dict[str, Any] 
         except ValueError:
             continue
         if start < a < start + sz:
-            return {"target": r["target_ref"], "address": r["address"], "name": r["name"], "size": sz, "offset": f"+0x{a - start:x}"}
+            count, _ = _names_at(conn, r["target_ref"], r["name"], 0)
+            return {"target": r["target_ref"], "address": r["address"], "name": r["name"], "size": sz,
+                    "offset": f"+0x{a - start:x}", "names_at_address": count}
     return None
+
+
+OTHER_NAMES_SHOWN = 10
+
+
+def _names_at(conn: sqlite3.Connection, tref: str, name: str, shown: int = OTHER_NAMES_SHOWN) -> tuple[int, list[str]]:
+    """How many different names the function at `tref` has, and some of those that are not `name`. The linker folds
+    functions with identical code, so one address can carry thousands of unrelated names."""
+    where = "FROM facts_functions WHERE (target_ref = ? OR address = ?)"
+    count = conn.execute(f"SELECT COUNT(DISTINCT name) {where}", (tref, tref)).fetchone()[0]
+    if count < 2 or not shown:
+        return count, []
+    rows = conn.execute(
+        f"SELECT name {where} AND name <> ? GROUP BY name ORDER BY MIN(id) LIMIT ?", (tref, tref, name, shown)).fetchall()
+    return count, [r[0] for r in rows]
+
+
+def _match_in_project(d: dict[str, Any], tref: str) -> dict[str, Any] | None:
+    """What one database has at `tref`, in short: a function that starts there, or one that contains it."""
+    conn = open_readonly(d["path"])
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT target_ref, address, name, size FROM facts_functions WHERE target_ref = ? OR address = ? LIMIT 1", (tref, tref)
+        ).fetchone()
+        if row:
+            hit = {"target": row["target_ref"], "address": row["address"], "name": row["name"], "size": row["size"],
+                   "names_at_address": _names_at(conn, tref, row["name"], 0)[0]}
+        else:
+            hit = _containing_function(conn, tref)
+    finally:
+        conn.close()
+    if hit is None:
+        return None
+    return {"project": d["project"], "match": "exact" if row else "inside", **hit}
+
+
+def other_projects_note(tref: str, primary: str, others: list[dict[str, Any]]) -> str:
+    """One sentence for a reply that had to choose between projects."""
+    shown = ", ".join(
+        f"{o['project']} ({o['name'][:120]}" + (f", {o['offset']} inside it)" if o["match"] == "inside" else ")") for o in others[:5])
+    more = f" and {len(others) - 5} more" if len(others) > 5 else ""
+    return f"{tref} also matches in {shown}{more}; this answer is from {primary}. Pass project to choose."
 
 
 def _lookup_function_single(db_path: str, proj: str, tref: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -394,10 +442,13 @@ def _lookup_function_single(db_path: str, proj: str, tref: str) -> tuple[dict[st
                 cls = dict(crow)
                 cls["bases"] = json.loads(cls["bases"] or "[]")
                 cls["fields"] = json.loads(cls["fields"] or "[]")
+        names_at_address, other_names = _names_at(conn, tref, fn["name"])
         return {
             "target": tref,
             "project": proj,
             "function": fn,
+            "names_at_address": names_at_address,
+            "other_names": other_names,
             "unit": unit,
             "type": cls,
             "provenance": {
@@ -415,25 +466,57 @@ def _lookup_function_single(db_path: str, proj: str, tref: str) -> tuple[dict[st
 
 
 def lookup_function(path: str | pathlib.Path, target: str, *, project: str = "") -> dict[str, Any]:
+    """The function that starts at `target`, from the first project that has one.
+
+    Games share address ranges, so without `project` the other projects that match are listed in `other_projects`
+    (`match` is `exact` or `inside`) and `note` says so. The 404 for an address inside a function does the same.
+    """
     dbs = _select_dbs(path, project)
     if not dbs:
         raise store.StoreError(404, NOT_LOADED)
     tref = store.norm_target(target)
-    first_inside: tuple[str, dict[str, Any]] | None = None
+    found: dict[str, Any] | None = None
+    chosen: dict[str, Any] | None = None
+    first_inside: tuple[dict[str, Any], dict[str, Any]] | None = None
     for d in dbs:
         res, inside = _lookup_function_single(d["path"], d["project"], tref)
         if res is not None:
-            return res
+            found, chosen = res, d
+            break
         if inside and first_inside is None:
-            first_inside = (d["project"], inside)
+            first_inside = (d, inside)
+    if chosen is None and first_inside:
+        chosen = first_inside[0]
+    others: list[dict[str, Any]] = []
+    if chosen is not None and not (project or "").strip():
+        hits = (_match_in_project(d, tref) for d in dbs if d is not chosen)
+        others = sorted((h for h in hits if h), key=lambda h: h["match"] != "exact")
+    extra = {"other_projects": others, "note": other_projects_note(tref, chosen["project"], others)} if others else {}
+    if found is not None:
+        return {**found, **extra}
     if first_inside:
-        proj, inside = first_inside
-        inside_out = {**inside, "project": proj}
+        d, inside = first_inside
+        inside_out = {**inside, "project": d["project"]}
         raise store.StoreError(
             404,
-            f"no function starts at {tref}; it is inside {inside['name']} ({inside['address']}, {inside['offset']}, {inside['size']} bytes)",
-            {"inside": inside_out},
+            f"no function starts at {tref}; it is inside {inside['name'][:120]} ({inside['address']}, {inside['offset']}, {inside['size']} bytes)"
+            + (f". {extra['note']}" if extra else ""),
+            {"inside": inside_out, **extra},
         )
+    for d in dbs:      # data has no function facts, but its name says what the address is (a class's vftable, say)
+        conn = open_readonly(d["path"])
+        if conn is None:
+            continue
+        try:
+            g = conn.execute("SELECT name, tier, source FROM facts_globals WHERE target_ref = ? ORDER BY id LIMIT 1", (tref,)).fetchone()
+        finally:
+            conn.close()
+        if g:
+            shown = msvcname.decode(g[0]).name if g[0].startswith("?") else g[0]
+            raise store.StoreError(
+                404, f"no function starts at {tref}; it is data: {shown[:200]} ({d['project']})",
+                {"global": {"address": tref, "name": shown, "symbol": g[0], "tier": g[1], "source": g[2], "project": d["project"]}},
+            )
     raise store.StoreError(404, f"no symbol facts found for {tref}")
 
 
@@ -990,32 +1073,82 @@ TWIN_PRESETS: tuple[dict[str, str], ...] = (
     {"label": "Switch nn::os", "query": "nn::os", "family": "Nintendo Switch SDK"},
 )
 
-_CALL_CONV_RE = re.compile(
-    r"\b(?:public|private|protected)\s*:|\b(?:virtual|static|inline|explicit|friend|__thiscall|__cdecl|__stdcall|__fastcall|__vectorcall|__ptr64|__unaligned)\b",
-    re.I,
-)
-_QUAL_IDENT_RE = re.compile(
-    r"([A-Za-z_~][A-Za-z0-9_~]*(?:::[A-Za-z_~][A-Za-z0-9_~]*|::operator\s*(?:\(\)|\[\]|new\[\]|delete\[\]|[+\-*/%=!<>&|^~]+))+|[A-Za-z_~][A-Za-z0-9_~]*)$"
-)
 _TIER_RANK = {"high": 0, "medium": 1, "low": 2}
+
+MAX_TWIN_NAME = 16384       # a longer name has no twin key
+MAX_TWIN_QUERY = 8192       # a longer twin query is refused (the longest real name seen has 4,539 characters)
+
+# What can follow the word `operator`, longest first: `<<=` must not be read as `<` and the start of a template.
+_OPERATOR_TOKENS = tuple(sorted(
+    "->* <=> <<= >>= () [] -> << >> <= >= == != && || ++ -- += -= *= /= %= &= |= ^= "
+    "+ - * / % < > = ! & | ^ ~ ,".split(), key=len, reverse=True))
+_OPERATOR_WORD = r"(?<![\w$])operator(?![\w$])\s*"
+_OPERATOR_RE = re.compile(_OPERATOR_WORD)
+_TEMPLATE_STOP_RE = re.compile(r"[<>(]|" + _OPERATOR_WORD)
+_ALLOCATION_OPERATORS = ("new", "delete", "new[]", "delete[]")
+_MAX_TEMPLATE_TRIES = 8
+
+
+def _split_templates(s: str, *, name_only: bool = False) -> tuple[str, int] | None:
+    """`s` without its `<...>` lists, and how much of `s` was read. None when the brackets do not pair up.
+
+    With `name_only`, reading stops at the parameter list. A `<` or `>` that belongs to an operator's name is not a
+    bracket. `f<&C::operator->` and `f<&C::operator-> >` are both valid, so the longest operator is tried first and a
+    shorter one only if the brackets do not pair up.
+    """
+    out: list[str] = []
+    depth = i = 0
+    retry: list[tuple[int, int, int, str]] = []
+    tries = 0
+    while True:
+        end = len(s)
+        paired = True
+        while True:
+            m = _TEMPLATE_STOP_RE.search(s, i)
+            if depth == 0:
+                out.append(s[i:m.start() if m else end])
+            if m is None:
+                break
+            i = m.end()
+            ch = m.group()
+            if ch == "<":
+                depth += 1
+            elif ch == ">":
+                if depth == 0:
+                    paired = False
+                    break
+                depth -= 1
+            elif ch == "(":
+                if depth == 0:
+                    if name_only:
+                        end = m.start()
+                        break
+                    out.append(ch)
+            else:
+                tokens = [t for t in _OPERATOR_TOKENS if s.startswith(t, i)]
+                if depth == 0:
+                    out.append("operator" if tokens else "operator ")
+                if tokens:
+                    if "<" in tokens[0] or ">" in tokens[0]:
+                        retry += [(i + len(t), depth, len(out), t) for t in reversed(tokens[1:])]
+                    if depth == 0:
+                        out.append(tokens[0])
+                    i += len(tokens[0])
+        if paired and depth == 0:
+            return "".join(out), end
+        tries += 1
+        if not retry or tries > _MAX_TEMPLATE_TRIES:
+            return None
+        i, depth, kept, token = retry.pop()
+        del out[kept:]
+        if depth == 0:
+            out.append(token)
 
 
 def _strip_balanced_templates(s: str) -> str:
-    """Remove <...> template parameter lists while leaving operator</operator> intact."""
-    out: list[str] = []
-    depth = 0
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "<" and not s[max(0, i - 8):i].endswith("operator"):
-            depth += 1
-        elif ch == ">" and depth > 0:
-            depth -= 1
-        elif depth == 0:
-            out.append(ch)
-        i += 1
-    return "".join(out)
+    """Remove `<...>` template argument lists but keep operator names whole. '' when the brackets do not pair up."""
+    found = _split_templates(s)
+    return found[0] if found else ""
 
 
 _MSVC_SPECIAL_OPS = {
@@ -1026,8 +1159,6 @@ _MSVC_SPECIAL_OPS = {
     "?9": "operator!=",
     "?A": "operator[]",
     "?R": "operator()",
-    "?_U": "operator new[]",
-    "?_V": "operator delete[]",
 }
 
 
@@ -1035,44 +1166,36 @@ def _decode_msvc_mangled(s: str) -> str:
     """Decode common MSVC decorated function names (`?Method@Class@Ns@@...`) into `Ns::Class::Method`."""
     if not s.startswith("?"):
         return s
-    # Ignore pure vftable / RTTI metadata entries (??_7, ??_R, ??_C, ??_G, ??_E)
-    if re.match(r"^\?\?_[0-9A-Za-z]", s):
+    decoded = msvcname.decode(s)
+    if decoded is not None:
+        return decoded.name
+    # Beyond the decoder (cut short, or a form it does not support). Splitting at `@` is only right for a name without
+    # templates, nested symbols and back-references.
+    body, end_of_name, _ = s[1:].partition("@@")
+    head = body[1:] if body.startswith("?") else body
+    if not end_of_name or not head or "?" in head or body.startswith("?_") or any(p[:1].isdigit() for p in body.split("@")):
         return ""
-    body = s[1:].split("@@", 1)[0]
-    if not body:
-        return ""
+    if body.startswith("?") and body[2:3].isdigit():
+        return ""               # the class after the operator's code is a back-reference
     if body.startswith(("?0", "?1")):
         kind = body[:2]
         rest_parts = [p for p in body[2:].split("@") if p]
         if not rest_parts:
             return ""
-        scope = [p[2:] if p.startswith("?$") else p for p in reversed(rest_parts) if p and (not p.startswith("?") or p.startswith("?$"))]
-        if not scope:
-            return ""
+        scope = rest_parts[::-1]
         leaf = scope[-1] if kind == "?0" else ("~" + scope[-1])
         return "::".join([*scope, leaf])
     parts = [p for p in body.split("@") if p]
     if not parts:
         return ""
-    head = parts[0]
-    clean_scope: list[str] = []
-    for p in reversed(parts[1:]):
-        if p.startswith("?$"):
-            clean_scope.append(p[2:])
-        elif p and not p.startswith("?"):
-            clean_scope.append(p)
-    scope = clean_scope
-    if head in _MSVC_SPECIAL_OPS:
-        leaf = _MSVC_SPECIAL_OPS[head]
-    elif head.startswith("?$"):
-        leaf = head[2:]
-    elif head.startswith("?"):
-        return ""
-    else:
-        leaf = head
-    if not leaf:
-        return ""
-    return "::".join([*scope, leaf]) if scope else leaf
+    leaf = parts[0]
+    if leaf.startswith("?"):
+        # `?4Crow`: the operator's code is followed directly by the class
+        op = _MSVC_SPECIAL_OPS.get(leaf[:2])
+        if op is None or not leaf[2:]:
+            return ""
+        return "::".join([*reversed(parts[1:]), leaf[2:], op])
+    return "::".join([*reversed(parts[1:]), leaf])
 
 
 _MWCC_SPECIAL_OPS = {
@@ -1090,6 +1213,13 @@ _MWCC_SPECIAL_OPS = {
     "__vc": "operator[]",
     "__cl": "operator()",
 }
+
+
+# A length in a mangled name. More digits than this could not be a length that fits, and `int` refuses very long ones.
+_LENGTH_RE = re.compile(r"([0-9]{1,6})")
+# What may stand between the names of Itanium template arguments without an `E` of its own. Not `Dt`, which has one, and
+# not `Dv`, whose number is the size of a vector and not the length of a name.
+_PLAIN_ARGUMENT_RE = re.compile(r"[a-zIEKPRVO_]|S(?:[a-z_]|[01]_)|T(?:_|[01]_)|D[acdefhinopsux]")
 
 
 def decode_mwcc_mangled(s: str) -> tuple[str, str]:
@@ -1128,11 +1258,11 @@ def decode_mwcc_mangled(s: str) -> tuple[str, str]:
     # Qualified class scope: Q<count><len><part>... or <len><Class>
     scope: list[str] = []
     pos = 0
-    if rest.startswith("Q") and len(rest) >= 3 and rest[1].isdigit():
+    if rest.startswith("Q") and len(rest) >= 3 and "0" <= rest[1] <= "9":
         cnt = int(rest[1])
         pos = 2
         for _ in range(cnt):
-            m = re.match(r"(\d+)", rest[pos:])
+            m = _LENGTH_RE.match(rest, pos)
             if not m:
                 return raw, ""
             nlen = int(m.group(1))
@@ -1143,7 +1273,7 @@ def decode_mwcc_mangled(s: str) -> tuple[str, str]:
             scope.append(part)
             pos += nlen
     elif rest[0].isdigit():
-        m = re.match(r"(\d+)", rest)
+        m = _LENGTH_RE.match(rest)
         if not m:
             return raw, ""
         nlen = int(m.group(1))
@@ -1177,19 +1307,27 @@ def decode_itanium_mangled(s: str) -> tuple[str, str]:
     Pure-Python stdlib decoder focused on extracting clean qualified class/method names for
     cross-game twin matching (Switch AArch64, 3DS ARM11, PS2/PS3/Linux GCC & Clang).
     """
+    name, cls, _ = _read_itanium(s)
+    return name, cls
+
+
+def _read_itanium(s: str) -> tuple[str, str, bool]:
+    """`decode_itanium_mangled`, and whether the whole name was understood: a conversion operator, for example, ends the
+    reading early and leaves only the class. Template arguments are skipped by counting `I` and `E`; when they hold
+    anything that ends in an `E` of its own (a nested name, a value, a function type), that count is not reliable."""
     raw = (s or "").strip()
     if not raw.startswith("_Z"):
-        return raw, ""
+        return raw, "", True
     # Skip vtables, RTTI typeinfo/name, thunks, guard variables
     if raw.startswith(("_ZTV", "_ZTI", "_ZTS", "_ZTT", "_ZGV")):
-        return "", ""
+        return "", "", True
     pos = 2
     n = len(raw)
     # Skip virtual thunk prefix `_ZThn..._` / `_ZTv..._`
     if raw.startswith(("_ZTh", "_ZTv")):
         us = raw.find("_", 4)
         if us < 0:
-            return "", ""
+            return "", "", True
         pos = us + 1
 
     # Nested name: `_ZN...E` or `_ZNK...E`
@@ -1198,8 +1336,12 @@ def decode_itanium_mangled(s: str) -> tuple[str, str]:
         while pos < n and raw[pos] in ("K", "V", "r", "R", "O"):
             pos += 1
         parts: list[str] = []
+        plain_args = True
+        named = False               # a constructor or destructor code was read: only template arguments can follow
         while pos < n and raw[pos] != "E":
             ch = raw[pos]
+            if named and ch != "I":
+                break               # repeated, these codes would copy the class name without limit
             if ch == "S":
                 # Standard abbreviations (`St` -> `std`, `Ss` -> `std::string`, `S_` / `S0_` backrefs)
                 if pos + 1 < n and raw[pos + 1] == "t":
@@ -1227,20 +1369,21 @@ def decode_itanium_mangled(s: str) -> tuple[str, str]:
                         depth -= 1
                         pos += 1
                     elif raw[pos].isdigit():
-                        m = re.match(r"(\d+)", raw[pos:])
+                        m = _LENGTH_RE.match(raw, pos)
                         if m:
                             ln = int(m.group(1))
                             pos += len(m.group(1)) + ln
                         else:
                             pos += 1
                     else:
+                        plain_args = plain_args and _PLAIN_ARGUMENT_RE.match(raw, pos) is not None
                         pos += 1
                 continue
             if ch == "L":
                 pos += 1
                 continue
             if ch.isdigit():
-                m = re.match(r"(\d+)", raw[pos:])
+                m = _LENGTH_RE.match(raw, pos)
                 if not m:
                     break
                 ln = int(m.group(1))
@@ -1254,11 +1397,13 @@ def decode_itanium_mangled(s: str) -> tuple[str, str]:
             if ch == "C" and pos + 1 < n and raw[pos + 1] in ("1", "2", "3"):
                 if parts:
                     parts.append(parts[-1])
+                named = True
                 pos += 2
                 continue
             if ch == "D" and pos + 1 < n and raw[pos + 1] in ("0", "1", "2"):
                 if parts:
                     parts.append("~" + parts[-1])
+                named = True
                 pos += 2
                 continue
             # Operator codes (`aS`, `eq`, `ne`, `ix`, `cl`, `nw`, `dl`, etc.)
@@ -1273,62 +1418,147 @@ def decode_itanium_mangled(s: str) -> tuple[str, str]:
                 continue
             break
         if not parts:
-            return raw, ""
+            return raw, "", False
         cls = "::".join(parts[:-1]) if len(parts) >= 2 else ""
-        return "::".join(parts), cls
+        return "::".join(parts), cls, plain_args and pos < n and raw[pos] == "E"
 
     # Unscoped top-level function: `_Z<len><name>...`
     if pos < n and raw[pos] == "L":
         pos += 1
-    m = re.match(r"(\d+)", raw[pos:])
+    m = _LENGTH_RE.match(raw, pos)
     if m:
         ln = int(m.group(1))
         ident = raw[pos + len(m.group(1)):pos + len(m.group(1)) + ln]
         if len(ident) == ln:
-            return ident, ""
-    return raw, ""
+            return ident, "", True
+    return raw, "", False
+
+
+# How different tools write an unnamed namespace. Its members keep the key of the scope around it.
+_ANONYMOUS_NS_RE = re.compile(
+    r"(?:`anonymous[ -]namespace'|\(anonymous namespace\)|\(anon\)|(?<![\w$])(?:\?A0x[0-9a-fA-F]+|A0x[0-9a-fA-F]{8}|_GLOBAL__N_1))::")
+_TWIN_WORD_RE = re.compile(r"[\w$~@.:*&\-]+")
+_TWIN_PART_RE = re.compile(r"~?[\w$@.\-]+")
+# A lambda (`__lambda0` is old GCC's, `_lambda_1_` is IDA's), or a piece of a template argument (`$0A`, `$$CBVCrow`) that
+# an older importer took for a scope.
+_NOT_A_PART_RE = re.compile(r"(?:__lambda|_?lambda_)[0-9a-fA-F]+_?$|\$_\d+$|.*\$[\d$]")
+_TRAILING_WORDS = frozenset(("const", "volatile", "noexcept", "__ptr64", "__restrict", "__unaligned"))
+# A name with one of these as a part was not read correctly, or is a type.
+_NOT_NAMES = frozenset((
+    "void", "bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "auto", "wchar_t", "new",
+    "delete", "operator", "class", "struct", "union", "enum", "static", "virtual", "inline", "__int8", "__int16",
+    "__int32", "__int64", "__cdecl", "__thiscall", "__stdcall", "__fastcall", "__vectorcall", "__clrcall",
+    # what follows these in brackets is not a parameter list
+    "decltype", "alignas", "explicit", "typeof", "__typeof__", "__attribute__", "__declspec",
+)) | _TRAILING_WORDS
+# `vtable for Crow`, `guard variable for go()::x`: what GCC and Clang call the things they make for a class or a variable.
+_ABOUT_A_NAME_RE = re.compile(r"[\w #-]* (?:for|keyed to) ")
+
+# `(__cdecl*make(int))(void)`: the brackets hold the name of a function that returns a pointer or reference, and what
+# stands before them is the type it returns. This is matched with what is in the brackets, without template arguments.
+_WRAPPED_NAME_RE = re.compile(
+    r"\s*(?:__(?:cdecl|thiscall|stdcall|fastcall|vectorcall|clrcall|pascal|eabi)\s*)?(?:[^\s()*]*::\s*)?[*&^]")
+_ROUND_BRACKET_RE = re.compile(r"[()]")
+
+
+def _name_ends_at(s: str, end: int) -> bool:
+    """Whether the name in a declaration really ends at the bracket `s[end]`. It does not in
+    `bird::go(int)::Local::fly()` and `bird::go() const::{lambda()#1}::operator()() const`: those are local to `go`."""
+    depth = 0
+    for m in _ROUND_BRACKET_RE.finditer(s, end):
+        depth += 1 if m.group() == "(" else -1
+        if depth == 0:
+            inner = _split_templates(s[end + 1:m.start()], name_only=True)
+            if inner is None or _WRAPPED_NAME_RE.match(inner[0]):
+                return False
+            return "::" not in s[m.end():].partition("->")[0]       # after `->` comes the return type
+    return False
+
+
+def _twin_name(s: str) -> str:
+    """The qualified name in `s` (a name, or a whole declaration) without template arguments; '' when `s` holds no name
+    that means the same in another program, or when that is not certain: a wrong twin is worse than a missing one."""
+    s = _ANONYMOUS_NS_RE.sub("", s)
+    if _ABOUT_A_NAME_RE.match(s):
+        return ""
+    found = _split_templates(s, name_only=True)
+    if found is None:
+        return ""
+    text, end = found
+    # The compiler writes what it made up itself (destructor helpers, initializers of globals, tables), and what is
+    # local to one function, with a backquote.
+    if "`" in s[:end] or text.rstrip().endswith("$initializer$"):
+        return ""
+    if end < len(s) and not _name_ends_at(s, end):
+        return ""
+    op = ""
+    m = _OPERATOR_RE.search(text)
+    if m:
+        what = text[m.end():].replace(" ", "")
+        text = text[:m.start()]
+        if what in _ALLOCATION_OPERATORS:
+            op = "operator " + what
+        elif what in _OPERATOR_TOKENS:
+            op = "operator" + what
+        else:
+            return ""           # a conversion is named by its type, which is not comparable once templates are gone
+        owned = text.endswith("::")
+        if owned and (len(text) == 2 or text[-3].isspace()):
+            return ""           # `void __cdecl <lambda_1>::operator()`: no class is left, only the return type
+        words = text[:-2].split() if owned else []
+    else:
+        words = text.replace(":: ", "::").split()
+        while words and words[-1] in _TRAILING_WORDS:
+            words.pop()
+        if not words:
+            return ""
+    parts: list[str] = []
+    if words:
+        if not all(_TWIN_WORD_RE.fullmatch(w) for w in words):
+            return ""
+        last = words[-1].lstrip("*&")
+        if len(words) == 1 and s.startswith("::"):
+            last = last.removeprefix("::")
+        # An empty part was a `<lambda_1>` or `<unnamed-type-x>`: it names nothing outside its own program.
+        parts = last.split("::")
+        if not all(_TWIN_PART_RE.fullmatch(p) and not _NOT_A_PART_RE.match(p) for p in parts):
+            return ""
+        if parts[0] in ("RE", "Spore", "App") and (len(parts) > 1 or op):
+            parts = parts[1:]
+        if any(p in _NOT_NAMES for p in parts):
+            return ""
+    if op:
+        if not parts and what not in _ALLOCATION_OPERATORS:
+            return ""           # a free `operator==` is told from the others only by its parameters
+        parts.append(op)
+    elif parts == ["std"]:
+        return ""
+    name = "::".join(parts)
+    if len(name) < 3 or (len(parts) == 1 and not op and msvcname.decode(name).special):
+        return ""
+    return name
 
 
 def normalize_twin_key(name: str) -> tuple[str, str]:
-    """Normalize a demangled, MSVC-mangled, MWCC-mangled, or Itanium-mangled C++/C symbol into (canonical_lower, clean_display)."""
+    """Normalize a demangled, MSVC-mangled, MWCC-mangled, or Itanium-mangled C++/C symbol into (canonical_lower, clean_display).
+
+    A symbol has the same key in its mangled and in its decoded form. These have none, in either form: conversion
+    operators, lambdas, names local to a function, and what the compiler makes up (deleting destructors, dynamic
+    initializers, atexit destructors, tables).
+    """
     s = (name or "").strip()
-    if not s:
+    if not s or len(s) > MAX_TWIN_NAME:
         return "", ""
     if s.startswith("?"):
         s = _decode_msvc_mangled(s)
-        if not s:
-            return "", ""
     elif s.startswith("_Z"):
-        it_clean, _ = decode_itanium_mangled(s)
-        if not it_clean:
+        s, _, whole = _read_itanium(s)
+        if not whole:
             return "", ""
-        s = it_clean
-    elif "__" in s and "::" not in s and "(" not in s:
-        mw_clean, _ = decode_mwcc_mangled(s)
-        if not mw_clean:
-            return "", ""
-        s = mw_clean
-    # Strip parameter list starting at the first '(' not belonging to operator()
-    op_paren = s.find("operator()")
-    if op_paren >= 0:
-        cut = s.find("(", op_paren + len("operator()"))
-    else:
-        cut = s.find("(")
-    if cut >= 0:
-        s = s[:cut].strip()
-    s = _CALL_CONV_RE.sub(" ", s)
-    s = _strip_balanced_templates(s)
-    s = re.sub(r"\s+", " ", s).strip()
-    # Keep the qualified function/method identifier (dropping leading return type)
-    m = _QUAL_IDENT_RE.search(s)
-    if m:
-        s = m.group(1).strip()
-    s = re.sub(r"^::", "", s)
-    s = re.sub(r"^(?:RE|Spore|App)::", "", s)
-    s = re.sub(r"\s+", "", s)
-    if len(s) < 3:
-        return "", ""
-    return s.lower(), s
+    elif "__" in s and "::" not in s and "(" not in s and "<" not in s[:max(0, s.find("__", 1))]:
+        s, _ = decode_mwcc_mangled(s)
+    clean = _twin_name(s) if s and len(s) <= MAX_TWIN_NAME else ""
+    return clean.lower(), clean
 
 
 def find_twins(
@@ -1343,10 +1573,15 @@ def find_twins(
     if not dbs:
         raise store.StoreError(404, NOT_LOADED)
     raw_q = (query or "").strip()
+    if len(raw_q) > MAX_TWIN_QUERY:
+        raise store.StoreError(400, f"twin query is too long ({len(raw_q)} characters; at most {MAX_TWIN_QUERY})")
     words = re.findall(r"[A-Za-z0-9_]{2,}", raw_q)
     if not words:
         raise store.StoreError(400, "twin matcher requires at least one searchable symbol token (e.g. NiNode, hkWorld)")
-    fts_q = " AND ".join(f'"{w}"*' if i == len(words) - 1 else f'"{w}"' for i, w in enumerate(words))
+    # Each word once; the last one may be the start of a longer word, unless it was also given in full before.
+    whole = list(dict.fromkeys(words[:-1]))
+    terms = [f'"{w}"' for w in whole] + ([] if words[-1] in whole else [f'"{words[-1]}"*'])
+    fts_q = " AND ".join(terms)
     min_p = max(1, min(len(dbs), int(min_projects or 2)))
     cap = max(1, min(80, int(limit or 40)))
     q_norm, _ = normalize_twin_key(raw_q)
@@ -1368,14 +1603,18 @@ def find_twins(
             ).fetchall()
             if not fts_rows:
                 continue
-            refs = list(dict.fromkeys(r["ref"] for r in fts_rows if r["ref"]))
-            # Fetch full function metadata in one batched IN query
-            placeholders = ",".join("?" for _ in refs)
-            fn_rows = conn.execute(
-                f"SELECT target_ref, address, size, name, unit, toolchain, class_name, tier, source "
-                f"FROM facts_functions WHERE target_ref IN ({placeholders})",
-                refs,
-            ).fetchall()
+            pairs = {(r["ref"], r["name"]) for r in fts_rows if r["ref"]}
+            refs = list({ref for ref, _ in pairs})
+            names = list({name for _, name in pairs})
+            # One batched query. Folded functions put thousands of names on one address: take only those that matched.
+            fn_rows = [
+                fn for fn in conn.execute(
+                    f"SELECT target_ref, address, size, name, unit, toolchain, class_name, tier, source "
+                    f"FROM facts_functions WHERE target_ref IN ({','.join('?' * len(refs))}) "
+                    f"AND +name IN ({','.join('?' * len(names))}) ORDER BY target_ref, id",
+                    [*refs, *names],
+                ) if (fn["target_ref"], fn["name"]) in pairs
+            ]
             scanned_rows += len(fn_rows)
             for fn in fn_rows:
                 ckey, disp = normalize_twin_key(fn["name"])

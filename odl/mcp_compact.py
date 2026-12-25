@@ -10,7 +10,8 @@ from typing import Any
 from . import matching as matchm
 
 # Rows returned when the caller gives no limit (the HTTP API keeps its own defaults).
-DEFAULT_LIMITS = {"find_fix": 5, "search_library": 8, "list_claims": 20, "pending_checks": 20, "facts_twins": 15}
+DEFAULT_LIMITS = {"find_fix": 5, "search_library": 8, "list_claims": 20, "pending_checks": 20, "facts_twins": 15,
+                  "list_cross_checks": 20}
 TERMS_SHOWN = 200
 PASS_CLAIMS_SHOWN = 15
 TYPE_DIFF_ROWS_SHOWN = 40
@@ -38,23 +39,50 @@ def _card(c: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _cross(x: dict[str, Any]) -> dict[str, Any]:
+    """One cross-check result: which compiler the rule was written for, where it was run, and when."""
+    out = {k: x[k] for k in ("written_for", "toolchain", "outcome", "compiler_version") if x.get(k)}
+    out["date"] = str(x.get("created_at") or "")[:10]
+    if x.get("stale"):
+        out["stale"] = True
+    return out
+
+
+def _cross_checked(o: dict[str, Any], id_key: str, row) -> dict[str, Any]:
+    """The `cross_checked` rows; one already listed in the results is given by ID only."""
+    if not o.get("cross_checked"):
+        return {}
+    return {
+        "cross_checked": [
+            {**({"id": c[id_key], "also_in_results": True} if c.get("also_in_results") else row(c)), "cross_check": _cross(c["cross_check"])}
+            for c in o["cross_checked"]
+        ],
+        "cross_checked_note": o.get("cross_checked_note", ""),
+    }
+
+
 def _find_fix(o: dict[str, Any]) -> dict[str, Any]:
     rows = [{**_card(c), "match": c.get("match", ""), "why": c.get("why", "")} for c in o["results"]]
-    out: dict[str, Any] = {"results": rows, "total": o.get("total", len(rows))}
+    out: dict[str, Any] = {"results": rows, "total": o.get("total", len(rows)), **_cross_checked(o, "id", _card)}
     out.update({k: o[k] for k in ("understood", "nothing_for", "other_toolchains", "note") if o.get(k)})
     return out
 
 
 def _search(o: dict[str, Any]) -> dict[str, Any]:
-    rows = []
-    for h in o["hits"]:
-        row = {"id": h["ref_id"], "kind": h["kind"], "title": h["title"]}
-        row.update({k: h[k] for k in ("fix", "status") if h.get(k)})
-        rows.append(row)
+    def row(h: dict[str, Any]) -> dict[str, Any]:
+        return {"id": h["ref_id"], "kind": h["kind"], "title": h["title"], **{k: h[k] for k in ("fix", "status") if h.get(k)}}
+
+    rows = [row(h) for h in o["hits"]]
     out = {"hits": rows, "total": o.get("total", len(rows)), "mode": o.get("mode", "")}
     if o.get("note"):
         out["note"] = o["note"]
+    out.update(_cross_checked(o, "ref_id", row))
     return out
+
+
+def _cross_list(o: dict[str, Any]) -> dict[str, Any]:
+    rows = [{"id": x["claim_id"], "title": x["title"], **_cross(x)} for x in o["cross_checks"]]
+    return {"cross_checks": rows, **{k: o[k] for k in ("total", "counts", "next_offset") if k in o}}
 
 
 def _claim(o: dict[str, Any]) -> dict[str, Any]:
@@ -66,6 +94,8 @@ def _claim(o: dict[str, Any]) -> dict[str, Any]:
     open_ch = [ch for ch in c.get("challenges") or [] if str(ch.get("status") or "open") == "open"]
     if open_ch:
         out["open_challenges"] = [str(ch.get("reason") or "") for ch in open_ch]
+    if c.get("cross_checks"):
+        out["cross_checks"] = [_cross(x) for x in c["cross_checks"]]
     if c.get("canonical"):
         out["duplicate_of"] = c["canonical"]["id"]
     return {"claim": out}
@@ -219,6 +249,16 @@ def _facts_function(o: dict[str, Any]) -> dict[str, Any]:
         "provenance": {k: prov[k] for k in ("source", "tier") if prov.get(k)},
         "function": fn_out,
     }
+    if int(o.get("names_at_address") or 0) > 1:
+        out["names_at_address"] = o["names_at_address"]
+        out["other_names"] = [str(n)[:200] for n in o.get("other_names") or []]
+    notes = []
+    if o.get("other_projects"):
+        out["other_projects"] = [
+            {k: p[k] for k in ("project", "match", "name", "address", "offset") if p.get(k) not in (None, "")}
+            for p in o["other_projects"]
+        ]
+        notes.append(str(o.get("note") or ""))
     if u:
         out["unit"] = {k: u[k] for k in ("unit", "toolchain", "flags") if u.get(k) not in (None, "", [])}
     if tp:
@@ -226,7 +266,9 @@ def _facts_function(o: dict[str, Any]) -> dict[str, Any]:
             **{k: tp[k] for k in ("name", "kind", "size", "bases") if tp.get(k) not in (None, "", [])},
             "field_count": len(tp.get("fields") or []),
         }
-        out["note"] = "Parent class fields omitted; call facts_type / facts_header or pass detail='full'."
+        notes.append("Parent class fields omitted; call facts_type / facts_header or pass detail='full'.")
+    if notes:
+        out["note"] = " ".join(notes)
     return out
 
 
@@ -271,6 +313,8 @@ def compact(tool: str, args: dict[str, Any], obj: dict[str, Any]) -> dict[str, A
         return _search(obj)
     if tool == "get_claim":
         return _claim(obj)
+    if tool == "list_cross_checks":
+        return _cross_list(obj)
     if tool == "list_claims":
         rows = [_card(c) for c in obj["claims"]]
         out: dict[str, Any] = {"claims": rows}
@@ -304,7 +348,7 @@ def compact(tool: str, args: dict[str, Any], obj: dict[str, Any]) -> dict[str, A
 
 
 COMPACT_TOOLS = frozenset({
-    "find_fix", "search_library", "get_claim", "list_claims", "list_c2_passes", "list_compiler_passes", "list_sections",
+    "find_fix", "search_library", "get_claim", "list_claims", "list_cross_checks", "list_c2_passes", "list_compiler_passes", "list_sections",
     "pending_checks", "search_terms", "list_workers", "whoami", "facts_twins",
     "facts_type_diff", "facts_unit", "facts_function", "facts_type",
 })

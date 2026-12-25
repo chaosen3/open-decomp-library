@@ -18,6 +18,7 @@ MAX_CLAIMS = 5
 MAX_NEIGHBOURS = 5
 MAX_TRIED = 3
 MAX_FIELDS_INLINE = 12
+MAX_NAME_CHARS = 200            # of the other names, other projects' names and the containing function's name at an address
 
 
 def _isa_from_toolchain(toolchain: str, fallback: str) -> str:
@@ -41,6 +42,19 @@ def _isa_from_toolchain(toolchain: str, fallback: str) -> str:
     return fallback
 
 
+def _other_matches(found: dict[str, Any]) -> dict[str, Any]:
+    """What else is at the address: the other names of a folded function, and the other projects that match when no
+    project was asked for. `found` is a `facts.lookup_function` reply, or the details of its 404."""
+    out: dict[str, Any] = {}
+    if int(found.get("names_at_address") or 0) > 1:
+        out["names_at_address"] = found["names_at_address"]
+        out["other_names"] = [n[:MAX_NAME_CHARS] for n in found.get("other_names") or []]
+    if found.get("other_projects"):
+        out["other_projects"] = [{**o, "name": o["name"][:MAX_NAME_CHARS]} for o in found["other_projects"]]
+        out["note"] = found["note"]
+    return out
+
+
 def brief_one(
     conn: sqlite3.Connection,
     facts_path: str | pathlib.Path | None,
@@ -48,6 +62,7 @@ def brief_one(
     target: str,
     *,
     project: str = "",
+    cross_checked: bool = True,
 ) -> dict[str, Any]:
     tref = store.norm_target(target)
     identity: dict[str, Any] = {"note": "no symbol facts loaded"}
@@ -85,6 +100,7 @@ def brief_one(
                 "unverified": fres["provenance"]["unverified"],
                 "provenance": fres["provenance"],
                 "cite": fres["cite"],
+                **_other_matches(fres),
             }
             unit_name = fn.get("unit") or ""
             unit_obj = fres.get("unit") or {}
@@ -124,7 +140,9 @@ def brief_one(
                 except store.StoreError:
                     pass
         except store.StoreError as e:
-            identity = {"note": e.message}
+            identity = {**_other_matches(e.extra), "note": e.message}       # the message holds the note already
+            if e.extra.get("inside"):
+                identity["inside"] = {**e.extra["inside"], "name": e.extra["inside"]["name"][:MAX_NAME_CHARS]}
 
     # Roadmaps covering this target
     rm_rows = conn.execute(
@@ -162,13 +180,15 @@ def brief_one(
 
     # Top proven claims for this target's toolchain / ISA pack
     eff_isa = _isa_from_toolchain(toolchain, proj_prof.default_isa)
-    likely = store.find_fix(conn, {
+    ask = {
         "section": toolchain,
         "isa": eff_isa,
         "limit": MAX_CLAIMS,
-    })
-    likely_compact = [
-        {
+    }
+    ranked = store.find_fix_report(conn, ask) if cross_checked else {"results": store.find_fix(conn, ask)}
+
+    def compact(c: dict[str, Any]) -> dict[str, Any]:
+        return {
             "id": c["id"],
             "title": c["title"],
             "fix": c["fix"],
@@ -177,7 +197,12 @@ def brief_one(
             "results_text": c["results_text"],
             "why": c.get("why", ""),
         }
-        for c in likely
+
+    likely_compact = [compact(c) for c in ranked["results"]]
+    # Rules written for another compiler whose probe was also run on this one and holds there
+    cross_compact = [
+        {**compact(c), "cross_check": c["cross_check"], "also_in_likely_claims": c["also_in_results"]}
+        for c in ranked.get("cross_checked") or []
     ]
 
     # Target history: match records, tried notes, rubric reviews
@@ -185,7 +210,7 @@ def brief_one(
         dict(r) for r in conn.execute(
             "SELECT mr.id, mr.verdict, mr.oracle, mr.technique, mr.claims, mr.created_at, m.login AS by, mr.model, mr.harness "
             "FROM match_records mr JOIN members m ON m.id = mr.member_id "
-            "WHERE mr.target_ref = ? ORDER BY mr.id DESC LIMIT 5",
+            "WHERE mr.target_ref = ? AND mr.withdrawn_at IS NULL ORDER BY mr.id DESC LIMIT 5",
             (tref,),
         ).fetchall()
     ]
@@ -212,6 +237,7 @@ def brief_one(
         "type": type_info,
         "roadmaps": roadmaps,
         "likely_claims": likely_compact,
+        **({"cross_checked_claims": cross_compact} if cross_compact else {}),
         "history": {
             "match_records": records,
             "tried": tried,
@@ -240,7 +266,8 @@ def brief_many(
     items, errors = [], []
     for t in targets:
         try:
-            b = brief_one(conn, facts_path, profile, t, project=project)
+            b = brief_one(conn, facts_path, profile, t, project=project, cross_checked=False)
+            note = b["identity"].get("note")
             items.append({
                 "target": b["target"],
                 "name": b["identity"].get("name"),
@@ -251,6 +278,7 @@ def brief_many(
                 "likely_claims": [c["id"] for c in b["likely_claims"][:3]],
                 "match_count": len(b["history"]["match_records"]),
                 "tried_count": len(b["history"]["tried"]),
+                **({"note": note} if note else {}),
             })
         except store.StoreError as e:
             errors.append({"target": str(t), "error": e.message})

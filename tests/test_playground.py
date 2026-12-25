@@ -196,6 +196,8 @@ class PlaygroundTests(unittest.TestCase):
         self.assertTrue(sub2["cached"])
         self.assertEqual(sub2["job"]["id"], jid)
         self.assertIn("diff", sub2["job"])
+        # A worker that did not measure asm_same is not made to look as if it had.
+        self.assertNotIn("asm_same", jdoc["job"]["result"])
 
     def test_end_to_end_airgapped_spool_compile_with_local_toolchain(self):
         reg = toolchains.discover_toolchains()
@@ -283,9 +285,12 @@ class PlaygroundTests(unittest.TestCase):
                     "symbol": "blend_fn", "asm_differs": False,
                     "a_instructions": insns, "b_instructions": insns,
                     "a_count": len(insns), "b_count": len(insns), "elapsed_ms": 95, "error": "",
+                    "asm_same": "/Op" not in c["flags"],
                 },
             }, key=self.chk_key)
             self.assertEqual(st, 200)
+            _st, jraw = self._get(f"/api/v1/playground_job/{c['job_id']}")
+            self.assertIs(json.loads(jraw)["job"]["result"]["asm_same"], "/Op" not in c["flags"])
 
         st, mraw = self._get(f"/api/v1/playground_matrix/{mid}")
         self.assertEqual(st, 200)

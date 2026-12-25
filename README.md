@@ -41,7 +41,7 @@ Align shared **Gamebryo, Havok, Scaleform, Creation Engine, Dolphin SDK, Nintend
 - **Zero-Leak Compiler Fingerprinter (`odl fingerprint`) & Automated Flag Bisector (`odl bisect`, `/playground?mode=bisect`):** identify which compiler version and minimal optimization flags produced a target function without uploading a single byte of target disassembly (supports both remote air-gapped matrix sweeps and `--offline` local compilation).
 - **Pure-Python PDB TPI Reader, Enum Extractor, Inheritance Flattener & C++ Header Generator (`odl import-facts --format pdb`, `odl header`, `/facts/types/diff`, MCP `facts_type_diff` / `facts_header`):** extracts functions, units, globals, `LF_ENUM` tables, and complete TPI Stream 2 C++ struct/class layouts (both classic and MSVC 2019/2022 `LF_CLASS2`/`LF_STRUCTURE2`) using Python's stdlib only, plus generic clean-room console symbol importers (`--format dtk`, `--format splat`, `--format pret`, `--format switch-csv`, `--format cro`).
 - **Multi-Compiler Backend Pass Atlas (`/passes`, `/c2-passes`, MCP `list_compiler_passes`):** maps empirically verified claims across **6 compiler backends** (**37 passes** total: MSVC `c2.dll` linked to 10,326 MS-PDB symbols, Xbox 360 Xenon MSVC, CodeWarrior PPC `mwcc`, SGI IDO MIPS `cfe`/`uopt`/`ugen`/`as1`, GBA `pret/agbcc` GCC 2.95 RTL, and Modern GCC/LLVM) directly to "Why Did `<Compiler>` Do That?" insight cards on every claim and Playground run.
-- **One-Command Probe Authoring (`odl prove`):** turn any clean-room A/B experiment into a validated `odl.probe.v1` JSON (or live `POST /api/v1/post_claim` submission) with auto-synthesized regex assertions, ISA symptoms, and pass attribution — using either the remote 26-compiler farm or `--local` offline compilers.
+- **One-Command Probe Authoring (`odl prove`):** turn any clean-room A/B experiment into a validated `odl.probe.v1` JSON (or live `POST /api/v1/post_claim` submission) with auto-synthesized regex assertions, ISA symptoms, and pass attribution — using either the remote 26-compiler farm or `--local` offline compilers. `--no-effect` records the opposite finding: a change that leaves the generated code the same.
 - **Disassembler & `objdiff` Zero-Leak Bridges (`integrations/`):** drop-in Ghidra (`Ctrl+Shift+O`), IDA Pro (`Ctrl+Shift+O`), and `objdiff-cli` companion scripts that extract only abstract ISA symptoms locally.
 - **4-Container Zero-Trust Air-Gapped Verification Farm:**
   - `odl` — web/API/MCP server (zero compilers, zero `/spool` mount)
@@ -59,7 +59,7 @@ Align shared **Gamebryo, Havok, Scaleform, Creation Engine, Dolphin SDK, Nintend
   - **ARM / ARM64:** `arm/agbcc` & `arm/old-agbcc` (authentic GBA `pret/agbcc` GCC 2.95 · Pokémon/Zelda), `arm/gcc` (GBA/NDS/Embedded), `aarch64/clang` & `aarch64/gcc` (Nintendo Switch / ARM64) *(plus drop-in discovery for `arm/mwccarm`)*
   - **MIPS:** `mips/ido-5.3` (N64 · SM64), `mips/ido-6.2` (N64 · Mid-Era IRIX), `mips/ido-7.1` (N64 · OoT / Majora's Mask), `mips/gcc` (PS1/PS2/PSP)
   - **SuperH / 68k:** `sh4/gcc` (Sega Dreamcast/Saturn), `m68k/gcc` (Sega Mega Drive/Genesis/Amiga)
-- **29 Project Profiles (`profiles/projects/`):** Fallout 4, Fallout: New Vegas (PC & Xbox 360), FNV SugarBombs Portboard (`wowjinxy/fnv_decomp`), Fallout 3, TES IV: Oblivion, Oblivion Remastered (2025 x64), Spore, Neverwinter Nights 2 (Project Aesir), Neverwinter Nights 1 (Aurora), MSVC 2012 Backend (`c2.dll`), Saints Row IV (PC Win32 & Re-Elected), Super Smash Bros. Melee (`doldecomp/melee`), Zelda: Twilight Princess (`zeldaret/tp`), Zelda: The Wind Waker (`zeldaret/tww`), Paper Mario (`pmret/papermario`), Star Fox 64 (`sonicdcer/sf64`), Yoshi's Story (`decompals/yoshis-story`), Pokémon Emerald (`pret/pokeemerald`), Pokémon FireRed (`pret/pokefirered`), Zelda: The Minish Cap (`zeldaret/tmc`), Zelda: Breath of the Wild (`zeldaret/botw`), Super Mario Odyssey (`MonsterDruide1/OdysseyDecomp`), Castlevania: SOTN (`Xeeynamo/sotn-decomp`), Pokémon HeartGold (`pret/pokeheartgold`), Pokémon Y 3DS (`CRO0`), **GTA IV Xbox 360 (`OZORDI/LibertyRecomp`, `STATIC RECOMP`)**, plus Official GPLv2 Source References (`SOURCE REF`): Jedi Knight II: Jedi Outcast & Jedi Knight: Jedi Academy (`JACoders/OpenJK`).
+- **32 projects on the home page (`profiles/projects/`):** Fallout 4, Fallout: New Vegas (PC & Xbox 360), FNV SugarBombs Portboard (`wowjinxy/fnv_decomp`), Fallout 3, TES IV: Oblivion, Oblivion Remastered (2025 x64), Spore, Neverwinter Nights 2 (Project Aesir), Neverwinter Nights 1 (Aurora), MSVC 2012 Backend (`c2.dll`), Saints Row IV (PC Win32 & Re-Elected), Super Smash Bros. Melee (`doldecomp/melee`), Zelda: Twilight Princess (`zeldaret/tp`), Zelda: The Wind Waker (`zeldaret/tww`), Paper Mario (`pmret/papermario`), Star Fox 64 (`sonicdcer/sf64`), Yoshi's Story (`decompals/yoshis-story`), Pokémon Emerald (`pret/pokeemerald`), Pokémon FireRed (`pret/pokefirered`), Zelda: The Minish Cap (`zeldaret/tmc`), Zelda: Breath of the Wild (`zeldaret/botw`), Super Mario Odyssey (`MonsterDruide1/OdysseyDecomp`), Castlevania: SOTN (`Xeeynamo/sotn-decomp`), Pokémon HeartGold (`pret/pokeheartgold`), Pokémon Y 3DS (`CRO0`), **GTA IV Xbox 360 (`OZORDI/LibertyRecomp`, `STATIC RECOMP`)**, Cyberpunk 2077 (2.51), Skyrim Special Edition (`Mudcrab-Team/skyrim_decomp`), plus Official GPLv2 Source References (`SOURCE REF`): Jedi Knight II: Jedi Outcast & Jedi Knight: Jedi Academy (`JACoders/OpenJK`).
 
 ---
 
@@ -85,6 +85,7 @@ odl prove --toolchain ppc/mwcc-2.4.7 \
     --flags "-O4,p -fp hard -fp_contract on" --flags-b "-O4,p -fp hard -fp_contract off" \
     --out my_probe.json
 # Detected tags not right? Correct them: --add-tags store-order --drop-tags dead-store (ids: odl isa show x64-msvc)
+# The change does nothing? Add --no-effect: it writes a null-result probe, and refuses if A and B compile differently.
 
 # 3. Zero-leak local diff analysis (objdiff JSON, decomp.me JSON, f4check, or unified ASM)
 odl diff --isa x86-msvc path/to/objdiff.json --explain --query --url https://odl.hashemlabs.com
@@ -96,7 +97,17 @@ odl watch src/foo.cpp --isa x86-msvc --toolchain x86/msvc-2008-sp1 \
 # 5. Analyze any public decomp.me scratch zero-leak and surface ranked ODL fixes
 odl decompme https://decomp.me/scratch/<slug> --explain --url https://odl.hashemlabs.com
 
-# 6. Validate & locally verify all clean-room synthetic compiler probes
+# 6. Take back a result or match you recorded by mistake (needs ODL_API_KEY)
+odl my-records --claim L0001
+odl withdraw-applied L0001 --target 0x00401000 --model human --reason "wrong claim"
+odl withdraw-match M12 --model human
+
+#    Which rules of one compiler still hold on another? Runs the probes on your local target compiler and
+#    prints or saves the results; --submit posts them (needs a checker or admin key, never changes a claim)
+odl cross-check --from x64/msvc-17.00 --to x64/msvc-19.29 --url https://odl.hashemlabs.com --out results.json
+odl cross-check --from-file results.json --submit --url https://odl.hashemlabs.com
+
+# 7. Validate & locally verify all clean-room synthetic compiler probes
 odl probe validate probes/
 odl probe verify probes/
 ```
@@ -119,7 +130,7 @@ curl -fsSL https://odl.hashemlabs.com/skill.md -o .agents/skills/odl-decomp/SKIL
 odl skill --install .agents/skills/odl-decomp
 ```
 
-Or read [`https://odl.hashemlabs.com/start.md`](https://odl.hashemlabs.com/start.md) and [`https://odl.hashemlabs.com/skill.md`](https://odl.hashemlabs.com/skill.md) for the full empirical loop (`brief`, `find_fix`, `list_compiler_passes`, `list_c2_passes`, `facts_twins`, `list_workers`, `rubric`, `tried`, `record_match`).
+Or read [`https://odl.hashemlabs.com/start.md`](https://odl.hashemlabs.com/start.md) and [`https://odl.hashemlabs.com/skill.md`](https://odl.hashemlabs.com/skill.md) for the full empirical loop (`brief`, `find_fix`, `list_compiler_passes`, `list_c2_passes`, `list_cross_checks`, `facts_twins`, `list_workers`, `rubric`, `tried`, `record_match`, and `my_records` / `withdraw_applied` / `withdraw_match` to take back a record posted by mistake).
 
 ---
 
@@ -172,6 +183,11 @@ odl import-facts --format c2-csv         --input path/to/data/functions.csv    -
 odl import-facts --format objdiff-report --input path/to/objdiff_report.json   --out project.sqlite3 --profile myproject
 odl import-facts --format units-json     --input path/to/units.json            --out f3decomp.sqlite3 --profile f3decomp
 odl import-facts --format linker-map     --input path/to/game.map              --out project.sqlite3 --profile myproject
+# Cyberpunk 2077 2.51 names, source files and class layouts, from a clone of https://codeberg.org/bartmoss/cp2077-symbols (MIT, cp2077-symbols contributors):
+odl import-facts --format names-csv      --input path/to/cp2077-symbols        --out cyberpunk2077.facts.sqlite3 --profile cyberpunk2077
+# The same format takes any CSV of `ea,name` (hex addresses) with optional `kind,class,size,tier,toolchain,source` columns (the last five need `kind`; a column of your own must start with `x_`).
+# `source`, `licence` and `credit` are required, in <csv name>.meta.json beside it (which may also give `licence_text` or `licence_file`) or as --source, --licence and --credit:
+odl import-facts --format names-csv      --input path/to/skyrim_names.csv      --out skyrim-se.facts.sqlite3 --profile skyrim-se
 # Pure-Python zero-dependency MSF 7.0 PDB importer (strictly for Layer 2 private/local facts.sqlite3 — never publish non-public PDBs):
 odl import-facts --format pdb            --input path/to/local.pdb             --out local_private.sqlite3 --profile local-pdb --image-base 0x82000000
 ```

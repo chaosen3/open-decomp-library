@@ -21,21 +21,30 @@ import urllib.error
 import urllib.parse
 from typing import Any
 
-from . import backup as backupm, bisect as bisectm, brief as briefm, c2_passes as c2pm, facts as factsm, isa as isam, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
+from . import backup as backupm, bisect as bisectm, brief as briefm, c2_passes as c2pm, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
-    "whoami", "list_sections", "list_claims", "get_claim", "find_fix",
+    "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
     "search_library", "search_terms", "brief", "brief_many",
     "facts_function", "facts_type", "facts_type_diff", "facts_header", "facts_unit", "facts_search", "facts_twins",
-    "list_roadmaps", "get_roadmap", "tried_list", "get_rubric",
+    "list_roadmaps", "get_roadmap", "tried_list", "my_records", "get_rubric",
     "pending_checks", "list_workers", "list_c2_passes", "list_compiler_passes",
 }
 WRITE_TOOLS = {
-    "post_claim", "amend_claim", "confirm", "post_check", "challenge", "resolve_challenge",
-    "retire_claim", "mark_duplicate", "applied", "tried", "record_match",
+    "post_claim", "amend_claim", "confirm", "post_check", "post_cross_check", "challenge", "resolve_challenge",
+    "retire_claim", "mark_duplicate", "applied", "tried", "record_match", "withdraw_applied", "withdraw_match",
     "create_section", "create_roadmap", "sync_roadmap", "review_submit",
     "worker_heartbeat",
 }
+
+# Cross-check outcomes as shown on pages: (label, pill class)
+CROSS_LABELS = {
+    "holds": ("Holds", "ok"),
+    "differs_otherwise": ("Differs in another way", "warn"),
+    "no_difference": ("No difference", ""),
+    "compile_error": ("Does not compile", "bad"),
+}
+CROSS_PAGE_ROWS = 100
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 _REPO_SKILL_MD = pathlib.Path(__file__).resolve().parent.parent / "skills" / "odl-decomp" / "SKILL.md"
@@ -144,7 +153,7 @@ python -m odl skill --install .agents/skills/odl-decomp
 
 ## 3. Standard Agent Loop
 1. **Brief first:** call `brief(target, project="f4decomp"|"spore"|"f3decomp"|"fnvdecomp"|"msvc2012-c2")` (e.g. `0x008d9990`, `0x10042540`, or `unit:obj::sym`) to fetch symbol provenance, exact compiler/toolchain flags, covering roadmaps, top verified claims, and prior `tried` dead-ends.
-2. **Ask in plain words:** `find_fix(toolchain="x64/msvc-17.00", symptoms=["operand order swapped"])`, then `get_claim(id)` for the A/B probe. Only claims for that compiler are returned, and an empty list with a note means nothing is recorded. MCP replies are short; add `detail="full"` for every field.
+2. **Ask in plain words:** `find_fix(toolchain="x64/msvc-17.00", symptoms=["operand order swapped"])`, then `get_claim(id)` for the A/B probe. Only claims for that compiler are returned, and an empty list with a note means nothing is recorded. MCP replies are short; add `detail="full"` for every field. Rules of another compiler whose probe also holds on yours come separately, in `cross_checked`; `list_cross_checks(toolchain=...)` lists them all.
 3. **Search locally without leaking bytes:** run `odl diff`, `odl watch`, or `odl decompme` on your machine so only fixed symptom/pattern words cross the wire (or paste locally in `{base}/search`):
    ```sh
    python -m odl diff --isa {profile.default_isa} path/to/diff.json --query --url {base}
@@ -152,7 +161,7 @@ python -m odl skill --install .agents/skills/odl-decomp
    python -m odl decompme https://decomp.me/scratch/<slug> --url {base}
    ```
 4. **Verify with the project oracle** (`{', '.join(profile.oracles)}`) and run adversarial self-review against `GET {base}/rubric` before human review.
-5. **Close the loop:** record `applied` (`MATCH` / `closer` / `no effect`), `record_match` on success, or words-only `tried` notes on dead ends.
+5. **Close the loop:** record `applied` (`MATCH` / `closer` / `no effect`), `record_match` on success, or words-only `tried` notes on dead ends. Posted one against the wrong claim? Find it with `my_records` and take it back with `withdraw_applied` or `withdraw_match`.
 
 ## 4. Active Roadmaps
 {chr(10).join(rm_lines)}
@@ -193,6 +202,12 @@ def _f1(form: dict[str, list[str]], key: str, default: str = "") -> str:
 def _fraw(form: dict[str, list[str]], key: str, default: str = "") -> str:
     vals = form.get(key)
     return vals[0] if vals else default
+
+
+def _cross_pills(x: dict[str, Any]) -> str:
+    label, cls = CROSS_LABELS[x["outcome"]]
+    stale = ' <span class="pill warn" title="Measured on an older revision of this claim">stale</span>' if x["stale"] else ""
+    return f'<span class="pill {cls}">{ui.esc(label)}</span>{stale}'
 
 
 def _split_csv(raw: str) -> list[str]:
@@ -296,6 +311,10 @@ class RateLimiter:
                 return 0
             self._prune(q, now, window)
             return len(q)
+
+
+# What XML 1.0 does not allow, even escaped
+_XML_BAD_RE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
 def _parse_project_meta(pr: profm.ProjectProfile) -> tuple[str, str, str]:
@@ -626,11 +645,13 @@ class LibraryApp:
             return {"claims": store.list_claims(conn, data)}
         if tool == "get_claim":
             return {"claim": store.get_claim(conn, str(data.get("id") or ""))}
+        if tool == "list_cross_checks":
+            return store.list_cross_checks(conn, data)
         if tool == "find_fix":
             return store.find_fix_report(conn, data)
         if tool == "search_library":
             return store.search_report(
-                conn, str(data.get("q") or ""), int(data.get("limit") or 20), toolchain=str(data.get("toolchain") or ""))
+                conn, str(data.get("q") or ""), store.int_arg(data, "limit", 20), toolchain=str(data.get("toolchain") or ""))
         if tool == "search_terms":
             return {"terms": store.search_terms(conn)}
         if tool == "brief":
@@ -661,7 +682,7 @@ class LibraryApp:
                 "hits": factsm.search_facts(
                     self.facts_path,
                     str(data.get("text") or ""),
-                    int(data.get("limit") or 25),
+                    store.int_arg(data, "limit", 25),
                     project=str(data.get("project") or ""),
                     kind=str(data.get("kind") or ""),
                 )
@@ -670,8 +691,8 @@ class LibraryApp:
             return factsm.find_twins(
                 self.facts_path,
                 str(data.get("query") or data.get("q") or ""),
-                min_projects=int(data.get("min_projects") or 2),
-                limit=int(data.get("limit") or 40),
+                min_projects=store.int_arg(data, "min_projects", 2),
+                limit=store.int_arg(data, "limit", 40),
             )
         if tool == "list_roadmaps":
             return {"roadmaps": store.list_roadmaps(conn, status=str(data.get("status") or ""))}
@@ -679,10 +700,16 @@ class LibraryApp:
             return {"roadmap": store.get_roadmap(conn, str(data.get("id") or ""))}
         if tool == "tried_list":
             return {"tried": store.list_tried(conn, str(data.get("target") or data.get("address") or ""))}
+        if tool == "my_records":
+            if key is None:
+                raise store.StoreError(401, "my_records lists your own records and requires Authorization: Bearer <key>")
+            return store.list_records(
+                conn, member_id=int(key["member_id"]), claim=str(data.get("claim") or data.get("id") or ""),
+                target=str(data.get("target") or data.get("address") or ""), limit=store.int_arg(data, "limit", 50))
         if tool == "get_rubric":
             return {"rubric": self.profile.rubric, "profile": self.profile.id}
         if tool == "pending_checks":
-            return {"pending": store.pending_checks(conn, toolchain=str(data.get("toolchain") or ""), limit=int(data.get("limit") or 50))}
+            return {"pending": store.pending_checks(conn, toolchain=str(data.get("toolchain") or ""), limit=store.int_arg(data, "limit", 50))}
         if tool == "list_workers":
             return store.list_workers(conn)
         if tool == "list_c2_passes":
@@ -782,6 +809,9 @@ class LibraryApp:
         elif tool == "list_claims":
             qsig = str(d.get("symptom") or d.get("tag") or d.get("status") or "").strip()
             hits = len(o.get("claims") or []) if ok else 0
+        elif tool == "list_cross_checks":
+            qsig = str(d.get("id") or d.get("outcome") or "").strip()
+            hits = len(o.get("cross_checks") or []) if ok else 0
         elif tool in ("list_c2_passes", "list_compiler_passes"):
             qsig = str(d.get("pass_id") or d.get("claim_id") or "").strip()
             hits = len(o.get("passes") or []) if ok else 0
@@ -832,6 +862,10 @@ class LibraryApp:
             if not actor.is_checker and not actor.is_admin:
                 raise store.StoreError(403, "post_check requires a checker key or admin")
             return {"claim": store.confirm_claim(conn, actor, data, is_machine=True)}
+        if tool == "post_cross_check":
+            if not actor.is_checker and not actor.is_admin:
+                raise store.StoreError(403, "post_cross_check requires a checker key or admin")
+            return {"cross_check": store.post_cross_check(conn, actor, data)}
         if tool == "challenge":
             return store.challenge_claim(conn, actor, data)
         if tool == "resolve_challenge":
@@ -846,6 +880,10 @@ class LibraryApp:
             return {"note": store.record_tried(conn, actor, data)}
         if tool == "record_match":
             return {"record": store.record_match(conn, actor, data)}
+        if tool == "withdraw_applied":
+            return store.withdraw_applied(conn, actor, data)
+        if tool == "withdraw_match":
+            return store.withdraw_match(conn, actor, data)
         if tool == "create_section":
             return {"section": store.create_section(conn, actor, data)}
         if tool == "create_roadmap":
@@ -1505,8 +1543,18 @@ class LibraryApp:
             else:
                 claims = store.list_claims(conn, dict(flt, limit=CATALOG_PAGE, offset=(page - 1) * CATALOG_PAGE))
             secs = store.list_sections(conn)
+            cross = store.list_cross_checks(conn, {"toolchain": sec_f, "limit": 1})["counts"] if matchm.parse_toolchain(sec_f).family else {}
         finally:
             conn.close()
+
+        cross_html = ""
+        if cross.get("holds"):
+            n = cross["holds"]
+            cross_html = (
+                f'<p class="small"><a href="/cross-checks?toolchain={ui.esc(urllib.parse.quote(sec_f, safe="/"))}&amp;outcome=holds">'
+                f'<strong>{n:,}</strong> {"rule" if n == 1 else "rules"} of other toolchains {"holds" if n == 1 else "hold"} here</a> '
+                f'<span class="muted">(of {sum(cross.values()):,} cross-checked)</span></p>'
+            )
 
         tot_applied, tot_matched = impact["applied"], impact["matched"]
         impact_href_qs = "&".join(
@@ -1612,6 +1660,7 @@ class LibraryApp:
         body = (
             head
             + impact_banner
+            + cross_html
             + f'<div class="chips">{"".join(chips_html)}</div>'
             + pager_html
             + '<div class="card"><div class="body"><div class="tablewrap">'
@@ -1722,8 +1771,10 @@ class LibraryApp:
         conn = self._conn()
         try:
             secs = store.list_sections(conn)
+            has_cross = store.has_cross_checks(conn)
         finally:
             conn.close()
+        cross_btn = '<div class="side"><a class="btn sm" href="/cross-checks">Rules on other compilers</a></div>' if has_cross else ""
         rows = "".join(
             f"<tr><td class='mono'><a href='/catalog?section={ui.esc(s['slug'])}'><strong>{ui.esc(s['slug'])}</strong></a></td>"
             f"<td><span class='pill'>{ui.esc(s['kind'])}</span></td><td>{ui.esc(s['title'])}</td>"
@@ -1731,12 +1782,74 @@ class LibraryApp:
             for s in secs
         )
         body = (
-            '<div class="head"><div><h1>Sections Directory</h1><div class="sub">Compiler toolchains, middleware libraries, and project scopes.</div></div></div>'
+            '<div class="head"><div><h1>Sections Directory</h1><div class="sub">Compiler toolchains, middleware libraries, and project scopes.</div></div>'
+            f'{cross_btn}</div>'
             '<div class="card"><div class="body"><div class="tablewrap">'
             f'<table class="grid" data-sort><thead><tr><th>Slug</th><th>Kind</th><th>Title</th><th>ISA Pack</th><th class="r" data-kind="num">Claims</th></tr></thead><tbody>{rows}</tbody></table>'
             '</div></div></div>'
         )
         return self._page("Sections", body, "sections", theme, density, user=user)
+
+    def render_cross_checks(self, query: dict[str, list[str]], theme: str, density: str, *, user: dict[str, Any] | None = None) -> tuple[int, bytes]:
+        """How rules behave on compilers other than their own: an index of compilers, or the rules tried on one."""
+        tc = (query.get("toolchain") or [""])[0].strip().lower()
+        outcome = (query.get("outcome") or [""])[0].strip().lower()
+        page_raw = (query.get("page") or ["1"])[0]
+        page = min(100_000, max(1, int(page_raw))) if re.fullmatch(r"[0-9]{1,6}", page_raw) else 1
+        conn = self._conn()
+        try:
+            if not tc:
+                index = store.cross_check_toolchains(conn)
+            else:
+                res = store.list_cross_checks(conn, {
+                    "toolchain": tc, "outcome": outcome, "limit": CROSS_PAGE_ROWS, "offset": (page - 1) * CROSS_PAGE_ROWS})
+        except store.StoreError as e:
+            return e.status, self._page("Rules on other compilers", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "sections", theme, density, user=user)
+        finally:
+            conn.close()
+
+        def href(o: str = "", p: int = 1) -> str:
+            return ui.esc("/cross-checks?" + urllib.parse.urlencode(
+                {"toolchain": tc, **({"outcome": o} if o else {}), **({"page": p} if p > 1 else {})}, safe="/"))
+
+        if not tc:
+            rows = "".join(
+                f"<tr><td class='mono'><a href='/cross-checks?toolchain={ui.esc(urllib.parse.quote(t['toolchain'], safe='/'))}'><strong>{ui.esc(t['toolchain'])}</strong></a></td>"
+                + "".join(f"<td class='r num' data-v='{t[o]}'>{t[o]:,}</td>" for o in CROSS_LABELS) + "</tr>"
+                for t in index
+            )
+            heads = "".join(f'<th class="r" data-kind="num">{ui.esc(label)}</th>' for label, _cls in CROSS_LABELS.values())
+            sub, chips, pager = "Probes of one compiler, run on another.", "", ""
+            table = f'<thead><tr><th data-kind="text">Compiler</th>{heads}</tr></thead><tbody>' + (
+                rows or '<tr><td colspan="5" class="muted">No cross-checks have been posted yet.</td></tr>') + '</tbody>'
+        else:
+            counts = res["counts"]
+            sub = f"Probes written for other compilers, run on {tc}. Newest result for each rule. A rule that says an edit changes nothing differs here when the edit has an effect."
+            links = [("", "All", sum(counts.values())), *((o, CROSS_LABELS[o][0], counts[o]) for o in CROSS_LABELS)]
+            chips = '<div class="chips">' + "".join(
+                f'<a class="chip" href="{href(o)}"' + (' aria-current="true"' if o == outcome else "")
+                + f'>{ui.esc(label)} <span class="num">{n:,}</span></a>' for o, label, n in links
+            ) + '</div>'
+            rows = "".join(
+                f"<tr><td class='mono' data-v='{ui.esc(x['claim_id'])}'><a href='/claim/{ui.esc(x['claim_id'])}'><strong>{ui.esc(x['claim_id'])}</strong></a></td><td>{_cross_pills(x)}</td>"
+                f"<td><a href='/claim/{ui.esc(x['claim_id'])}'>{ui.esc(x['title'])}</a></td>"
+                f"<td class='mono'>{ui.esc(x['written_for'])}</td>"
+                f"<td class='mono'>{ui.esc(x['compiler_version'])}</td><td class='r muted small'>{ui.uk_date(x['created_at'])}</td></tr>"
+                for x in res["cross_checks"]
+            )
+            table = (
+                '<thead><tr><th data-kind="text">ID</th><th data-kind="text">Result here</th><th data-kind="text">Rule</th>'
+                '<th data-kind="text">Written for</th><th data-kind="text">Compiler version</th><th class="r" data-kind="text">Date</th></tr></thead><tbody>'
+                + (rows or '<tr><td colspan="6" class="muted">No cross-checks match this filter.</td></tr>') + '</tbody>'
+            )
+            prev_a = f'<a class="btn sm" href="{href(outcome, page - 1)}">Previous</a> ' if page > 1 else ""
+            next_a = f'<a class="btn sm" href="{href(outcome, page + 1)}">Next</a>' if "next_offset" in res else ""
+            pager = f'<p class="small">{prev_a}{next_a}</p>' if prev_a or next_a else ""
+        body = (
+            f'<div class="head"><div><h1>Rules on Other Compilers</h1><div class="sub">{ui.esc(sub)}</div></div></div>'
+            f'{chips}<div class="card"><div class="body"><div class="tablewrap"><table class="grid" data-sort>{table}</table></div>{pager}</div></div>'
+        )
+        return 200, self._page("Rules on other compilers", body, "sections", theme, density, user=user)
 
     def render_claim(
         self,
@@ -1750,6 +1863,10 @@ class LibraryApp:
         conn = self._conn()
         try:
             c = store.get_claim(conn, cid)
+            # What this viewer may withdraw: their own live records on the claim, or everyone's for an admin
+            recs = store.list_records(
+                conn, member_id=None if user["is_admin"] else int(user["id"]), claim=c["id"], live_only=True,
+            ) if user else {}
         except store.StoreError as e:
             head = "Claim not found" if e.status == 404 else "This label does not name one claim"
             return e.status, self._page(head, self._not_found_html(head, e.message, q=str(cid)[:80], missing=e.status == 404), "catalog", theme, density, user=user, notice=notice)
@@ -1843,6 +1960,20 @@ class LibraryApp:
             )
         elif pr:
             probe_html = f'<div class="card"><header><h2>Project Probe</h2></header><div class="body"><pre>{ui.esc(json.dumps(pr, indent=2))}</pre></div></div>'
+
+        cross_html = ""
+        if c["cross_checks"]:
+            cross_rows = "".join(
+                f"<tr><td class='mono'><a href='/cross-checks?toolchain={ui.esc(urllib.parse.quote(x['toolchain'], safe='/'))}'>{ui.esc(x['toolchain'])}</a></td>"
+                f"<td>{_cross_pills(x)}</td><td class='mono'>{ui.esc(x['compiler_version'])}</td>"
+                f"<td class='r small muted'>{ui.uk_date(x['created_at'])}</td></tr>"
+                for x in c["cross_checks"]
+            )
+            cross_html = (
+                '<div class="card"><header><h2>Other compilers</h2></header><div class="body">'
+                '<div class="tablewrap"><table class="grid"><thead><tr><th>Compiler</th><th>Result</th><th>Version</th><th class="r">Date</th></tr></thead>'
+                f'<tbody>{cross_rows}</tbody></table></div></div></div>'
+            )
 
         pass_hits = passm.match_claim_passes(c, max_passes=3)
         c2_html = ""
@@ -1998,6 +2129,22 @@ class LibraryApp:
                 '<label class="fld">Note (optional)<input type="text" name="note" placeholder="What changed in your diff?"></label>'
                 '<button type="submit" class="btn">Record result</button></form></div></div>'
             )
+            rec_opts = "".join(
+                f'<option value="{kind}:{r["record_id"]}">{label}: {ui.esc(r["verdict"])} on {ui.esc(r["target"])}'
+                + (f' ({ui.esc(r["by"])})' if user["is_admin"] else "") + "</option>"
+                for kind, label, rows in (("applied", "Result", recs["applied"]), ("match", "Match", recs["matches"]))
+                for r in rows
+            )
+            shown = len(recs["applied"]) + len(recs["matches"])
+            total = recs["applied_total"] + recs["matches_total"]
+            withdraw_block = (
+                f'<div class="card"><div class="body"><details class="fold"><summary>{"Admin: withdraw a record" if user["is_admin"] else "Withdraw your record"}</summary>'
+                f'<form class="f" method="post" action="/claim/{ui.esc(c["id"])}/withdraw">{csrf_in}'
+                f'<label class="fld">Record<select name="record">{rec_opts}</select></label>'
+                + (f'<p class="small muted">Newest {shown} of {total}. Use the API for older ones.</p>' if total > shown else "")
+                + '<label class="fld">Reason (optional)<input type="text" name="reason" maxlength="300" placeholder="Posted against the wrong claim"></label>'
+                '<button type="submit" class="btn bad">Withdraw</button></form></details></div></div>'
+            ) if rec_opts else ""
             cp_hint = (
                 '<label class="fld">Counter-probe JSON (required for measured claims)<textarea class="code" name="counter_probe_json" placeholder="{&quot;mode&quot;:&quot;synthetic&quot;, ...}"></textarea></label>'
                 if c["kind"] == "measured" else ""
@@ -2023,7 +2170,7 @@ class LibraryApp:
                 '<label class="fld">Note (optional)<input type="text" name="note" maxlength="300" placeholder="Same underlying codegen rule"></label>'
                 '<button type="submit" class="btn">Fold as duplicate</button></form></details></div></div>'
             ) if (can_edit and not c.get("duplicate_of")) else ""
-            actions_html = confirm_block + applied_block + challenge_block + dup_block + retire_block
+            actions_html = confirm_block + applied_block + withdraw_block + challenge_block + dup_block + retire_block
         else:
             can_edit = False
             actions_html = (
@@ -2047,6 +2194,7 @@ class LibraryApp:
             + also_html
             + '</div></div>'
             + probe_html
+            + cross_html
             + c2_html
             + activity_html
             + '</div><div class="stack">'
@@ -2965,6 +3113,14 @@ class LibraryApp:
                 f'<div><div class="pk">Citation</div><div class="pv mono small">{ui.esc(ident.get("cite") or "—")}</div></div>'
                 '</div></div></div>'
             )
+        elif ident.get("inside"):
+            ins = ident["inside"]
+            ins_q = f"?project={urllib.parse.quote(ins['project'])}"
+            prov_card = (
+                f'<div class="notice warn">{ui.esc(ident["note"])} — '
+                f'<a class="mono" href="/fn/{ui.esc(ins["target"])}{ui.esc(ins_q)}">Open {ui.esc(ins["address"])}</a></div>'
+            )
+        prov_card += self._other_matches_html(ident)
 
         rm_card = ""
         if b.get("roadmaps"):
@@ -3119,7 +3275,7 @@ class LibraryApp:
                 flds = "".join(f"<tr><td class='mono'>{ui.esc(str(fl.get('offset', '')))}</td><td class='mono'>{ui.esc(str(fl.get('type', '')))}</td><td class='mono'>{ui.esc(str(fl.get('name', '')))}</td></tr>" for fl in (tres.get("fields") or []))
                 detail_html = (
                     f'<div class="card"><header><h2>Type: <span class="mono">{ui.esc(tres["name"])}</span></h2>'
-                    f'<div class="pg-res-actions"><span class="pill">{ui.esc(tres["kind"])} · {tres.get("size") if tres.get("size") is not None else "?"} B</span>'
+                    f'<div class="pg-res-actions"><span class="pill">{ui.esc(tres["kind"])} · {ui.esc(tres["size"]) if tres.get("size") is not None else "?"} B</span>'
                     f'<a class="btn sm" href="/facts/types/diff?name={ui.esc(urllib.parse.quote(tres["name"]))}">Diff Across Games &rarr;</a></div></header><div class="body">'
                     f'<p class="small"><strong>Header:</strong> <span class="mono">{ui.esc(tres.get("header") or "—")}</span> · <strong>Bases:</strong> {ui.esc(", ".join(str(b) for b in (tres.get("bases") or [])) or "—")}</p>'
                     '<div class="tablewrap"><table class="grid"><thead><tr><th>Offset</th><th>Type</th><th>Field</th></tr></thead>'
@@ -3144,13 +3300,13 @@ class LibraryApp:
                         f'<div class="small"><strong class="mono">{ui.esc(fn["name"])}</strong> · unit <a class="mono" href="/facts?{fp_u}unit={ui.esc(urllib.parse.quote(fn["unit"]))}">{ui.esc(fn["unit"])}</a> · compiler <span class="mono">{ui.esc(fn["toolchain"])}</span></div></div>'
                         f'<a class="btn primary sm" href="/fn/{ui.esc(fn["target_ref"])}{fp_q}">Open briefing</a>'
                         '</div>'
-                    )
+                    ) + self._other_matches_html(fres)
                 except store.StoreError as e:
                     inside = e.extra.get("inside")
                     if inside:
                         ip = inside.get("project") or proj_q
                         iq = f"?project={urllib.parse.quote(ip)}" if ip else ""
-                        exact_html = f'<div class="notice warn">{ui.esc(e.message)} — <a class="mono" href="/fn/{ui.esc(inside["target"])}{iq}">Open {ui.esc(inside["address"])}</a></div>'
+                        exact_html = f'<div class="notice warn">{ui.esc(e.message)} — <a class="mono" href="/fn/{ui.esc(inside["target"])}{iq}">Open {ui.esc(inside["address"])}</a></div>' + self._other_matches_html(e.extra)
             hits = []
             err_msg = ""
             try:
@@ -3217,6 +3373,24 @@ class LibraryApp:
             + '<div class="stack">' + search_card + detail_html + units_card + '</div>'
         )
         return self._page("Symbols", body, "facts", theme, density, user=user)
+
+    @staticmethod
+    def _other_matches_html(res: dict[str, Any]) -> str:
+        """The other names of a folded address, and the other projects that match an address asked without a project."""
+        out = ""
+        count = int(res.get("names_at_address") or 0)
+        if count > 1:
+            names = "".join(f'<li class="mono">{ui.esc(n)}</li>' for n in res.get("other_names") or [])
+            out += (f'<div class="notice small">{count:,} names share this address (identical functions are folded by the linker). '
+                    f'Others include:<ul>{names}</ul></div>')
+        others = res.get("other_projects") or []
+        if others:
+            rows = "".join(
+                f'<li><a class="mono" href="/fn/{ui.esc(o["target"])}?project={ui.esc(urllib.parse.quote(o["project"]))}">{ui.esc(o["project"])}</a> '
+                f'<span class="mono">{ui.esc(o["name"])}</span> · {"starts here" if o["match"] == "exact" else ui.esc(o["offset"]) + " inside it"}</li>'
+                for o in others)
+            out += f'<div class="notice warn small">Other projects also match this address:<ul>{rows}</ul></div>'
+        return out
 
     def render_facts_twins(self, query: dict[str, list[str]], theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         all_dbs = factsm.list_facts_dbs(self.facts_path) if self.facts_path else []
@@ -3588,7 +3762,7 @@ class LibraryApp:
             + "".join(entries)
             + "</feed>\n"
         )
-        return xml.encode("utf-8")
+        return _XML_BAD_RE.sub("", xml).encode("utf-8")
 
     def render_rubric_html(self, theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         r = self.profile.rubric or {}
@@ -4217,6 +4391,9 @@ def make_handler(app: LibraryApp):
                 return self._send(st, body, "text/html; charset=utf-8")
             if path == "/sections":
                 return self._send(200, app.render_sections(theme, density, user=user), "text/html; charset=utf-8")
+            if path == "/cross-checks":
+                st, body = app.render_cross_checks(query, theme, density, user=user)
+                return self._send(st, body, "text/html; charset=utf-8")
             if path.startswith("/claim/"):
                 rest = path[7:].strip("/")
                 parts = rest.split("/")
@@ -4580,7 +4757,7 @@ def make_handler(app: LibraryApp):
             if path.startswith("/claim/"):
                 rest = path[7:]
                 parts = rest.split("/", 1)
-                if len(parts) == 2 and parts[1] in ("confirm", "applied", "challenge", "retire", "edit", "duplicate"):
+                if len(parts) == 2 and parts[1] in ("confirm", "applied", "withdraw", "challenge", "retire", "edit", "duplicate"):
                     cid, act = parts
                     user, _ = self._require_web_post(form, theme, density)
                     if not user:
@@ -4595,6 +4772,16 @@ def make_handler(app: LibraryApp):
                                 "verdict": _f1(form, "verdict"),
                                 "note": _f1(form, "note"),
                             }))
+                        elif act == "withdraw":
+                            kind, _, rec_id = _f1(form, "record").partition(":")
+                            if kind == "applied":
+                                app.run_web_write(user, lambda conn, actor: store.withdraw_applied(conn, actor, {
+                                    "id": cid, "record_id": rec_id, "reason": _f1(form, "reason")}))
+                            elif kind == "match":
+                                app.run_web_write(user, lambda conn, actor: store.withdraw_match(conn, actor, {
+                                    "id": cid, "record_id": rec_id, "reason": _f1(form, "reason")}))
+                            else:
+                                raise store.StoreError(400, "choose a record to withdraw.")
                         elif act == "retire":
                             app.run_web_write(user, lambda conn, actor: store.retire_claim(conn, actor, {
                                 "id": cid,

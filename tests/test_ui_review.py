@@ -226,7 +226,9 @@ class ShownStateTests(unittest.TestCase):
         server.PASS_CACHE_MIN_SECONDS = 0
         ids = lambda: set(re.findall(r"L\d+", json.dumps(app.pass_atlas(self.conn))))
         self.assertEqual(ids(), {a})
+        self.conn.execute("BEGIN")      # (as odl sync does: guards are lifted inside one transaction)
         store.renumber_ids(self.conn, self.boss, {a: "L0777"})
+        self.conn.execute("COMMIT")
         self.assertEqual(ids(), {"L0777"})
 
     def test_a_label_of_two_teams_is_not_called_missing(self):

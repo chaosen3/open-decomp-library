@@ -28,6 +28,7 @@ class PipelineImportersTests(unittest.TestCase):
         self.assertEqual(plan[0]["matched_before"], 1)
         self.assertEqual(plan[0]["matched_in_source"], 2)
         self.assertEqual(plan[0]["to_update"], ["0x008d8650"])
+        self.assertEqual(plan[0]["to_confirm"], [])
         self.assertEqual(plan[1]["to_update"], [])
 
     def test_scan_matched_targets_and_sync_roadmap_progress(self):

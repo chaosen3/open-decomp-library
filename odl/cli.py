@@ -7,8 +7,13 @@ Subcommands:
   odl decompme <SLUG_OR_URL> [--isa PACK] [--toolchain TC] [--url URL] [--no-query] [--explain] [--json]
   odl watch <PATH...> [--cmd CMD] [--diff-file FILE] [--isa PACK] [--toolchain TC] [--url URL] [--no-query] [--once]
   odl skill [--install DIR]
+  odl my-records [--claim ID] [--target REF] [--limit N] [--url URL]
+  odl withdraw-applied (<CLAIM_ID> --target REF | --record-id N) --model MODEL [--reason TEXT] [--url URL]
+  odl withdraw-match <RECORD_ID> --model MODEL [--reason TEXT] [--url URL]
   odl toolchains [--toolchains FILE] [--json]
   odl probe validate <PATH> | verify <PATH> [--toolchains FILE] [--show-asm] [--json]
+  odl cross-check --from TC --to TC [--url URL | --claims FILE] [--out FILE] [--submit]
+  odl cross-check --from-file FILE [--submit --url URL]
   odl init --db FILE [--profile commons] [--seed-probes DIR] [--seed-roadmaps FILE] [--admin LOGIN]
   odl key create --db FILE --login LOGIN [--label LABEL] [--checker]
   odl import-facts --format spore-names|spore-repo|objdiff-report --input FILE --out facts.sqlite3 [--profile spore]
@@ -21,7 +26,9 @@ import argparse
 import json
 import os
 import pathlib
+import sqlite3
 import sys
+import time
 
 from . import (
     __version__,
@@ -29,9 +36,11 @@ from . import (
     bisect as bisectm,
     checker as checkerm,
     companion as compm,
+    crosscheck as crossm,
     diff as diffm,
     facts as factsm,
     fingerprint as fpm,
+    matching as matchm,
     importers as impm,
     isa as isam,
     probe as probem,
@@ -159,6 +168,15 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         r = c.get("results") or {}
         diag = " [diagnostic-only]" if "diagnostic-only" in (c.get("tags") or []) else ""
         print(f"  {c.get('id')}  overlap={c.get('overlap')}  match={r.get('matched', 0)}  [{c.get('status')}]{diag}  {c.get('title')}")
+        if c.get("fix"):
+            print(f"    fix: {c['fix']}")
+    others = [c for c in res.get("cross_checked") or [] if not c.get("also_in_results")]
+    if others:
+        print("rules of other compilers whose probe also holds here:")
+    for c in others:
+        x = c["cross_check"]
+        print(f"  {c.get('id')}  written for {x['written_for']}, checked on {x['toolchain']} {x['created_at'][:10]}"
+              f"{' (older revision)' if x['stale'] else ''}  {c.get('title')}")
         if c.get("fix"):
             print(f"    fix: {c['fix']}")
     return 0
@@ -486,6 +504,45 @@ def _cmd_record_match(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _records_call(url: str, tool: str, body: dict[str, Any], key: str) -> dict[str, Any]:
+    """A call of a tool that servers up to 0.5.14 do not have."""
+    res = checkerm._api_call(url, tool, body, key)
+    if str(res.get("error") or "").startswith("unknown tool"):
+        res["error"] = f"{url} does not know {tool}: it runs odl 0.5.14 or older"
+    return res
+
+
+def _cmd_my_records(args: argparse.Namespace) -> int:
+    url = (args.url or os.environ.get("ODL_URL") or "https://odl.hashemlabs.com").strip()
+    key = (os.environ.get("ODL_API_KEY") or "").strip()
+    if not key:
+        print("odl my-records requires ODL_API_KEY in the environment (mint one at /keys).", file=sys.stderr)
+        return 2
+    res = _records_call(url, "my_records", {"claim": args.claim, "target": args.target, "limit": args.limit}, key)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_withdraw(args: argparse.Namespace) -> int:
+    """`withdraw-applied` and `withdraw-match`."""
+    url = (args.url or os.environ.get("ODL_URL") or "https://odl.hashemlabs.com").strip()
+    key = (os.environ.get("ODL_API_KEY") or "").strip()
+    if not key:
+        print(f"odl {args.cmd} requires ODL_API_KEY in the environment (mint one at /keys).", file=sys.stderr)
+        return 2
+    payload = {"reason": args.reason, "model": args.model, "harness": args.harness}
+    if args.cmd == "withdraw-applied":
+        if not args.record_id and not (args.claim_id and args.target):
+            print("odl withdraw-applied needs a claim ID and --target, or --record-id.", file=sys.stderr)
+            return 2
+        payload.update(id=args.claim_id, target=args.target, record_id=args.record_id)
+    else:
+        payload["record_id"] = args.record_id
+    res = _records_call(url, args.cmd.replace("-", "_"), payload, key)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
 def _cmd_probe(args: argparse.Namespace) -> int:
     paths = probem.load_probe_files(args.path)
     if not paths:
@@ -570,6 +627,7 @@ def _cmd_prove(args: argparse.Namespace) -> int:
             model=args.model or "",
             add_tags=(args.add_tags or "").split(","),
             drop_tags=(args.drop_tags or "").split(","),
+            no_effect=args.no_effect,
         )
     except Exception as e:
         print(f"prove error: {e}", file=sys.stderr)
@@ -640,7 +698,38 @@ def _cmd_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def _import_names_csv(args: argparse.Namespace) -> int:
+    if not args.profile:
+        print("import-facts error: --format names-csv needs --profile <the project the names belong to>", file=sys.stderr)
+        return 1
+    try:
+        try:
+            prof = profm.load_profile(args.profile)
+            if not (isinstance(prof.id, str) and isinstance(prof.title, str)):
+                raise TypeError
+            prof.suggest_toolchain()                        # reads the sections and the flag variants
+        except (KeyError, TypeError, AttributeError, RecursionError):       # --profile may be the path of any JSON file
+            raise ValueError(f"{args.profile} is not a profile") from None
+        res = impm.import_names_csv(
+            args.input, args.out,
+            profile=prof,
+            toolchain=args.toolchain or "",
+            source_label=args.source or "",
+            licence=args.licence or "",
+            credit=args.credit or "",
+        )
+    except (ValueError, OSError, sqlite3.Error) as e:
+        print(f"import-facts error: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _cmd_import_facts(args: argparse.Namespace) -> int:
+    if args.format == "names-csv":
+        return _import_names_csv(args)
+    if args.profile is None:
+        args.profile = "spore"
     if args.format == "spore-names":
         prof = profm.load_profile(args.profile or "spore")
         res = impm.import_spore_names(args.input, args.out, profile=prof, objdiff_path=args.objdiff)
@@ -737,7 +826,8 @@ def _cmd_sync_roadmaps(args: argparse.Namespace) -> int:
     def _report(plan: list[dict[str, object]], updated: int, touched: list[str]) -> None:
         print(json.dumps({
             "scanned_matched": len(matched), "ok": True, "dry_run": dry,
-            "updated": updated, "roadmaps_touched": touched, "plan": plan,
+            "updated": updated, "roadmaps_touched": touched,
+            "plan": plan,
         }, indent=2))
 
     if args.db:
@@ -748,15 +838,17 @@ def _cmd_sync_roadmaps(args: argparse.Namespace) -> int:
             if dry:
                 _report(plan, 0, [])
                 return 0
+            store.init_db(conn)  # upgrade an older database before writing to it
             m = store.ensure_member(conn, args.actor, trusted=True, is_admin=True)
             actor = store.Actor(member_id=m["id"], login=m["login"], is_admin=True, model="sync", harness="odl sync-roadmaps")
             updated, touched = 0, []
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for p in plan:
-                    if not p["to_update"]:
+                    todo = p["to_update"] + p["to_confirm"]
+                    if not todo:
                         continue
-                    res = store.sync_roadmap_progress(conn, actor, {"matched": p["to_update"], "roadmap_id": p["roadmap_id"]})
+                    res = store.sync_roadmap_progress(conn, actor, {"matched": todo, "roadmap_id": p["roadmap_id"]})
                     updated += int(res.get("updated") or 0)
                     touched.extend(res.get("roadmaps_touched") or [])
                 conn.execute("COMMIT")
@@ -778,36 +870,47 @@ def _cmd_sync_roadmaps(args: argparse.Namespace) -> int:
         print(json.dumps({"scanned_matched": len(matched), "ok": False, "error": f"{what}: {res.get('error') or res}"}, indent=2))
         return 1
 
-    # Ask the server which targets each roadmap lists, and send only those: a whole-repo scan in one
+    def _call(tool: str, body: dict[str, object]) -> dict[str, object]:
+        """One API call. At the server's rate limit, wait as long as it says and try again."""
+        for _ in range(5):
+            res = checkerm._api_call(url, tool, body, key)
+            wait = res.get("retry_after")
+            if res.get("ok") or not isinstance(wait, (int, float)):
+                break
+            print(f"odl sync-roadmaps: {res.get('error')} Waiting.", file=sys.stderr)
+            time.sleep(min(60, max(1, wait)))
+        return res
+
+    # Ask the server which targets each roadmap lists, and send only those that need a write: a whole-repo scan in one
     # request is refused as too large (tens of thousands of addresses against a 256 KB body limit).
     if rid:
         ids = [rid]
     else:
-        lst = checkerm._api_call(url, "list_roadmaps", {"status": "active"}, key)
+        lst = _call("list_roadmaps", {"status": "active"})
         if not isinstance(lst.get("roadmaps"), list):
             return _fail("list_roadmaps", lst)
         ids = [str(r["id"]) for r in lst["roadmaps"]]
     rms = []
     for i in ids:
-        got = checkerm._api_call(url, "get_roadmap", {"id": i, "detail": "full"}, key)
+        got = _call("get_roadmap", {"id": i, "detail": "full"})
         if not isinstance(got.get("roadmap"), dict):
             return _fail(f"get_roadmap {i}", got)
         rms.append(got["roadmap"])
     plan = impm.plan_roadmap_sync(matched, rms)
     updated, touched = 0, []
     if not dry:
-        for p in plan:
-            todo = p["to_update"]
-            for at in range(0, len(todo), _SYNC_CHUNK):
-                res = checkerm._api_call(url, "sync_roadmap", {
-                    "matched": todo[at:at + _SYNC_CHUNK], "roadmap_id": p["roadmap_id"],
-                    "model": "sync", "harness": "odl sync-roadmaps",   # every write names what made it
-                }, key)
-                if not res.get("ok"):
-                    return _fail(f"sync_roadmap {p['roadmap_id']}", res)
-                updated += int(res.get("updated") or 0)
-            if todo:
-                touched.append(p["roadmap_id"])
+        # One list for all roadmaps, because the server limits writes a minute; without a roadmap_id it applies the
+        # list to every active roadmap, which are the ones planned here.
+        todo = sorted({t for p in plan for t in p["to_update"] + p["to_confirm"]})
+        for at in range(0, len(todo), _SYNC_CHUNK):
+            res = _call("sync_roadmap", {
+                "matched": todo[at:at + _SYNC_CHUNK], **({"roadmap_id": rid} if rid else {}),
+                "model": "sync", "harness": "odl sync-roadmaps",   # every write names what made it
+            })
+            if not res.get("ok"):
+                return _fail(f"sync_roadmap after {at} of {len(todo)} targets (run the command again to send the rest)", res)
+            updated += int(res.get("updated") or 0)
+        touched = [p["roadmap_id"] for p in plan if p["to_update"]]
     _report(plan, updated, touched)
     return 0
 
@@ -837,6 +940,45 @@ def _cmd_checker(args: argparse.Namespace) -> int:
         return 1 if res["failed"] else 0
     checkerm.run_loop(url, key, reg, interval=args.interval, dry_run=args.dry_run, toolchain_filter=args.toolchain or "")
     return 0
+
+
+def _cmd_cross_check(args: argparse.Namespace) -> int:
+    url = (args.url or os.environ.get("ODL_URL") or "").strip()
+    key = (os.environ.get("ODL_CHECKER_KEY") or os.environ.get("ODL_API_KEY") or "").strip()
+    if args.submit and not (url and key):
+        print("odl cross-check --submit requires --url (or ODL_URL), and ODL_CHECKER_KEY (or ODL_API_KEY) in the environment.", file=sys.stderr)
+        return 2
+    server = crossm.Server(url, key) if url else None
+    try:
+        if args.from_file:
+            res = crossm.post_file(args.from_file, server if args.submit else None, force=args.force)
+        else:
+            if not args.source or not args.target:
+                print("odl cross-check requires --from and --to, or --from-file.", file=sys.stderr)
+                return 2
+            if not args.claims and not url:
+                print("odl cross-check requires --claims FILE or --url (or ODL_URL).", file=sys.stderr)
+                return 2
+            reg = tcm.discover_toolchains(config_path=args.toolchains)
+            tc = tcm.resolve_toolchain(args.target, reg)
+            if tc is None:
+                print(f"toolchain {args.target!r} not found locally (available: {', '.join(sorted(reg)) or 'none'}).", file=sys.stderr)
+                return 2
+            tc = crossm.target(tc)
+            if any(matchm.own_compiler(args.source, name, tc.version) for name in (tc.id, *tc.aliases)):
+                print("--from and --to name the same compiler here; use odl checker for a claim's own compiler. If they are two "
+                      "compilers, give the target its own entry in a toolchains file.", file=sys.stderr)
+                return 2
+            raw = json.loads(pathlib.Path(args.claims).read_text(encoding="utf-8")) if args.claims else crossm.fetch_claims(url, key)
+            res = crossm.run(
+                crossm.select_claims(raw, args.source), tc, server=server, submit=args.submit, out_path=args.out,
+                force=args.force, limit=args.limit, jobs=args.jobs,
+            )
+    except (crossm.CrossCheckError, OSError, ValueError) as e:
+        print(f"cross-check error: {e}", file=sys.stderr)
+        return 1
+    print("done: " + " ".join(f"{k}={v}" for k, v in {**res.pop("counts"), **res}.items()))
+    return 1 if res["failed"] else 0
 
 
 def _cmd_checker_relay(args: argparse.Namespace) -> int:
@@ -1067,6 +1209,24 @@ def main(argv: list[str] | None = None) -> int:
     p_rm.add_argument("--harness", default="odl-cli", help="Harness attribution")
     p_rm.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
 
+    p_my = sub.add_parser("my-records", help="List your own applied and match records, withdrawn ones marked")
+    p_my.add_argument("--claim", default="", help="Only records on this claim ID")
+    p_my.add_argument("--target", default="", help="Only records for this target ref")
+    p_my.add_argument("--limit", type=int, default=50, help="Newest N of each kind (max 200)")
+    p_my.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
+
+    p_wa = sub.add_parser("withdraw-applied", help="Withdraw an applied record you posted (admins: anyone's, with --record-id)")
+    p_wa.add_argument("claim_id", nargs="?", default="", help="ODL claim ID the record is on (e.g. L0001)")
+    p_wa.add_argument("--target", default="", help="Target ref the record is for")
+    p_wa.add_argument("--record-id", default="", help="Record number from `odl my-records`, instead of claim ID and --target")
+    p_wm = sub.add_parser("withdraw-match", help="Withdraw a match record you posted (admins: anyone's)")
+    p_wm.add_argument("record_id", help="Record number from `odl my-records` (12 or M12)")
+    for p_w in (p_wa, p_wm):
+        p_w.add_argument("--reason", default="", help="Optional short reason (max 300 chars, public)")
+        p_w.add_argument("--model", required=True, help="Model attribution")
+        p_w.add_argument("--harness", default="odl-cli", help="Harness attribution")
+        p_w.add_argument("--url", default=os.environ.get("ODL_URL", "https://odl.hashemlabs.com"))
+
     p_prv = sub.add_parser("prove", help="One-command clean-room A/B probe authoring: compile -> synthesize regexes -> validate -> write/submit")
     p_prv.add_argument("--toolchain", required=True, help="Target toolchain slug (e.g. x64/msvc-17.00, ppc/mwcc-2.4.7, mips/ido-5.3, arm/agbcc)")
     p_prv.add_argument("--source-a", required=True, help="Side A C/C++ file path or inline clean-room source")
@@ -1081,6 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prv.add_argument("--fix", default="", help="Actionable fix prescription")
     p_prv.add_argument("--notes", default="", help="Clean-room prose explanation")
     p_prv.add_argument("--sections", default="", help="Comma-separated section slugs (defaults to toolchain)")
+    p_prv.add_argument("--no-effect", action="store_true", help="Record a null result: A and B must compile to the same code (refused if they differ, a side does not compile, or a listing is cut short). Handlers and tables of the function are compared too; the contents of named data it uses are not")
     p_prv.add_argument("--add-tags", default="", help="Comma-separated symptom/pattern ids to add to the detected ones (see `odl isa show <pack>`)")
     p_prv.add_argument("--drop-tags", default="", help="Comma-separated detected symptom/pattern ids to leave out")
     p_prv.add_argument("--url", default="", help="ODL base URL for remote air-gapped compilation & submission")
@@ -1119,13 +1280,15 @@ def main(argv: list[str] | None = None) -> int:
     p_kc.add_argument("--checker", action="store_true")
 
     p_imp = sub.add_parser("import-facts", help="Build a read-only facts.sqlite3 from project symbols")
-    p_imp.add_argument("--format", required=True, choices=["spore-names", "spore-repo", "objdiff-report", "units-json", "linker-map", "f4-index", "c2-csv", "portboard", "dtk", "pdb", "splat", "pret", "switch-csv", "cro"])
-    p_imp.add_argument("--input", required=True)
+    p_imp.add_argument("--format", required=True, choices=["spore-names", "spore-repo", "objdiff-report", "units-json", "linker-map", "f4-index", "c2-csv", "portboard", "dtk", "pdb", "splat", "pret", "switch-csv", "cro", "names-csv"])
+    p_imp.add_argument("--input", required=True, help="File or folder to read. For --format names-csv: a clone of cp2077-symbols, or a CSV with the columns ea and name and optionally kind, class, size, tier, toolchain, source (the last five need kind). Any other column, or one that is there twice, is an error; to keep a column of your own, start its name with x_ and it is ignored")
     p_imp.add_argument("--out", required=True)
-    p_imp.add_argument("--profile", default="spore")
+    p_imp.add_argument("--profile", default=None, help="Project profile or name (default: spore; --format names-csv has no default and needs one)")
     p_imp.add_argument("--objdiff", default="")
     p_imp.add_argument("--splits", default="", help="Optional decomp-toolkit splits.txt for --format dtk")
-    p_imp.add_argument("--credit", default="", help="Optional provenance credit string for --format dtk|pdb|linker-map")
+    p_imp.add_argument("--credit", default="", help="Optional provenance credit string for --format dtk|pdb|linker-map|names-csv")
+    p_imp.add_argument("--source", default="", help="Name and version of the data's source for --format names-csv (default: the side file <csv name>.meta.json, or the clone)")
+    p_imp.add_argument("--licence", "--license", dest="licence", default="", help="Licence of the data for --format names-csv (default: the side file, or the LICENSE of the clone)")
     p_imp.add_argument("--image-base", default="", help="Optional hex image base override for --format pdb (e.g. 0x00400000, 0x82000000, 0x140000000)")
     p_imp.add_argument("--symbols", default="", help="Optional f4decomp_symbols.json for --format f4-index")
     p_imp.add_argument("--unit-sets", default="", help="Optional pdb_unit_sets.json for --format f4-index")
@@ -1150,6 +1313,19 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--interval", type=int, default=60, help="Polling interval in seconds")
     p_chk.add_argument("--toolchain", default="", help="Only verify probes for this toolchain slug")
     p_chk.add_argument("--toolchains", help="Path to a toolchains.json registry")
+
+    p_xc = sub.add_parser("cross-check", help="Run one compiler's probes on another local compiler and record which rules hold there")
+    p_xc.add_argument("--from", dest="source", default="", help="Compiler the rules were written for, e.g. x64/msvc-17.00")
+    p_xc.add_argument("--to", dest="target", default="", help="Local compiler to run them on, e.g. x64/msvc-19.29")
+    p_xc.add_argument("--url", default="", help="ODL server to read claims from and post to (or ODL_URL)")
+    p_xc.add_argument("--claims", default="", help="Read claims from a local /export/bundle.json file instead")
+    p_xc.add_argument("--toolchains", help="Path to a toolchains.json registry")
+    p_xc.add_argument("--out", default="", help="Write results to this JSON file; run again with the same file to resume")
+    p_xc.add_argument("--from-file", default="", help="Use the results in this file (odl.cross_checks.v1) instead of compiling")
+    p_xc.add_argument("--submit", action="store_true", help="Post results (needs a checker or admin key); without it nothing is posted")
+    p_xc.add_argument("--force", action="store_true", help="Also run and post rules already cross-checked at their current revision")
+    p_xc.add_argument("--limit", type=int, default=0, help="Run at most this many rules")
+    p_xc.add_argument("--jobs", type=int, default=4, help="Compiles to run at once (default 4)")
 
     p_rel = sub.add_parser("checker-relay", help="Network-only sidecar relay: polls ODL and dispatches jobs via /spool (zero compilers)")
     p_rel.add_argument("--url", default="", help="ODL server URL (or ODL_URL)")
@@ -1213,6 +1389,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_applied(args)
     if args.cmd == "record-match":
         return _cmd_record_match(args)
+    if args.cmd == "my-records":
+        return _cmd_my_records(args)
+    if args.cmd in ("withdraw-applied", "withdraw-match"):
+        return _cmd_withdraw(args)
     if args.cmd == "prove":
         return _cmd_prove(args)
     if args.cmd == "init":
@@ -1229,6 +1409,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_distill_board(args)
     if args.cmd == "checker":
         return _cmd_checker(args)
+    if args.cmd == "cross-check":
+        return _cmd_cross_check(args)
     if args.cmd == "checker-relay":
         return _cmd_checker_relay(args)
     if args.cmd == "checker-worker":
