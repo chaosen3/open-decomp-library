@@ -10,7 +10,24 @@ import tempfile
 import unittest
 from unittest import mock
 
-from odl import diff, isa, matching, pdb_reader, profiles, server, toolchains
+from odl import (
+    bisect as bisectm,
+    c2_passes,
+    companion,
+    diff,
+    fingerprint,
+    importers,
+    isa,
+    matching,
+    mcp,
+    passes,
+    pdb_reader,
+    playground,
+    profiles,
+    server,
+    store,
+    toolchains,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -396,6 +413,156 @@ class Msvc1916And1929DetectorParityTests(unittest.TestCase):
                 py = diff.analyse_diff(self.CASES[name][0], pack)
                 self.assertEqual(sorted(got["s"]), sorted(py["symptoms"]), f"symptom mismatch on {name}")
                 self.assertEqual(sorted(got["p"]), sorted(py["patterns"]), f"pattern mismatch on {name}")
+
+
+class ModernMsvcEngineWiringTests(unittest.TestCase):
+    def test_playground_supports_1916_and_1929_presets_and_aliases(self):
+        self.assertEqual(playground.TOOLCHAIN_ISA_MAP.get("x64/msvc-19.16"), "x64-msvc")
+        self.assertEqual(playground.TOOLCHAIN_ISA_MAP.get("x64/msvc-19.29"), "x64-msvc")
+        for alias, want in (
+            ("x64/msvc-2017", "x64/msvc-19.16"),
+            ("x64/vc15", "x64/msvc-19.16"),
+            ("x64/msvc-2019", "x64/msvc-19.29"),
+            ("x64/vc16", "x64/msvc-19.29"),
+        ):
+            req = playground.validate_playground_request({
+                "toolchain": alias,
+                "symbol": "probe_fn",
+                "flags": "/O2 /GS-",
+                "source_a": 'extern "C" int probe_fn(int x) { return x + 1; }\n',
+            })
+            self.assertEqual(req["toolchain"], want, alias)
+            self.assertEqual(req["isa_pack"], "x64-msvc")
+
+        preset_tcs = {p["toolchain"] for p in playground.PLAYGROUND_PRESETS}
+        self.assertIn("x64/msvc-19.16", preset_tcs)
+        self.assertIn("x64/msvc-19.29", preset_tcs)
+
+    def test_fingerprint_modern_suite_covers_1700_1916_1929(self):
+        self.assertIn("x64-msvc-modern", fingerprint.FINGERPRINT_SUITES)
+        suite = fingerprint.FINGERPRINT_SUITES["x64-msvc-modern"]
+        self.assertEqual(suite["isa"], "x64-msvc")
+        tcs = {c["toolchain"] for c in suite["cells"]}
+        self.assertEqual(tcs, {"x64/msvc-17.00", "x64/msvc-19.16", "x64/msvc-19.29"})
+        for cell in suite["cells"]:
+            norm = playground.validate_playground_request({
+                "toolchain": cell["toolchain"],
+                "symbol": "probe_fn",
+                "flags": cell["flags"],
+                "flags_b": cell["flags"],
+                "source_a": 'extern "C" int probe_fn(int x) { return x; }\n',
+            })
+            self.assertEqual(norm["isa_pack"], "x64-msvc")
+
+    def test_companion_and_bisect_route_1916_1929_and_preserve_1700(self):
+        self.assertEqual(companion.map_decompme_target("win64", "msvc_19.16"), ("x64-msvc", "x64/msvc-19.16"))
+        self.assertEqual(companion.map_decompme_target("win64", "vs2017"), ("x64-msvc", "x64/msvc-19.16"))
+        self.assertEqual(companion.map_decompme_target("win64", "vc15"), ("x64-msvc", "x64/msvc-19.16"))
+        self.assertEqual(companion.map_decompme_target("win64", "msvc_19.29"), ("x64-msvc", "x64/msvc-19.29"))
+        self.assertEqual(companion.map_decompme_target("win64", "vs2019"), ("x64-msvc", "x64/msvc-19.29"))
+        self.assertEqual(companion.map_decompme_target("win64", "vc16"), ("x64-msvc", "x64/msvc-19.29"))
+        self.assertEqual(companion.map_decompme_target("win64", "msvc"), ("x64-msvc", "x64/msvc-17.00"))
+        self.assertEqual(companion.map_decompme_target("win64", "msvc17.00"), ("x64-msvc", "x64/msvc-17.00"))
+
+        p17 = bisectm.resolve_bisect_profile("x64/msvc-17.00")
+        p16 = bisectm.resolve_bisect_profile("x64/msvc-19.16")
+        p29 = bisectm.resolve_bisect_profile("x64/msvc-19.29")
+        g17 = dict(p17["groups"])
+        g16 = dict(p16["groups"])
+        g29 = dict(p29["groups"])
+        self.assertNotIn("/Ob3", g17["inline"])
+        self.assertNotIn("/arch:AVX2", g17["arch"])
+        self.assertIn("/arch:AVX2", g16["arch"])
+        self.assertNotIn("/Ob3", g16["inline"])
+        self.assertIn("/Ob3", g29["inline"])
+        self.assertIn("/arch:AVX2", g29["arch"])
+
+    def test_c2_passes_and_unified_atlas_cover_modern_1916_1929_idioms(self):
+        self.assertIn("19.29", passes.FAMILY_BY_ID["msvc"].eras)
+        by_id = {p.id: p for p in passes.ALL_PASSES if p.family == "msvc"}
+        self.assertIn("/Ob3", by_id["inline-ltcg"].flags)
+        self.assertIn("/arch:AVX2", by_id["float-simd"].flags)
+
+        for claim, want_pass in (
+            ({"isa_pack": "x64-msvc", "sections": ["x64/msvc-19.29"], "symptoms": ["eh-frame"],
+              "title": "MSVC 19.29 /EHsc emits __CxxFrameHandler4 (FH4) without -2 state slot"}, "eh-unwind"),
+            ({"isa_pack": "x64-msvc", "sections": ["x64/msvc-19.29"], "symptoms": ["inlining"],
+              "title": "MSVC 19.29 /Ob3 inlines helper and emits speculative devirtualization"}, "inline-ltcg"),
+            ({"isa_pack": "x64-msvc", "sections": ["x64/msvc-19.29"], "patterns": ["simd-move"],
+              "title": "MSVC 19.29 /arch:AVX2 emits vfmadd231ss on ymm/xmm"}, "float-simd"),
+            ({"isa_pack": "x64-msvc", "sections": ["x64/msvc-19.29"], "symptoms": ["loop-rotation"],
+              "title": "MSVC 19.29 LurUnroll unrolls 6-plane SSE2 loop"}, "loop-strength"),
+            ({"isa_pack": "x64-msvc", "sections": ["x64/msvc-19.16"], "symptoms": ["dead-store"],
+              "title": "LateGlobalOptimizePostColor reassociates distributive multiply and RVO"}, "ssa-peeps-dse"),
+        ):
+            self.assertTrue(c2_passes.is_msvc_claim(claim))
+            hits = c2_passes.match_claim_passes(claim)
+            self.assertTrue(hits, claim["title"])
+            self.assertEqual(hits[0]["id"], want_pass, claim["title"])
+
+
+class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.td = tempfile.TemporaryDirectory()
+        cls.prof = profiles.load_profile("commons")
+        cls.app = server.LibraryApp(pathlib.Path(cls.td.name) / "odl.sqlite3", cls.prof)
+        cls.conn = store.connect(str(cls.app.db_path))
+        m = store.ensure_member(cls.conn, "seed", trusted=True, is_admin=True)
+        actor = store.Actor(member_id=m["id"], login="seed", is_admin=True, model="seed", harness="test")
+        importers.seed_synthetic_probes(cls.conn, cls.prof, REPO_ROOT / "probes" / "x64-msvc-19.16", actor)
+        importers.seed_synthetic_probes(cls.conn, cls.prof, REPO_ROOT / "probes" / "x64-msvc-19.29", actor)
+        cls.conn.commit()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.conn.close()
+        cls.td.cleanup()
+
+    def _call(self, tool: str, **args) -> dict:
+        resp = mcp.handle_rpc_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+            profile_id="commons",
+            profile_title="ODL",
+            forbidden_note="",
+            read_tools=server.READ_TOOLS,
+            executor=lambda t, a: self.app.execute_tool(t, a, None),
+        )["result"]
+        text = resp["content"][0]["text"]
+        self.assertFalse(resp["isError"], f"{tool} failed: {text}")
+        return json.loads(text)
+
+    def test_mcp_tools_end_to_end_for_1916_and_1929(self):
+        secs = self._call("list_sections", detail="full")
+        slugs = {s["slug"] for s in secs["sections"]}
+        self.assertIn("x64/msvc-19.16", slugs)
+        self.assertIn("x64/msvc-19.29", slugs)
+
+        c16 = self._call("list_claims", section="x64/msvc-19.16", limit=50)
+        c29 = self._call("list_claims", section="x64/msvc-19.29", limit=50)
+        self.assertEqual(len(c16["claims"]), 22)
+        self.assertEqual(len(c29["claims"]), 22)
+
+        ff16 = self._call("find_fix", symptoms=["branch-layout"], patterns=["cmov-vs-branch"], toolchain="x64/msvc-19.16")
+        ff29 = self._call("find_fix", symptoms=["flags"], patterns=["simd-move"], toolchain="x64/msvc-19.29")
+        self.assertTrue(ff16["results"])
+        self.assertTrue(ff29["results"])
+
+        s16 = self._call("search_library", q="minss fp:fast", toolchain="VS2017 x64")
+        s29 = self._call("search_library", q="speculative devirtualization", toolchain="VS2019 x64")
+        self.assertTrue(s16["hits"])
+        self.assertTrue(s29["hits"])
+
+        c2p = self._call("list_c2_passes", detail="full")
+        self.assertEqual(len(c2p["passes"]), 12)
+        eh = next(p for p in c2p["passes"] if p["id"] == "eh-unwind")
+        self.assertIn("__CxxFrameHandler4", eh["summary"])
+        self.assertGreater(eh["claim_count"], 0)
+
+        allp = self._call("list_compiler_passes", family="msvc", detail="full")
+        self.assertTrue(allp["passes"])
+        self.assertTrue(any("/Ob3" in p.get("flags", []) for p in allp["passes"]))
+        self.assertTrue(any("/arch:AVX2" in p.get("flags", []) for p in allp["passes"]))
 
 
 if __name__ == "__main__":

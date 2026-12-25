@@ -57,6 +57,22 @@ FINGERPRINT_SUITES: dict[str, dict[str, Any]] = {
             {"label": "MSVC 2012 x64 /O2 /arch:AVX", "toolchain": "x64/msvc-17.00", "flags": "/O2 /GS- /GR /fp:fast /arch:AVX"},
         ],
     },
+    "x64-msvc-modern": {
+        "id": "x64-msvc-modern",
+        "isa": "x64-msvc",
+        "title": "Win64 x64 MSVC Cross-Gen Sweep (2012 17.00 / 2017 19.16 / 2019 19.29)",
+        "cells": [
+            {"label": "MSVC 2012 (17.00) /O2 /fp:precise", "toolchain": "x64/msvc-17.00", "flags": "/O2 /GS- /GR- /fp:precise"},
+            {"label": "MSVC 2012 (17.00) /O2 /fp:fast", "toolchain": "x64/msvc-17.00", "flags": "/O2 /GS- /GR- /fp:fast"},
+            {"label": "MSVC 2017 (19.16) /O2 /fp:precise", "toolchain": "x64/msvc-19.16", "flags": "/O2 /GS- /GR- /fp:precise"},
+            {"label": "MSVC 2017 (19.16) /O2 /fp:fast", "toolchain": "x64/msvc-19.16", "flags": "/O2 /GS- /GR- /fp:fast"},
+            {"label": "MSVC 2017 (19.16) /O2 /arch:AVX2", "toolchain": "x64/msvc-19.16", "flags": "/O2 /GS- /GR- /fp:precise /arch:AVX2"},
+            {"label": "MSVC 2019 (19.29) /O2 /fp:precise", "toolchain": "x64/msvc-19.29", "flags": "/O2 /GS- /GR- /fp:precise"},
+            {"label": "MSVC 2019 (19.29) /O2 /fp:fast", "toolchain": "x64/msvc-19.29", "flags": "/O2 /GS- /GR- /fp:fast"},
+            {"label": "MSVC 2019 (19.29) /O2 /Ob3 /fp:fast", "toolchain": "x64/msvc-19.29", "flags": "/O2 /Ob3 /GS- /GR- /fp:fast"},
+            {"label": "MSVC 2019 (19.29) /O2 /arch:AVX2", "toolchain": "x64/msvc-19.29", "flags": "/O2 /GS- /GR- /fp:precise /arch:AVX2"},
+        ],
+    },
     "ppc-mwcc": {
         "id": "ppc-mwcc",
         "isa": "ppc-mwcc",

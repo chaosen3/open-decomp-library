@@ -36,6 +36,32 @@ BISECT_PROFILES: dict[str, dict[str, Any]] = {
             ("arch", ["", "/arch:AVX"]),
         ],
     },
+    "x64-msvc-19.16": {
+        "isa": "x64-msvc",
+        "base_flags": "/O2 /GS- /GR- /fp:precise",
+        "groups": [
+            ("opt", ["/O2", "/O1", "/Ox", "/Od"]),
+            ("fp", ["/fp:precise", "/fp:fast", "/fp:strict"]),
+            ("inline", ["/Ob2", "/Ob1", "/Ob0"]),
+            ("gs", ["/GS-", "/GS"]),
+            ("eh", ["", "/EHsc"]),
+            ("rtti", ["/GR-", "/GR"]),
+            ("arch", ["", "/arch:AVX", "/arch:AVX2"]),
+        ],
+    },
+    "x64-msvc-19.29": {
+        "isa": "x64-msvc",
+        "base_flags": "/O2 /GS- /GR- /fp:precise",
+        "groups": [
+            ("opt", ["/O2", "/O1", "/Ox", "/Od"]),
+            ("fp", ["/fp:precise", "/fp:fast", "/fp:strict"]),
+            ("inline", ["/Ob2", "/Ob3", "/Ob1", "/Ob0"]),
+            ("gs", ["/GS-", "/GS"]),
+            ("eh", ["", "/EHsc"]),
+            ("rtti", ["/GR-", "/GR"]),
+            ("arch", ["", "/arch:AVX", "/arch:AVX2"]),
+        ],
+    },
     "x86-msvc-2003": {
         "isa": "x86-msvc",
         "base_flags": "/O2 /GS- /Oy /GR-",
@@ -122,7 +148,12 @@ def resolve_bisect_profile(toolchain: str, isa_override: str = "") -> dict[str, 
     """Pick the best switch-group profile and default ISA pack for a given toolchain slug."""
     tc = (toolchain or "").strip().lower()
     if tc.startswith("x64/msvc"):
-        prof = dict(BISECT_PROFILES["x64-msvc"])
+        if any(tok in tc for tok in ("19.2", "2019", "vc16", "16.11", "19.3", "19.4", "2022", "vc17")):
+            prof = dict(BISECT_PROFILES["x64-msvc-19.29"])
+        elif any(tok in tc for tok in ("19.1", "2017", "vc15", "15.9")):
+            prof = dict(BISECT_PROFILES["x64-msvc-19.16"])
+        else:
+            prof = dict(BISECT_PROFILES["x64-msvc"])
     elif tc == "x86/msvc-2003":
         prof = dict(BISECT_PROFILES["x86-msvc-2003"])
     elif tc.startswith("x86/msvc"):
