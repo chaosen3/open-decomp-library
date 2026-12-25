@@ -216,6 +216,25 @@ PASS_CACHE_SECONDS = 300
 PASS_CACHE_MIN_SECONDS = 15
 
 
+def _library_counts(conn) -> dict[str, int]:
+    """The library's headline counts: the one definition the footer, the workers page and /healthz share.
+
+    `claims` and `machine_verified` (at least one agreeing machine check) leave out claims folded onto
+    another as duplicates; `duplicates` says how many those are.
+    """
+    not_dup = "NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = {}.claim_id)"
+    return {
+        "claims": conn.execute(
+            "SELECT COUNT(*) FROM claims c WHERE NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)"
+        ).fetchone()[0],
+        "machine_verified": conn.execute(
+            "SELECT COUNT(DISTINCT cf.claim_id) FROM confirmations cf "
+            f"WHERE cf.is_machine = 1 AND cf.agrees = 1 AND {not_dup.format('cf')}"
+        ).fetchone()[0],
+        "duplicates": conn.execute("SELECT COUNT(*) FROM claim_duplicates").fetchone()[0],
+    }
+
+
 def _claims_for_passes(conn) -> list[dict[str, Any]]:
     """Every claim, newest first, with the fields the pass matchers read (not only the newest 500)."""
     return list(reversed(wallm.claim_cells(conn, detail=True)))
@@ -853,14 +872,8 @@ class LibraryApp:
         p = self.profile
         conn = self._conn()
         try:
-            c_cnt = conn.execute(
-                "SELECT COUNT(*) FROM claims c WHERE NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)"
-            ).fetchone()[0]
-            mc_cnt = conn.execute(
-                "SELECT COUNT(DISTINCT cf.claim_id) FROM confirmations cf "
-                "WHERE cf.is_machine = 1 AND cf.agrees = 1 "
-                "AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = cf.claim_id)"
-            ).fetchone()[0]
+            counts = _library_counts(conn)
+            c_cnt, mc_cnt = counts["claims"], counts["machine_verified"]
             s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
             r_cnt = conn.execute("SELECT COUNT(*) FROM roadmaps").fetchone()[0]
             w_info = store.list_workers(conn)
@@ -2258,11 +2271,7 @@ class LibraryApp:
         try:
             info = store.list_workers(conn)
             tel = store.query_telemetry_summary(conn, days=14, recent_limit=15, miss_limit=15)
-            mc_cnt = conn.execute(
-                "SELECT COUNT(DISTINCT cf.claim_id) FROM confirmations cf "
-                "WHERE cf.is_machine = 1 AND cf.agrees = 1 "
-                "AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = cf.claim_id)"
-            ).fetchone()[0]
+            mc_cnt = _library_counts(conn)["machine_verified"]
         finally:
             conn.close()
 
@@ -3858,12 +3867,15 @@ def make_handler(app: LibraryApp):
             if path == "/healthz":
                 conn = app._conn()
                 try:
-                    c_cnt = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+                    counts = _library_counts(conn)
                     s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
-                    mc_cnt = conn.execute("SELECT COUNT(DISTINCT claim_id) FROM confirmations WHERE is_machine = 1 AND agrees = 1").fetchone()[0]
                 finally:
                     conn.close()
-                payload: dict[str, Any] = {"ok": True, "profile": app.profile.id, "claims": c_cnt, "sections": s_cnt, "machine_verified": mc_cnt}
+                # claims / machine_verified are the footer's numbers; duplicates are reported beside them.
+                payload: dict[str, Any] = {
+                    "ok": True, "profile": app.profile.id, "claims": counts["claims"], "sections": s_cnt,
+                    "machine_verified": counts["machine_verified"], "duplicates": counts["duplicates"],
+                }
                 if app.backup_scheduler is not None:
                     payload["backups"] = app.backup_scheduler.status()
                 return self._send_json(200, payload)

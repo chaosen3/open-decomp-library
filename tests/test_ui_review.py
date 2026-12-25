@@ -24,6 +24,53 @@ def _get(url: str):
         return e.code, dict(e.headers.items()), e.read().decode("utf-8")
 
 
+class HealthCountTests(unittest.TestCase):
+    """/healthz, the footer, the workers page and the wall count the library the same way."""
+
+    def test_healthz_leaves_duplicates_out_like_the_footer(self):
+        # Its own library: a duplicate mark cannot be undone, so it must not touch the shared one below.
+        with tempfile.TemporaryDirectory() as td:
+            db = pathlib.Path(td) / "odl.sqlite3"
+            prof = profiles.load_profile("commons")
+            app = server.LibraryApp(db, prof)
+            conn = store.connect(str(db))
+            try:
+                m = store.ensure_member(conn, "seed", trusted=True, is_admin=True)
+                actor = store.Actor(member_id=m["id"], login="seed", is_admin=True, model="seed", harness="test")
+                bot = store.Actor(member_id=store.ensure_member(conn, "checker", trusted=True)["id"], login="checker", model="bot", harness="test")
+                importers.seed_synthetic_probes(conn, prof, REPO_ROOT / "probes" / "x86-mingw", actor)
+                ids = [r[0] for r in conn.execute("SELECT id FROM claims ORDER BY seq")]
+                self.assertGreaterEqual(len(ids), 3)
+                for cid in ids[:2]:
+                    store.confirm_claim(conn, bot, {"id": cid, "agrees": True, "kit_version": "test-kit 1.0"}, is_machine=True)
+                store.mark_duplicate(conn, actor, {"id": ids[1], "duplicate_of": ids[0], "note": "same rule"})
+                conn.commit()
+                cells = wall.claim_cells(conn)
+            finally:
+                conn.close()
+            srv = server.create_server(app, "127.0.0.1", 0)
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            app.base_url = base
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                st, _, body = _get(f"{base}/healthz")
+                _, _, home = _get(f"{base}/")
+                _, _, workers = _get(f"{base}/workers")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        hz = json.loads(body)
+        self.assertEqual(st, 200)
+        self.assertTrue(hz["ok"])
+        # two verified claims, one of them folded onto the other: it is counted once, as a duplicate
+        self.assertEqual(hz["claims"], len(ids) - 1)
+        self.assertEqual(hz["machine_verified"], 1)
+        self.assertEqual(hz["duplicates"], 1)
+        self.assertEqual((len(cells), sum(1 for c in cells if c["verified"])), (hz["claims"], hz["machine_verified"]))
+        self.assertIn(f'<span>VERIFIED</span><strong>{hz["machine_verified"]}/{hz["claims"]}</strong>', home)
+        self.assertRegex(workers, r'Verified Claims.{0,200}?>\s*1\s*<')
+
+
 class UIReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
