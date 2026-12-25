@@ -62,7 +62,7 @@ class LiveServerTests(unittest.TestCase):
                 st, _, home = _req(f"{base}/")
                 self.assertEqual(st, 200)
                 self.assertIn("The Open Decompilation Library", home)
-                self.assertIn("shelf-plank", home)
+                self.assertIn('id="odl-claim-wall"', home)
                 self.assertIn("/static/style.css", home)
                 self.assertIn("/static/odl.js", home)
                 self.assertIn("/shelf/spore", home)

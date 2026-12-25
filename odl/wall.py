@@ -1,0 +1,199 @@
+"""Whole-library reads and the home page "claim wall".
+
+store.list_claims() runs several queries per claim and stops at 1,000 rows, so anything that must
+see every claim (the wall, per-project totals, the jump index) reads through claim_cells() instead:
+three queries however large the library is.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import sqlite3
+from typing import Any, Callable
+
+from . import ui
+
+_NOT_DUP = "NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)"
+
+#: How many symptom chips the wall offers (the most common ones).
+TOP_SYMPTOMS = 12
+#: A compiler group with more claims than this takes a full row of the wall.
+BIG_GROUP = 60
+#: Longest fix text sent to the wall's detail readout.
+FIX_CHARS = 240
+
+
+def claim_cells(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every non-duplicate claim, oldest first, as a small dict.
+
+    Keys: id, title, fix, status, isa_pack, sections, symptoms, verified, kit.
+    `verified` means at least one agreeing machine check, the same test the page footer counts.
+    """
+    secs: dict[str, list[str]] = {}
+    for cid, slug in conn.execute("SELECT claim_id, section_slug FROM claim_sections ORDER BY section_slug"):
+        secs.setdefault(cid, []).append(slug)
+    kits: dict[str, str] = {}
+    for cid, kit in conn.execute(
+        "SELECT claim_id, kit_version FROM confirmations WHERE is_machine = 1 AND agrees = 1 ORDER BY id"
+    ):
+        kits[cid] = kit or ""
+    out: list[dict[str, Any]] = []
+    for r in conn.execute(
+        f"SELECT c.id, c.title, c.fix, c.status, c.isa_pack, c.symptoms FROM claims c WHERE {_NOT_DUP} ORDER BY c.seq"
+    ):
+        cid = r[0]
+        try:
+            syms = [str(s) for s in json.loads(r[5] or "[]")]
+        except ValueError:
+            syms = []
+        out.append({
+            "id": cid,
+            "title": r[1] or "",
+            "fix": r[2] or "",
+            "status": r[3] or "",
+            "isa_pack": r[4] or "",
+            "sections": secs.get(cid, []),
+            "symptoms": syms,
+            "verified": cid in kits,
+            "kit": kits.get(cid, ""),
+        })
+    return out
+
+
+def group_cells(cells: list[dict[str, Any]], sections: list[dict[str, Any]]) -> list[tuple[str, str, list[dict[str, Any]]]]:
+    """Group claims by compiler: (slug, title, claims), largest group first.
+
+    A claim goes under its first toolchain section that names a compiler version, else its first
+    toolchain section, else its ISA pack.
+    """
+    by_slug = {s["slug"]: s for s in sections}
+    groups: dict[str, list[dict[str, Any]]] = collections.OrderedDict()
+    for c in cells:
+        tcs = [s for s in c["sections"] if s in by_slug and by_slug[s]["kind"] == "toolchain"]
+        leaf = [s for s in tcs if by_slug[s].get("version")]
+        key = (leaf or tcs or [c["isa_pack"] or "other"])[0]
+        groups.setdefault(key, []).append(c)
+    order = sorted(groups, key=lambda g: (-len(groups[g]), g))
+    return [(g, str((by_slug.get(g) or {}).get("title") or g), groups[g]) for g in order]
+
+
+def symptom_counts(cells: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    cnt: collections.Counter[str] = collections.Counter(s for c in cells for s in c["symptoms"])
+    return sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, short_kit: Callable[[str], str] = str) -> str:
+    """The home page claim wall: one small square per claim, grouped by compiler."""
+    esc = ui.esc
+    total = len(cells)
+    ver = sum(1 for c in cells if c["verified"])
+    disputed = sum(1 for c in cells if c["status"] == "disputed")
+    groups = group_cells(cells, sections)
+    pct = f"{100.0 * ver / total:.1f}%" if total else "0%"
+
+    kpis = (
+        '<div class="wall-kpis">'
+        f'<a class="kpi" href="/catalog"><span class="k">CLAIMS</span><span class="n">{total:,}</span></a>'
+        f'<div class="kpi cert"><span class="k">COMPILER-VERIFIED</span><span class="n">{ver:,}</span><span class="f">{pct}</span></div>'
+        f'<a class="kpi" href="/sections"><span class="k">COMPILERS</span><span class="n">{len(groups)}</span></a>'
+        f'<div class="kpi{" bad" if disputed else ""}"><span class="k">DISPUTED</span><span class="n">{disputed}</span></div>'
+        '</div>'
+    )
+
+    chips = [f'<button type="button" class="wchip" data-wall-sym="" aria-pressed="true">All <b>{total:,}</b></button>']
+    for sym, n in symptom_counts(cells)[:TOP_SYMPTOMS]:
+        chips.append(f'<button type="button" class="wchip" data-wall-sym="{esc(sym)}" aria-pressed="false">{esc(sym)} <b>{n:,}</b></button>')
+
+    legend = (
+        '<div class="wall-legend">'
+        '<span><i class="wsw v"></i> compiler-verified</span>'
+        '<span><i class="wsw"></i> awaiting a check</span>'
+        '<span><i class="wsw d"></i> disputed</span>'
+        '<span class="grow" id="odl-wall-hint">One square is one claim. Arrow keys move, Enter opens.</span>'
+        '</div>'
+    )
+
+    newest = cells[-1]["id"] if cells else ""
+    blocks: list[str] = []
+    for slug, title, cs in groups:
+        links: list[str] = []
+        for c in cs:
+            cls = "d" if c["status"] == "disputed" else ("v" if c["verified"] else "")
+            if c["id"] == newest:
+                cls = (cls + " cur").strip()
+            cid = esc(c["id"])
+            links.append(
+                "<a"
+                + (f' class="{cls}"' if cls else "")
+                + f' href="/claim/{cid}" aria-label="{cid}"'
+                + (f' data-s="{esc(" ".join(c["symptoms"]))}"' if c["symptoms"] else "")
+                + (' tabindex="0"' if c["id"] == newest else ' tabindex="-1"')
+                + "></a>"
+            )
+        is_section = any(s["slug"] == slug for s in sections)
+        name = (
+            f'<a class="wg-name" href="/catalog?section={esc(slug)}" title="{esc(title)} [{esc(slug)}]">{esc(title)}</a>'
+            if is_section
+            else f'<a class="wg-name" href="/catalog?isa={esc(slug)}" title="{esc(title)}">{esc(title)}</a>'
+        )
+        blocks.append(
+            f'<div class="wg{" big" if len(cs) > BIG_GROUP else ""}" data-wall-group="{esc(slug)}">'
+            f'<div class="wg-head">{name}<span class="wg-slug">{esc(slug)}</span>'
+            f'<span class="wg-ct"><b>{len(cs):,}</b></span></div>'
+            f'<div class="wg-cells">{"".join(links)}</div></div>'
+        )
+
+    first = cells[-1] if cells else None
+    f_id = first["id"] if first else "ODL"
+    f_title = first["title"] if first else "No claims cataloged yet"
+    f_fix = (first["fix"] or "Open the claim to inspect the clean-room A/B compiler probe.") if first else ""
+    f_href = f"/claim/{first['id']}" if first else "/catalog"
+    f_cert = ""
+    if first and first["verified"]:
+        kit = short_kit(first["kit"])
+        f_cert = f' <span class="pill cert">CERTIFIED{(" // " + esc(kit)) if kit else ""}</span>'
+    deck = (
+        '<div class="tape-deck" aria-live="polite">'
+        '<div>'
+        f'<div class="rd-eyebrow" id="odl-rd-eyebrow"><strong>CLAIM {esc(f_id)}</strong>{f_cert}</div>'
+        f'<h3 class="rd-title" id="odl-rd-title">{esc(f_title)}</h3>'
+        f'<p class="rd-fix" id="odl-rd-fix">{esc(_cut(f_fix))}</p>'
+        '</div>'
+        '<div class="rd-actions">'
+        '<button type="button" class="btn sm" id="odl-rd-prev" aria-label="Previous claim">&laquo;</button>'
+        '<button type="button" class="btn sm" id="odl-rd-next" aria-label="Next claim">&raquo;</button>'
+        f'<a class="btn primary sm" id="odl-rd-open" href="{esc(f_href)}">&#9654; Open Claim</a>'
+        '</div></div>'
+    )
+
+    return (
+        f'<section class="wall" id="odl-claim-wall" aria-label="Every claim in the library" data-first="{esc(f_id)}">'
+        '<div class="wall-head"><div class="wall-title"><h2>// THE STACKS</h2>'
+        '<span class="wall-sub">EVERY CLAIM IN THE LIBRARY, GROUPED BY COMPILER</span></div>'
+        f'{kpis}</div>'
+        f'<div class="wall-chips" role="group" aria-label="Light up claims by symptom">{"".join(chips)}'
+        '<span class="wall-lit-ct" id="odl-wall-count" aria-live="polite"></span></div>'
+        f'{legend}'
+        '<div class="wall-body" id="odl-wall-body" role="group" aria-describedby="odl-wall-hint">'
+        f'{"".join(blocks) or "<div class=muted>No claims yet.</div>"}</div>'
+        f'{deck}</section>'
+    )
+
+
+def _cut(text: str, limit: int = FIX_CHARS) -> str:
+    t = " ".join((text or "").split())
+    return t if len(t) <= limit else t[: limit - 1].rstrip() + "…"
+
+
+def wall_index(cells: list[dict[str, Any]], *, short_kit: Callable[[str], str] = str) -> dict[str, Any]:
+    """Titles and fix lines for the wall's readout, fetched once by the page script (/wall.json).
+
+    Each value is [title, fix, isa_pack, kit, sections].
+    """
+    return {
+        "claims": {
+            c["id"]: [c["title"], _cut(c["fix"]), c["isa_pack"], short_kit(c["kit"]) if c["verified"] else "", c["sections"]]
+            for c in cells
+        }
+    }

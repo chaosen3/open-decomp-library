@@ -1575,7 +1575,7 @@ def submit_rubric_review(conn: sqlite3.Connection, profile: profm.ProjectProfile
 
 # ---------------------------------------------------------------------------- Read & Search Queries
 
-def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *, _count: bool = False) -> list[dict[str, Any]]:
     d = data or {}
     where = ["1=1"]
     params: list[Any] = []
@@ -1603,15 +1603,26 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None) ->
         params.append(str(d["author"]).strip())
     if not d.get("include_duplicates"):
         where.append("NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)")
+    if _count:
+        return conn.execute(f"SELECT COUNT(*) FROM claims c WHERE {' AND '.join(where)}", params).fetchone()[0]  # type: ignore[return-value]
     limit = min(1000, max(1, int(d.get("limit") or 50)))
+    try:
+        offset = max(0, int(d.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
     rows = conn.execute(
-        f"SELECT c.* FROM claims c WHERE {' AND '.join(where)} ORDER BY c.seq DESC LIMIT ?",
-        params + [limit],
+        f"SELECT c.* FROM claims c WHERE {' AND '.join(where)} ORDER BY c.seq DESC LIMIT ? OFFSET ?",
+        params + [limit, offset],
     ).fetchall()
     out = [_hydrate_claim(conn, r, full=False) for r in rows]
     if d.get("sort") == "results":
         out.sort(key=lambda c: (-c["results"]["matched"], -(c["results"]["hit_rate"] or -1.0), c["id"]))
     return out
+
+
+def count_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None) -> int:
+    """How many claims list_claims() would return for the same filters with no limit or offset."""
+    return list_claims(conn, data, _count=True)  # type: ignore[return-value]
 
 
 def get_claim(conn: sqlite3.Connection, ref: str) -> dict[str, Any]:

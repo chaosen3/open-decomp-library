@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 from typing import Any
 
-from . import backup as backupm, bisect as bisectm, brief as briefm, c2_passes as c2pm, facts as factsm, isa as isam, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, web_auth as authm
+from . import backup as backupm, bisect as bisectm, brief as briefm, c2_passes as c2pm, facts as factsm, isa as isam, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "find_fix",
@@ -202,6 +202,12 @@ def _split_csv(raw: str) -> list[str]:
         if s and s not in out:
             out.append(s)
     return out
+
+
+#: Claims per catalog page.
+CATALOG_PAGE = 500
+#: Claims listed on a project page before it points at the catalog.
+SHELF_LIST = 200
 
 
 def _short_kit(kit_version: str) -> str:
@@ -845,7 +851,7 @@ class LibraryApp:
             s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
             r_cnt = conn.execute("SELECT COUNT(*) FROM roadmaps").fetchone()[0]
             w_info = store.list_workers(conn)
-            live_comp_cnt = int(w_info.get("online_compilers") or 0)
+            live_worker_cnt = int(w_info.get("online_workers") or 0)
         finally:
             conn.close()
         facts_meta = factsm.get_meta(self.facts_path) if self.facts_path else None
@@ -865,7 +871,7 @@ class LibraryApp:
             + nav_a("/sections", "Sections", "sections", s_cnt)
             + nav_a("/roadmaps", "Roadmaps", "roadmaps", r_cnt)
             + (nav_a("/facts", "Symbols", "facts", facts_cnt) if facts_meta else "")
-            + nav_a("/workers", "Workers", "workers", live_comp_cnt if live_comp_cnt > 0 else None)
+            + nav_a("/workers", "Workers", "workers", live_worker_cnt if live_worker_cnt > 0 else None)
             + '<li class="sep" aria-hidden="true"></li>'
             + nav_a("/rubric", "Rubric", "rubric")
             + nav_a("/start.md", "start.md", "start")
@@ -918,6 +924,7 @@ class LibraryApp:
 <link rel="stylesheet" href="{ui.esc(self.asset_url('style.css'))}">
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <header class="top">
   <div class="bar">
     <a class="brand" href="/">
@@ -939,7 +946,7 @@ class LibraryApp:
   </div>
   <nav class="views" aria-label="Primary"><ul>{nav_html}</ul></nav>
 </header>
-<main>{notice_html}{body_html}</main>
+<main id="main" tabindex="-1">{notice_html}{body_html}</main>
 <footer class="pip-status" aria-label="Library status">
   <div class="pip-bar">
     <a class="pip-cell" href="/catalog"><span>CLAIMS</span><strong>{c_cnt:04d}</strong></a>
@@ -954,7 +961,7 @@ class LibraryApp:
   </div>
 </footer>
 <dialog id="odl-palette" class="palette" aria-label="Quick jump">
-  <div class="phead"><input id="odl-pinput" type="search" placeholder="Jump to project, compiler section, claim L0001, roadmap..." autocomplete="off"></div>
+  <div class="phead"><input id="odl-pinput" type="search" aria-label="Jump to a project, section, claim or roadmap" placeholder="Jump to project, compiler section, claim L0001, roadmap..." autocomplete="off"></div>
   <ul id="odl-plist"></ul>
 </dialog>
 <script src="{ui.esc(self.asset_url('odl.js'))}" defer></script>{hl_scripts}{"".join(f'<script src="{ui.esc(self.asset_url(sc))}" defer></script>' for sc in extra_scripts)}
@@ -1047,7 +1054,7 @@ class LibraryApp:
             '<div class="sub">Full-text search across claims, roadmaps, and sections — plus a local browser-side multi-ISA diff matcher.</div></div></div>'
             '<div class="card"><header><h2>Full-Text Library Search (FTS5)</h2></header><div class="body">'
             '<form class="search-bar" method="get" action="/search">'
-            f'<input type="search" name="q" value="{ui.esc(q_str)}" placeholder="Search compiler idioms, flags (/EHsc, /fp:fast), middleware (Havok, Gamebryo, Umbra), roadmaps...">'
+            f'<input type="search" name="q" aria-label="Search the library" value="{ui.esc(q_str)}" placeholder="Search compiler idioms, flags (/EHsc, /fp:fast), middleware (Havok, Gamebryo, Umbra), roadmaps...">'
             '<button type="submit" class="btn primary">Search</button>'
             '</form>'
             + (f'<div class="stack">{fts_section}</div>' if fts_section else '<p class="small muted">Press Enter to search across every claim, fix, roadmap spec, and section.</p>')
@@ -1065,7 +1072,7 @@ class LibraryApp:
             '<button type="button" id="odl-diff-run" class="btn primary">Analyze &amp; Find Fixes</button>'
             '<button type="button" id="odl-diff-clear" class="btn">Clear</button>'
             '</div>'
-            '<textarea id="odl-diff-input" class="diff-box" spellcheck="false" autocomplete="off" '
+            '<textarea id="odl-diff-input" class="diff-box" aria-label="Diff to analyse" spellcheck="false" autocomplete="off" '
             'placeholder="Paste objdiff JSON, f4check aligned rows, or +/- assembly diff here (stays 100% in your browser)..."></textarea>'
             '<div class="demo-row"><span>Try a clean-room synthetic demo:</span>'
             '<button type="button" class="btn sm" data-demo-isa="x64-msvc">x64 MSVC</button>'
@@ -1099,7 +1106,7 @@ class LibraryApp:
     def build_jump_index(self) -> dict[str, Any]:
         conn = self._conn()
         try:
-            claims = store.list_claims(conn, {"limit": 500})
+            claims = list(reversed(wallm.claim_cells(conn)))
             secs = store.list_sections(conn)
             rms = store.list_roadmaps(conn)
         finally:
@@ -1145,16 +1152,43 @@ class LibraryApp:
             items.append({"kind": "claim", "title": f"{c['id']}: {c['title']}", "sub": c["status"], "href": f"/claim/{c['id']}"})
         return {"items": items}
 
+    def _not_found_html(self, heading: str, detail: str, *, q: str = "") -> str:
+        """Body of a not-found page: what was asked for, a search box and the main ways back in."""
+        return (
+            f'<div class="head"><div><h1>{ui.esc(heading)}</h1><div class="sub">{ui.esc(detail)}</div></div></div>'
+            '<div class="card"><div class="body">'
+            '<p>Nothing lives at this address. It may have been renamed, merged into another claim, or mistyped.</p>'
+            '<form class="nf-search" method="get" action="/search" role="search">'
+            f'<input type="search" name="q" value="{ui.esc(q)}" aria-label="Search the library" placeholder="Search claims, sections and roadmaps...">'
+            '<button type="submit" class="btn primary">Search</button></form>'
+            '<div class="chips"><a class="chip" href="/">Projects</a><a class="chip" href="/catalog">Catalog</a>'
+            '<a class="chip" href="/sections">Sections</a><a class="chip" href="/roadmaps">Roadmaps</a>'
+            '<a class="chip" href="/docs">API docs</a></div>'
+            '</div></div>'
+        )
+
+    def render_not_found(self, path: str, theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
+        guess = re.sub(r"[^A-Za-z0-9]+", " ", path).strip()[:80]
+        body = self._not_found_html("Page not found", f"No page at {path[:120]}", q=guess)
+        return self._page("Page not found", body, "", theme, density, user=user)
+
+    def build_wall_index(self) -> dict[str, Any]:
+        """Titles and fix lines for the home page claim wall (fetched once by odl.js)."""
+        conn = self._conn()
+        try:
+            cells = wallm.claim_cells(conn)
+        finally:
+            conn.close()
+        return wallm.wall_index(cells, short_kit=_short_kit)
+
     def render_shelves(self, theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         conn = self._conn()
         try:
-            claims = store.list_claims(conn, {"limit": 500})
+            claims = wallm.claim_cells(conn)
             secs = store.list_sections(conn)
-            rms = store.list_roadmaps(conn)
         finally:
             conn.close()
 
-        mc_cnt = sum(1 for c in claims if c["machine_checks"] > 0)
         tc_secs = [s for s in secs if s["kind"] == "toolchain"]
         mw_secs = [s for s in secs if s["kind"] == "middleware"]
         sec_counts = {s["slug"]: s["claim_count"] for s in secs}
@@ -1214,10 +1248,10 @@ class LibraryApp:
                 "oracles": oracles, "claims": inh, "pct": pct, "href": f"/shelf/{pr.id}",
             })
             proj_rows.append(
-                f'<a class="term-item" href="/shelf/{ui.esc(pr.id)}" role="option" aria-selected="{sel_attr}" '
+                f'<a class="term-item" href="/shelf/{ui.esc(pr.id)}" role="option" aria-selected="{sel_attr}" tabindex="{0 if idx == 0 else -1}" '
                 f'data-proj-item data-plat="{ui.esc(plat)}" data-name="{ui.esc(name)}" data-ver="{ui.esc(ver)}" data-access="{ui.esc(access)}" '
                 f'data-tc="{ui.esc(tc_label)}" data-isa="{ui.esc(pr.default_isa)}" data-mw="{ui.esc(stack_summary)}" '
-                f'data-oracles="{ui.esc(oracles)}" data-claims="{inh}" data-pct="{pct}" data-pid="{ui.esc(pr.id)}" '
+                f'data-oracles="{ui.esc(oracles)}" data-claims="{inh:,}" data-pct="{pct}" data-pid="{ui.esc(pr.id)}" '
                 f'data-filter="{ui.esc(flt_txt)}">'
                 '<span class="ti-ptr" aria-hidden="true">&gt;</span>'
                 f'<span class="ti-name">{ui.esc(name)}</span>'
@@ -1255,7 +1289,7 @@ class LibraryApp:
             '</div>'
             '</div>'
             '<div class="pip-split">'
-            '<div class="term-menu" id="odl-proj-list" role="listbox" aria-label="Decompilation projects">'
+            f'<div class="term-menu" id="odl-proj-list" role="listbox" aria-label="Decompilation projects" data-total="{len(claims):,}">'
             '<div class="term-menu-head"><span>PROJECT</span><span>BUILD / CLAIMS</span></div>'
             '<div class="term-menu-scroll" id="odl-proj-scroll">'
             f'{"".join(proj_rows)}'
@@ -1278,9 +1312,9 @@ class LibraryApp:
             f'<dt>PROFILE ID</dt><dd id="odl-dos-pid">{ui.esc(fp["id"])}</dd>'
             '</dl>'
             '<div class="pip-dos-gauge">'
-            '<div class="pip-dos-gauge-row"><span>INHERITED LIBRARY COVERAGE</span>'
-            f'<span id="odl-dos-claims">{fp["claims"]} CLAIMS ({fp["pct"]}%)</span></div>'
-            f'<div id="odl-dos-bar">{ui.hbar(fp["claims"], max(1, len(claims)), label="Inherited coverage", hatched=True, tone="good" if fp["access"] == "OPEN" else "accent")}</div>'
+            '<div class="pip-dos-gauge-row"><span>SHARE OF THE LIBRARY THAT APPLIES</span>'
+            f'<span id="odl-dos-claims">{fp["claims"]:,} OF {len(claims):,} CLAIMS ({fp["pct"]}%)</span></div>'
+            f'<div id="odl-dos-bar">{ui.hbar(fp["claims"], max(1, len(claims)), label="Share of the library that applies", hatched=True, tone="good" if fp["access"] == "OPEN" else "accent")}</div>'
             '</div></div>'
             '<div class="pip-dos-foot">'
             '<span class="small muted mono">CLEAN-ROOM INHERITED QUIRKS &amp; RUBRIC</span>'
@@ -1288,79 +1322,8 @@ class LibraryApp:
             '</div></section></div>'
         )
 
-        # 2. HOLOTAPE ARCHIVE RACK — Slotted Gunmetal Cartridge Bay + Terminal Tape Deck
-        tape_btns = []
-        claims_asc = list(reversed(claims))
-        for idx, c in enumerate(claims_asc):
-            mc = c.get("latest_machine_check")
-            is_ver = bool(mc and mc.get("agrees"))
-            kit_s = _short_kit(mc["kit_version"]) if is_ver else ""
-            c_cls = f"c{idx % 8}"
-            h_cls = f"h{(idx * 3 + len(c['title'])) % 4 + 1}"
-            ver_cls = "ver" if is_ver else "unver"
-            tab_html = '<span class="tape-tab" aria-hidden="true"></span>' if is_ver else '<span class="tape-tab open" aria-hidden="true"></span>'
-            short_lbl = c["title"][:30]
-            secs_csv = ",".join(c["sections"])
-            search_hay = f"{c['id']} {c['title']} {c['fix']} {c['isa_pack']} {secs_csv} {' '.join(c['symptoms'])}"
-            tape_btns.append(
-                f'<button type="button" class="tape {c_cls} {h_cls} {ver_cls}" role="option" aria-selected="false" '
-                f'data-id="{ui.esc(c["id"])}" '
-                f'data-title="{ui.esc(c["title"])}" '
-                f'data-fix="{ui.esc(c["fix"])}" '
-                f'data-isa="{ui.esc(c["isa_pack"])}" '
-                f'data-verified="{"1" if is_ver else "0"}" '
-                f'data-kit="{ui.esc(kit_s)}" '
-                f'data-sections="{ui.esc(secs_csv)}" '
-                f'data-search="{ui.esc(search_hay)}" '
-                f'data-href="/claim/{ui.esc(c["id"])}" '
-                f'title="{ui.esc(c["id"])}: {ui.esc(c["title"])}">'
-                '<span class="tape-grip" aria-hidden="true"></span>'
-                f'{tab_html}'
-                f'<span class="tape-label"><span class="tape-lbl-txt">{ui.esc(short_lbl)}</span></span>'
-                '<span class="tape-window" aria-hidden="true"></span>'
-                f'<span class="tape-id">{ui.esc(c["id"])}</span>'
-                '</button>'
-            )
-
-        first_c = claims_asc[0] if claims_asc else None
-        first_href = f"/claim/{first_c['id']}" if first_c else "/catalog"
-        first_title = first_c["title"] if first_c else "No claims cataloged yet"
-        first_fix = (first_c["fix"] or "Open the claim to inspect the clean-room A/B compiler probe.") if first_c else ""
-        first_id = first_c["id"] if first_c else "ODL"
-        first_mc = (first_c.get("latest_machine_check") if first_c else None) or {}
-        first_cert_html = ""
-        if first_mc.get("agrees"):
-            fkit = _short_kit(first_mc.get("kit_version"))
-            first_cert_html = f' <span class="pill cert">CERTIFIED{(" // " + ui.esc(fkit)) if fkit else ""}</span>'
-        bookcase_html = (
-            '<section class="holorack" id="odl-holotape-rack" aria-label="Claims browser">'
-            '<div class="holorack-head">'
-            '<div class="holorack-title"><h2>// CLAIMS</h2>'
-            f'<span class="pill" id="odl-stack-count">{len(claims_asc)} claims</span>'
-            '<span class="small muted mono">LOCK TAB = COMPILER-VERIFIED · OPEN NOTCH = PENDING</span></div>'
-            '<div class="holorack-filters" role="group" aria-label="Filter claims">'
-            f'<button type="button" data-stack-filter="all" aria-pressed="true">All ({len(claims_asc)})</button>'
-            '<button type="button" data-stack-filter="x64" aria-pressed="false">x64</button>'
-            '<button type="button" data-stack-filter="x86" aria-pressed="false">x86</button>'
-            '<button type="button" data-stack-filter="console" aria-pressed="false">Console</button>'
-            f'<button type="button" data-stack-filter="verified" aria-pressed="false">Verified ({mc_cnt})</button>'
-            '</div></div>'
-            '<div class="rack-bay">'
-            f'<div class="tape-rail" role="listbox" aria-label="Claims">{"".join(tape_btns) or "<div class=muted>No claims yet.</div>"}</div>'
-            '<div class="rack-rail shelf-plank" aria-hidden="true"></div>'
-            '</div>'
-            '<div class="tape-deck" aria-live="polite">'
-            '<div>'
-            f'<div class="rd-eyebrow" id="odl-rd-eyebrow"><strong>CLAIM {ui.esc(first_id)}</strong>{first_cert_html}</div>'
-            f'<h3 class="rd-title" id="odl-rd-title">{ui.esc(first_title)}</h3>'
-            f'<p class="rd-fix" id="odl-rd-fix">{ui.esc(first_fix)}</p>'
-            '</div>'
-            '<div class="rd-actions">'
-            '<button type="button" class="btn sm" id="odl-rd-prev" aria-label="Previous claim">&laquo;</button>'
-            '<button type="button" class="btn sm" id="odl-rd-next" aria-label="Next claim">&raquo;</button>'
-            f'<a class="btn primary sm" id="odl-rd-open" href="{ui.esc(first_href)}">&#9654; Open Claim</a>'
-            '</div></div></section>'
-        )
+        # 2. Claim wall: every claim as one square, grouped by compiler (odl/wall.py)
+        bookcase_html = wallm.render_wall(claims, secs, short_kit=_short_kit)
 
         # 3. Two-Column RobCo Terminal Indexes for Compilers & Middleware (Zero SaaS cards!)
         tc_rows = []
@@ -1430,7 +1393,7 @@ class LibraryApp:
         prompt_bar = (
             '<div class="term-prompt">'
             '<span class="term-prompt-sig">&gt; FILTER:</span>'
-            '<input id="odl-shelf-filter" type="search" placeholder="Filter projects, claims & sections live (or press Enter for FTS5 search)..." autocomplete="off">'
+            '<input id="odl-shelf-filter" type="search" aria-label="Filter projects, claims and sections" placeholder="Filter projects, claims & sections live (or press Enter for full-text search)..." autocomplete="off">'
             '<a class="btn sm" href="/search">Diff Analyzer</a>'
             + (f'<a class="btn sm" href="/facts">Symbols ({fn_cnt:,})</a>' if fn_cnt else "")
             + '<a class="btn sm" href="/roadmaps">Roadmaps</a>'
@@ -1447,7 +1410,15 @@ class LibraryApp:
             isa_f = (query.get("isa") or [""])[0]
             author_f = (query.get("author") or [""])[0].strip()
             sort_f = (query.get("sort") or [""])[0].strip().lower()
-            claims = store.list_claims(conn, {"section": sec_f, "isa": isa_f, "author": author_f, "limit": 500})
+            flt = {"section": sec_f, "isa": isa_f, "author": author_f}
+            total = store.count_claims(conn, flt)
+            pages = max(1, -(-total // CATALOG_PAGE))
+            try:
+                page = int((query.get("page") or ["1"])[0])
+            except ValueError:
+                page = 1
+            page = min(pages, max(1, page))
+            claims = store.list_claims(conn, dict(flt, limit=CATALOG_PAGE, offset=(page - 1) * CATALOG_PAGE))
             secs = store.list_sections(conn)
         finally:
             conn.close()
@@ -1485,6 +1456,31 @@ class LibraryApp:
             if sort_f == "impact"
             else ""
         )
+
+        def page_url(n: int) -> str:
+            bits = [impact_href_qs] if impact_href_qs else []
+            if sort_f == "impact":
+                bits.append("sort=impact")
+            if n > 1:
+                bits.append(f"page={n}")
+            return "/catalog" + (("?" + "&".join(bits)) if bits else "")
+
+        first_n = (page - 1) * CATALOG_PAGE + 1 if claims else 0
+        last_n = (page - 1) * CATALOG_PAGE + len(claims)
+        range_txt = f"{first_n:,}–{last_n:,} of {total:,}" if total > len(claims) else f"{total:,}"
+        pager_html = ""
+        if pages > 1:
+            newer = f'<a class="btn sm" href="{ui.esc(page_url(page - 1))}" rel="prev">&laquo; Newer</a>' if page > 1 else '<span class="btn sm" aria-disabled="true">&laquo; Newer</span>'
+            older = f'<a class="btn sm" href="{ui.esc(page_url(page + 1))}" rel="next">Older &raquo;</a>' if page < pages else '<span class="btn sm" aria-disabled="true">Older &raquo;</span>'
+            nums = "".join(
+                f'<a class="btn sm" href="{ui.esc(page_url(n))}"' + (' aria-current="page"' if n == page else "") + f'>{n}</a>'
+                for n in range(1, pages + 1)
+            )
+            pager_html = (
+                '<nav class="pager" aria-label="Catalog pages">'
+                f'<span class="pager-range">Claims {range_txt}, newest first</span>'
+                f'<span class="pager-btns">{newer}{nums}{older}</span></nav>'
+            )
 
         is_mine = bool(user and author_f and author_f.lower() == str(user["login"]).lower())
         chips_html = ['<a class="chip" href="/catalog"' + (' aria-current="true"' if not sec_f and not isa_f and not author_f else "") + '>All</a>']
@@ -1530,10 +1526,11 @@ class LibraryApp:
             sub_bits.append(f"Section {sec_f}")
         if isa_f:
             sub_bits.append(f"ISA {isa_f}")
-        sub_txt = " · ".join(sub_bits) if sub_bits else "All verified compiler & decompilation claims"
+        sub_txt = " · ".join(sub_bits) if sub_bits else "Every compiler & decompilation claim in the library"
+        shown_txt = f"showing {range_txt}" if total > len(claims) else f"{total:,} claim{'' if total == 1 else 's'}"
         head = (
             '<div class="head">'
-            f'<div><h1>{ui.esc(h1_txt)}</h1><div class="sub">{ui.esc(sub_txt)} ({len(claims)} shown)</div></div>'
+            f'<div><h1>{ui.esc(h1_txt)}</h1><div class="sub">{ui.esc(sub_txt)} ({shown_txt})</div></div>'
             f'<div class="side">{impact_btn}{sec_feed_btn}{new_btn}<div class="seg" role="group" aria-label="View">'
             '<a href="/">Projects</a><a href="/catalog" aria-current="page">Catalog</a>'
             '</div></div></div>'
@@ -1542,13 +1539,15 @@ class LibraryApp:
             head
             + impact_banner
             + f'<div class="chips">{"".join(chips_html)}</div>'
+            + pager_html
             + '<div class="card"><div class="body"><div class="tablewrap">'
-            + '<table class="grid" data-sort><thead><tr>'
+            + '<table class="grid catalog" data-sort><thead><tr>'
             + '<th data-kind="text">ID</th><th data-kind="text">Claim</th><th data-kind="text">ISA</th>'
             + '<th data-kind="text">State</th><th class="r" data-kind="num">Results</th><th class="r" data-kind="text">Updated</th>'
             + '</tr></thead><tbody>'
             + ("".join(rows_html) or '<tr><td colspan="6" class="muted">No claims match this filter yet.</td></tr>')
             + '</tbody></table></div></div></div>'
+            + pager_html
         )
         return self._page(h1_txt, body, "myclaims" if is_mine else "catalog", theme, density, user=user, extra_head=extra_hd)
 
@@ -1556,13 +1555,15 @@ class LibraryApp:
         try:
             pr = profm.load_profile(profile_id)
         except FileNotFoundError:
-            return 404, self._page("Project not found", f'<div class="card"><div class="body">Project {ui.esc(profile_id)} not found.</div></div>', "shelves", theme, density, user=user)
+            return 404, self._page("Project not found", self._not_found_html("Project not found", f"No project is called {profile_id[:80]}", q=profile_id[:80]), "shelves", theme, density, user=user)
 
         conn = self._conn()
         try:
-            claims = _project_applicable_claims(pr, store.list_claims(conn, {"limit": 500}))
+            claims = _project_applicable_claims(pr, list(reversed(wallm.claim_cells(conn))))
         finally:
             conn.close()
+        applicable_n = len(claims)
+        claims = claims[:SHELF_LIST]
 
         clean_name, ver_tag, _ = _parse_project_meta(pr)
         page_h1 = f"{clean_name} ({ver_tag})" if ver_tag else clean_name
@@ -1582,13 +1583,19 @@ class LibraryApp:
         )
         claim_rows = []
         for c in claims:
-            mc = c.get("latest_machine_check")
-            badge = f' <span class="pill cert">Verified</span>' if mc and mc["agrees"] else ""
+            badge = ' <span class="pill cert">Verified</span>' if c["verified"] else ""
             claim_rows.append(
                 f"<tr><td class='mono'><a href='/claim/{ui.esc(c['id'])}'>{ui.esc(c['id'])}</a></td>"
                 f"<td><a href='/claim/{ui.esc(c['id'])}'>{ui.esc(c['title'])}</a>{badge}</td>"
                 f"<td class='mono small'>{ui.esc(', '.join(c['sections']))}</td></tr>"
             )
+        more_pill = f'<span class="pill">{len(claims):,} of {applicable_n:,}</span>' if applicable_n > len(claims) else f'<span class="pill">{applicable_n:,}</span>'
+        more_note = (
+            f'<p class="small muted list-more">Showing the {len(claims):,} best-matching of {applicable_n:,} claims, this project\'s own compiler first. '
+            'Browse the rest by section: '
+            + " ".join(f'<a class="pill sec" href="/catalog?section={ui.esc(s)}">{ui.esc(s)}</a>' for s in pr.inherits_sections)
+            + '</p>'
+        ) if applicable_n > len(claims) else ""
         flags_default = (pr.flag_variants or {}).get("default") or "—"
         flags_accepted = [str(f) for f in ((pr.flag_variants or {}).get("accepted") or []) if str(f) != flags_default]
         flags_extra_html = (
@@ -1616,12 +1623,12 @@ class LibraryApp:
             + ui.stat_cards([
                 {"label": "Default ISA", "value": pr.default_isa, "sub": "Local zero-leak diff pack", "tone": "accent"},
                 {"label": "Inherited sections", "value": len(pr.inherits_sections), "sub": "Toolchains & middleware", "tone": "good"},
-                {"label": "Applicable claims", "value": len(claims), "sub": f"Strictly {pr.default_isa} matched", "href": f"/catalog?isa={pr.default_isa}"},
+                {"label": "Applicable claims", "value": applicable_n, "sub": f"Strictly {pr.default_isa} matched", "href": f"/catalog?isa={pr.default_isa}"},
                 {"label": "Rubric checks", "value": len((pr.rubric or {}).get("checks") or []), "sub": (pr.rubric or {}).get("version", ""), "tone": "warn"},
             ])
             + '<div class="split"><div class="stack">'
-            + f'<div class="card"><header><h2>Applicable Compiler &amp; Middleware Claims</h2></header><div class="body">'
-            + f'<div class="tablewrap"><table class="grid" data-sort><thead><tr><th>ID</th><th>Claim</th><th>Sections</th></tr></thead><tbody>{"".join(claim_rows) or "<tr><td colspan=3 class=muted>No claims yet.</td></tr>"}</tbody></table></div></div></div>'
+            + f'<div class="card"><header><h2>Applicable Compiler &amp; Middleware Claims</h2>{more_pill}</header><div class="body">'
+            + f'<div class="tablewrap"><table class="grid" data-sort><thead><tr><th>ID</th><th>Claim</th><th>Sections</th></tr></thead><tbody>{"".join(claim_rows) or "<tr><td colspan=3 class=muted>No claims yet.</td></tr>"}</tbody></table></div>{more_note}</div></div>'
             + f'<div class="card"><header><h2>Adversarial Review Rubric ({ui.esc((pr.rubric or {}).get("version",""))})</h2></header><div class="body">'
             + f'<div class="tablewrap"><table class="grid"><thead><tr><th>ID</th><th>Severity</th><th>Rule</th></tr></thead><tbody>{rubric_rows}</tbody></table></div></div></div>'
             + '</div><div class="stack">'
@@ -1670,7 +1677,7 @@ class LibraryApp:
         try:
             c = store.get_claim(conn, cid)
         except store.StoreError as e:
-            return e.status, self._page("Not found", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "catalog", theme, density, user=user, notice=notice)
+            return e.status, self._page("Claim not found", self._not_found_html("Claim not found", e.message, q=str(cid)[:80]), "catalog", theme, density, user=user, notice=notice)
         finally:
             conn.close()
 
@@ -1721,6 +1728,24 @@ class LibraryApp:
                     f'<strong>Compiler check failed ({ui.esc(mc["kit_version"] or "checker")}):</strong> {ui.esc(mc.get("note") or detail_str)}'
                     '</div>'
                 )
+
+        # An open challenge outranks a passed compiler check: say so first and tone the gold banner down.
+        open_chals = [ch for ch in (c.get("challenges") or []) if ch.get("status") == "open"]
+        dispute_banner = ""
+        if open_chals:
+            dispute_banner = (
+                '<div class="dispute-banner" role="status">'
+                f'<div class="vhead">{len(open_chals)} open challenge{"" if len(open_chals) == 1 else "s"} · treat this claim with care until '
+                f'{"it is" if len(open_chals) == 1 else "they are"} settled</div>'
+                + "".join(
+                    f'<p><span class="mono small">{ui.esc(ch["login"])} · {ui.uk_date(ch["created_at"])}:</span> {ui.esc(ch["reason"])}</p>'
+                    for ch in open_chals[:3]
+                )
+                + '<div class="small"><a href="#activity">All checks and challenges &darr;</a></div></div>'
+            )
+            mc_banner = mc_banner.replace('<div class="verified-banner">', '<div class="verified-banner held">', 1).replace(
+                "Verified by compiler", "Compiler check passed, but challenged", 1
+            )
 
         probe_html = ""
         if isinstance(pr, dict) and pr.get("mode") == "synthetic":
@@ -1796,11 +1821,27 @@ class LibraryApp:
                 head_sub = f"({fam_meta.short_name})"
                 head_btn = f'<a class="btn sm" href="/passes?family={ui.esc(fam_id)}">{ui.esc(fam_meta.short_name)} Atlas &rarr;</a>'
                 foot_note = f'Clean-room compiler pass reference: {_code_spans(fam_meta.provenance)} <a href="/passes">Browse all {len(passm.FAMILIES)} compiler backends</a>.'
+            # The passes are picked by the claim's symptoms and keywords, not measured against it, and
+            # the MSVC notes describe one compiler build: say both, so the card is not read as proof.
+            ver_secs = [s for s in c["sections"] if "/" in s and not s.startswith("mw/") and re.search(r"\d", s.split("/", 1)[1])]
+            other_build = fam_id == "msvc" and ver_secs and not any("17.00" in s for s in ver_secs)
+            match_note = (
+                '<p class="small">Related compiler passes, matched to this claim by its symptoms and keywords. '
+                'They are background reading, not a measurement of this claim.'
+                + (
+                    f' The notes describe c2.dll 17.00.61030 (Visual C++ 2012); this claim is about '
+                    f'<span class="mono">{ui.esc(", ".join(ver_secs[:2]))}</span>, so details may differ.'
+                    if other_build else ""
+                )
+                + '</p>'
+            )
             c2_html = (
                 '<div class="card c2-insight"><header>'
                 f'<h2>{ui.esc(fam_meta.question_title)} <span class="small muted mono">{ui.esc(head_sub)}</span></h2>'
-                f'{head_btn}'
-                '</header><div class="body"><div class="c2-hit-list">'
+                f'<span class="c2-hit-tags"><span class="pill">matched by tag · not measured</span>{head_btn}</span>'
+                '</header><div class="body">'
+                + match_note
+                + '<div class="c2-hit-list">'
                 + "".join(pass_blocks)
                 + f'</div><p class="small muted">{foot_note}</p></div></div>'
             )
@@ -1855,7 +1896,7 @@ class LibraryApp:
                     f"<td>{ui.esc(ch['reason'])}</td><td class='r small muted'>{ui.uk_date(ch['created_at'])}</td></tr>"
                 )
             activity_html = (
-                '<div class="card"><header><h2>Verifications &amp; Challenges</h2></header><div class="body">'
+                '<div class="card" id="activity"><header><h2>Verifications &amp; Challenges</h2></header><div class="body">'
                 '<div class="tablewrap"><table class="grid"><thead><tr><th>Type</th><th>By</th><th>Note</th><th class="r">Date</th></tr></thead>'
                 f'<tbody>{"".join(rows)}</tbody></table></div></div></div>'
             )
@@ -1921,6 +1962,7 @@ class LibraryApp:
             f'<div class="head"><div><h1>{ui.esc(c["id"])}</h1><div class="sub">{ui.esc(c["title"])}</div></div>'
             f'<div class="side">{edit_btn}<span class="pill {st_cls}">{ui.esc(c["status"])}</span><span class="pill">{ui.esc(c["kind"])}</span><span class="pill">{ui.esc(c["isa_pack"])}</span></div></div>'
             + dup_banner
+            + dispute_banner
             + mc_banner
             + '<div class="split"><div class="stack">'
             + f'<div class="card"><header><h2>Finding &amp; Fix</h2></header><div class="body">'
@@ -1958,7 +2000,7 @@ class LibraryApp:
         try:
             c = store.get_claim(conn, cid)
         except store.StoreError as e:
-            return e.status, self._page("Not found", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "catalog", theme, density, user=user, notice=notice)
+            return e.status, self._page("Claim not found", self._not_found_html("Claim not found", e.message, q=str(cid)[:80]), "catalog", theme, density, user=user, notice=notice)
         finally:
             conn.close()
         if c["status"] in ("retired", "superseded"):
@@ -2007,7 +2049,7 @@ class LibraryApp:
         try:
             rv = store.get_revision(conn, cid, rev_num)
         except store.StoreError as e:
-            return e.status, self._page("Revision not found", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "catalog", theme, density, user=user)
+            return e.status, self._page("Revision not found", self._not_found_html("Revision not found", e.message, q=str(cid)[:80]), "catalog", theme, density, user=user)
         finally:
             conn.close()
         snap = rv["snapshot"] if isinstance(rv.get("snapshot"), dict) else {}
@@ -2413,7 +2455,7 @@ class LibraryApp:
             f'<div class="chips" role="navigation" aria-label="Jump to compiler pass">{jump_chips}</div>'
             f'<div class="c2-pass-list">{"".join(pass_cards)}</div>'
         )
-        return self._page("c2.dll Passes", body, "facts", theme, density, user=user)
+        return self._page("c2.dll Passes", body, "passes", theme, density, user=user)
 
     def render_passes(self, query: dict[str, list[str]], theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         fam_q = (query.get("family") or [""])[0].strip().lower()
@@ -2528,7 +2570,7 @@ class LibraryApp:
             f'<div class="chips" role="navigation" aria-label="Jump to compiler pass">{jump_chips}</div>'
             f'<div class="c2-pass-list">{"".join(pass_cards)}</div>'
         )
-        return self._page("Compiler Pass Atlas", body, "facts", theme, density, user=user)
+        return self._page("Compiler Pass Atlas", body, "passes", theme, density, user=user)
 
     def enrich_playground_job(self, conn, job: dict[str, Any]) -> dict[str, Any]:
         """Attach aligned A-vs-B diff, ISA symptom analysis, matching verified claims, and c2.dll passes."""
@@ -2624,13 +2666,13 @@ class LibraryApp:
             '<div class="pg-editors">'
             '<div class="pg-side">'
             '<div class="pg-side-head"><strong class="mono small">SIDE A</strong><span class="small muted mono">Ctrl+Enter to compile</span></div>'
-            '<input type="text" id="pg-flags-a" placeholder="/O2 /GS- /GR /fp:fast" maxlength="256">'
-            '<textarea id="pg-src-a" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Enter clean-room Side A C/C++ snippet..."></textarea>'
+            '<input type="text" id="pg-flags-a" aria-label="Compiler flags, side A" placeholder="/O2 /GS- /GR /fp:fast" maxlength="256">'
+            '<textarea id="pg-src-a" class="pg-code-in" aria-label="Source, side A" spellcheck="false" autocomplete="off" placeholder="Enter clean-room Side A C/C++ snippet..."></textarea>'
             '</div>'
             '<div class="pg-side">'
             '<div class="pg-side-head"><strong class="mono small">SIDE B</strong><label class="chk small"><input type="checkbox" id="pg-same-src"> Same source as Side A</label></div>'
-            '<input type="text" id="pg-flags-b" placeholder="Flags B (defaults to Flags A)" maxlength="256">'
-            '<textarea id="pg-src-b" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Leave blank to reuse Side A source, or enter Side B C/C++..."></textarea>'
+            '<input type="text" id="pg-flags-b" aria-label="Compiler flags, side B" placeholder="Flags B (defaults to Flags A)" maxlength="256">'
+            '<textarea id="pg-src-b" class="pg-code-in" aria-label="Source, side B" spellcheck="false" autocomplete="off" placeholder="Leave blank to reuse Side A source, or enter Side B C/C++..."></textarea>'
             '</div>'
             '</div>'
             '<div class="small muted mono" id="pg-status">Ready — pick a preset or edit A/B code and press Compile A vs B.</div>'
@@ -2646,7 +2688,7 @@ class LibraryApp:
             '<div class="pg-mx-split">'
             '<div class="pg-side">'
             '<div class="pg-side-head"><strong class="mono small">SHARED CLEAN-ROOM SOURCE</strong><span class="small muted mono">Ctrl+Enter to run matrix</span></div>'
-            '<textarea id="pg-mx-src" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Enter one clean-room C/C++ snippet to fingerprint across compilers or flags..."></textarea>'
+            '<textarea id="pg-mx-src" aria-label="Source to compile across the matrix" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Enter one clean-room C/C++ snippet to fingerprint across compilers or flags..."></textarea>'
             '</div>'
             '<div class="pg-side">'
             '<div class="pg-side-head"><strong class="mono small">MATRIX CELLS (2–8)</strong><button type="button" id="pg-mx-add" class="btn sm">+ Add cell</button></div>'
@@ -2655,7 +2697,7 @@ class LibraryApp:
             '</div>'
             '<details class="fold pg-fp-box"><summary class="mono small">Zero-Leak Local Target Fingerprinter (optional — 100% browser-local, 0 bytes uploaded)</summary>'
             '<p class="small muted">Paste local target assembly lines below to rank which Matrix compiler &amp; flags match closest — computed strictly inside your browser tab (never sent to the server).</p>'
-            '<textarea id="pg-mx-target" class="pg-code-in pg-fp-in" spellcheck="false" autocomplete="off" placeholder="Optional: paste target assembly lines here to score every Matrix cell strictly locally (0 bytes uploaded)..."></textarea>'
+            '<textarea id="pg-mx-target" aria-label="Target assembly to score against (stays in your browser)" class="pg-code-in pg-fp-in" spellcheck="false" autocomplete="off" placeholder="Optional: paste target assembly lines here to score every Matrix cell strictly locally (0 bytes uploaded)..."></textarea>'
             '</details>'
             '<div class="small muted mono" id="pg-mx-status">Pick a compiler timeline or flag-bisector preset above and press Run Matrix / Bisect.</div>'
             '</div></div>'
@@ -2676,11 +2718,11 @@ class LibraryApp:
             '<div class="pg-mx-split">'
             '<div class="pg-side">'
             '<div class="pg-side-head"><strong class="mono small">CLEAN-ROOM SOURCE (SENT TO FARM)</strong><span class="small muted mono">Ctrl+Enter to bisect</span></div>'
-            '<textarea id="pg-bi-src" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Enter clean-room C/C++ function to compile across candidate flag vectors...">extern "C" float probe_fn(float a, float b, float c) {\n    return (a * b) + (a * c);\n}\n</textarea>'
+            '<textarea id="pg-bi-src" aria-label="Source to compile for the flag search" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Enter clean-room C/C++ function to compile across candidate flag vectors...">extern "C" float probe_fn(float a, float b, float c) {\n    return (a * b) + (a * c);\n}\n</textarea>'
             '</div>'
             '<div class="pg-side">'
             '<div class="pg-side-head"><strong class="mono small">LOCAL TARGET ASM (NEVER UPLOADED)</strong><span class="pill sec">LOCAL ONLY</span></div>'
-            '<textarea id="pg-bi-target" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Paste target assembly lines here. Scored 100% inside your browser tab — zero bytes ever leave your machine."></textarea>'
+            '<textarea id="pg-bi-target" aria-label="Target assembly for the flag search (stays in your browser)" class="pg-code-in" spellcheck="false" autocomplete="off" placeholder="Paste target assembly lines here. Scored 100% inside your browser tab — zero bytes ever leave your machine."></textarea>'
             '</div>'
             '</div>'
             '<div class="small muted mono" id="pg-bi-status">Paste clean-room source + local target ASM, pick a toolchain, and press Bisect Flags (or run via CLI: odl bisect).</div>'
@@ -2755,7 +2797,7 @@ class LibraryApp:
         try:
             rm = store.get_roadmap(conn, rid)
         except store.StoreError as e:
-            return e.status, self._page("Not found", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "roadmaps", theme, density, user=user)
+            return e.status, self._page("Roadmap not found", self._not_found_html("Roadmap not found", e.message, q=str(rid)[:80]), "roadmaps", theme, density, user=user)
         finally:
             conn.close()
         open_n = max(0, (rm["total_targets"] or 0) - (rm["matched_targets"] or 0))
@@ -2943,7 +2985,7 @@ class LibraryApp:
             f'<span class="pill ok">read-only · {ui.esc(meta.get("source", "facts.sqlite3"))}</span></header><div class="body">'
             '<form class="search-bar" method="get" action="/facts">'
             + (f'<input type="hidden" name="project" value="{ui.esc(proj_q)}">' if proj_q else "")
-            + f'<input type="search" name="q" value="{ui.esc(q_str)}" placeholder="Search symbol name (NiObject, DatabasePackedFile, hkWorld) or exact address (0x0107d740)...">'
+            + f'<input type="search" name="q" aria-label="Search symbols by name or address" value="{ui.esc(q_str)}" placeholder="Search symbol name (NiObject, DatabasePackedFile, hkWorld) or exact address (0x0107d740)...">'
             '<button type="submit" class="btn primary">Lookup</button>'
             + (f' <a class="btn" href="{reset_href}">Reset</a>' if (q_str or unit_q or type_q) else "")
             + '</form>'
@@ -3157,7 +3199,7 @@ class LibraryApp:
             f'<span class="pill ok">{len(all_dbs)} mounted symbol DBs · read-only</span></header><div class="body">'
             f'<div class="chips" role="navigation" aria-label="Middleware presets">{preset_chips}</div>'
             '<form class="search-bar" method="get" action="/facts/twins">'
-            f'<input type="search" name="q" value="{ui.esc(q_str)}" placeholder="Class or symbol (NiNode, hkReferencedObject, TESForm, J3DMaterial, JKRHeap, GXSet, OSCreateThread)...">'
+            f'<input type="search" name="q" aria-label="Class or symbol to find twins of" value="{ui.esc(q_str)}" placeholder="Class or symbol (NiNode, hkReferencedObject, TESForm, J3DMaterial, JKRHeap, GXSet, OSCreateThread)...">'
             f'{min_sel}'
             '<button type="submit" class="btn primary">Match Twins</button>'
             '</form>'
@@ -3227,7 +3269,7 @@ class LibraryApp:
             f'<a class="btn sm{" primary" if flatten_q else ""}" href="{ui.esc(flat_toggle_href)}">{"Flattened Bases: ON" if flatten_q else "Flatten Bases"}</a></div></header><div class="body">'
             f'<div class="chips" role="navigation" aria-label="Struct presets">{preset_chips}</div>'
             '<form class="search-bar" method="get" action="/facts/types/diff">'
-            f'<input type="search" name="name" value="{ui.esc(name_q)}" placeholder="Class, struct, or enum name (NiNode, NiAVObject, TESForm, TESObjectREFR, hkReferencedObject, hkpWorld)...">'
+            f'<input type="search" name="name" aria-label="Class, struct or enum name" value="{ui.esc(name_q)}" placeholder="Class, struct, or enum name (NiNode, NiAVObject, TESForm, TESObjectREFR, hkReferencedObject, hkpWorld)...">'
             + ('<input type="hidden" name="flatten" value="1">' if flatten_q else '')
             + '<button type="submit" class="btn primary">Diff Layout</button>'
             '</form>'
@@ -3403,7 +3445,7 @@ class LibraryApp:
             '<table class="grid" data-sort><thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Group</th><th>Summary</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div></div></div>'
         )
-        return self._page("API Docs", body, "start", theme, density, user=user)
+        return self._page("API Docs", body, "docs", theme, density, user=user)
 
     def render_atom_feed(self, section_slug: str = "") -> bytes:
         conn = self._conn()
@@ -4056,6 +4098,8 @@ def make_handler(app: LibraryApp):
                     return self._send_json(e.status, {"ok": False, "error": e.message})
             if path == "/jump.json":
                 return self._send_json(200, app.build_jump_index(), [("Cache-Control", "private, max-age=60")])
+            if path == "/wall.json":
+                return self._send_json(200, app.build_wall_index(), [("Cache-Control", "private, max-age=60")])
             if path == "/isa_packs.json":
                 return self._send_json(200, app.build_isa_packs_json(), [("Cache-Control", "public, max-age=3600")])
             if path == "/search":
@@ -4093,6 +4137,8 @@ def make_handler(app: LibraryApp):
                 fproj = (query.get("project") or [""])[0].strip()
                 st, body = app.render_fn(path[4:], theme, density, project=fproj, user=user)
                 return self._send(st, body, "text/html; charset=utf-8")
+            if not path.startswith(("/api/", "/static/", "/export/", "/mcp", "/.well-known/")) and "." not in path.rsplit("/", 1)[-1]:
+                return self._send(404, app.render_not_found(path, theme, density, user=user), "text/html; charset=utf-8")
             return self._send(404, b"Not found", "text/plain; charset=utf-8")
 
         def do_POST(self):

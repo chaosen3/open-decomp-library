@@ -222,131 +222,222 @@
     }
   });
 
-  // ------------------------------------------------------------------ Interactive Holotape Archive Rack & Terminal Tape Deck
-  var holorack = doc.getElementById("odl-holotape-rack");
-  if (holorack) {
-    var tapes = Array.prototype.slice.call(holorack.querySelectorAll(".tape"));
+  // ------------------------------------------------------------------ Primary tabs: on a phone the row scrolls, so bring the current tab into view
+  var navViews = doc.querySelector("nav.views");
+  var navCur = navViews && navViews.querySelector('a[aria-current="page"]');
+  if (navCur && navViews.scrollWidth > navViews.clientWidth) {
+    navViews.scrollLeft = Math.max(0, navCur.offsetLeft - 16);
+  }
+
+  // ------------------------------------------------------------------ Claim wall (home page): one square per claim, grouped by compiler
+  var wall = doc.getElementById("odl-claim-wall");
+  var wallFilterText = null;
+  if (wall) {
+    var wallBody = doc.getElementById("odl-wall-body");
+    var wallCount = doc.getElementById("odl-wall-count");
     var rdEye = doc.getElementById("odl-rd-eyebrow");
     var rdTitle = doc.getElementById("odl-rd-title");
     var rdFix = doc.getElementById("odl-rd-fix");
     var rdOpen = doc.getElementById("odl-rd-open");
     var rdPrev = doc.getElementById("odl-rd-prev");
     var rdNext = doc.getElementById("odl-rd-next");
-    var countBadge = doc.getElementById("odl-stack-count");
-    var activeTape = null;
-    var activeFilter = "all";
+    var wallGroups = Array.prototype.slice.call(wallBody.querySelectorAll(".wg")).map(function (g) {
+      return {
+        el: g,
+        slug: g.getAttribute("data-wall-group") || "",
+        ct: g.querySelector(".wg-ct"),
+        cells: Array.prototype.slice.call(g.querySelectorAll(".wg-cells a"))
+      };
+    });
+    var wallCells = [];
+    wallGroups.forEach(function (g) {
+      g.cells.forEach(function (a) { a._g = g; wallCells.push(a); });
+    });
+    var wallData = null;      // id -> [title, fix, isa, kit, sections], from /wall.json on first use
+    var wallLoading = false;
+    var activeCell = wallBody.querySelector(".wg-cells a.cur") || wallCells[0] || null;
+    var litSym = "";
+    var litText = "";
+    var touchOnly = window.matchMedia && window.matchMedia("(hover: none)").matches;
+    var wallHint = doc.getElementById("odl-wall-hint");
+    if (touchOnly && wallHint) wallHint.textContent = "One square is one claim. Tap to preview, tap again to open.";
 
-    function visibleTapes() {
-      return tapes.filter(function (s) { return s.getAttribute("data-hidden") !== "true"; });
-    }
+    var cellId = function (a) { return (a.getAttribute("href") || "").slice(7); };
+    var fmtN = function (n) { return n.toLocaleString("en-GB"); };
+    var pill = function (text, cls) {
+      var sp = doc.createElement("span");
+      sp.className = "pill" + (cls ? " " + cls : "");
+      sp.textContent = text;
+      return sp;
+    };
 
-    function selectTape(btn, scrollIt) {
-      if (!btn) return;
-      if (activeTape && activeTape !== btn) activeTape.setAttribute("aria-selected", "false");
-      activeTape = btn;
-      btn.setAttribute("aria-selected", "true");
-      if (scrollIt && btn.scrollIntoView) {
-        btn.scrollIntoView({ behavior: reduced ? "auto" : "smooth", inline: "nearest", block: "nearest" });
-      }
-      var cid = btn.getAttribute("data-id") || "";
-      var isa = btn.getAttribute("data-isa") || "";
-      var ver = btn.getAttribute("data-verified") === "1";
-      var kit = btn.getAttribute("data-kit") || "";
-      var secs = (btn.getAttribute("data-sections") || "").split(",").filter(Boolean);
+    var showCell = function (a) {
+      if (!a) return;
+      var cid = cellId(a);
+      var d = wallData && wallData[cid];
       if (rdEye) {
         rdEye.textContent = "";
         var idSpan = doc.createElement("strong");
         idSpan.textContent = "CLAIM " + cid;
         rdEye.appendChild(idSpan);
-        if (isa) {
-          var isaPill = doc.createElement("span");
-          isaPill.className = "pill";
-          isaPill.textContent = isa;
-          rdEye.appendChild(isaPill);
-        }
-        if (ver) {
-          var vPill = doc.createElement("span");
-          vPill.className = "pill cert";
-          vPill.textContent = kit ? ("CERTIFIED // " + kit) : "CERTIFIED";
-          rdEye.appendChild(vPill);
-        }
-        secs.slice(0, 3).forEach(function (sc) {
-          var sp = doc.createElement("span");
-          sp.className = "pill";
-          sp.textContent = sc;
-          rdEye.appendChild(sp);
+        if (d && d[2]) rdEye.appendChild(pill(d[2]));
+        if (a.classList.contains("d")) rdEye.appendChild(pill("DISPUTED", "bad"));
+        else if (a.classList.contains("v")) rdEye.appendChild(pill(d && d[3] ? "CERTIFIED // " + d[3] : "CERTIFIED", "cert"));
+        else rdEye.appendChild(pill("AWAITING A CHECK"));
+        ((d && d[4]) || [a._g.slug]).slice(0, 3).forEach(function (sc) { rdEye.appendChild(pill(sc)); });
+      }
+      if (rdTitle) rdTitle.textContent = d ? d[0] : "Claim " + cid;
+      if (rdFix) rdFix.textContent = d ? (d[1] || "Open the claim to inspect the clean-room A/B compiler probe and its checks.") : "";
+      if (rdOpen) rdOpen.setAttribute("href", a.getAttribute("href") || "/catalog");
+      if (d) a.setAttribute("aria-label", cid + ": " + d[0]);
+    };
+
+    var loadWallData = function () {
+      if (wallData || wallLoading) return;
+      wallLoading = true;
+      fetch("/wall.json", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          wallData = (j && j.claims) || {};
+          wallCells.forEach(function (a) { a._hay = null; });
+          showCell(activeCell);
+          if (litText) applyLit();
+        })
+        .catch(function () { wallLoading = false; });
+    };
+
+    var selectCell = function (a, focusIt) {
+      if (!a) return;
+      if (activeCell && activeCell !== a) {
+        activeCell.classList.remove("cur");
+        activeCell.setAttribute("tabindex", "-1");
+      }
+      activeCell = a;
+      a.classList.add("cur");
+      a.setAttribute("tabindex", "0");
+      loadWallData();
+      showCell(a);
+      if (focusIt) {
+        a.focus();
+        if (a.scrollIntoView) a.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
+
+    var cellHay = function (a) {
+      if (a._hay == null) {
+        var cid = cellId(a);
+        var d = wallData && wallData[cid];
+        a._hay = (cid + " " + (a.getAttribute("data-s") || "") + " " + a._g.slug +
+          (d ? " " + d[0] + " " + d[1] + " " + d[2] + " " + d[4].join(" ") : "")).toLowerCase();
+      }
+      return a._hay;
+    };
+
+    var applyLit = function () {
+      var active = !!(litSym || litText);
+      var lit = 0;
+      wallGroups.forEach(function (g) {
+        var gn = 0;
+        g.cells.forEach(function (a) {
+          var ok = active;
+          if (ok && litSym) ok = (" " + (a.getAttribute("data-s") || "") + " ").indexOf(" " + litSym + " ") !== -1;
+          if (ok && litText) ok = cellHay(a).indexOf(litText) !== -1;
+          a.classList.toggle("on", ok);
+          if (ok) gn++;
         });
-      }
-      if (rdTitle) rdTitle.textContent = btn.getAttribute("data-title") || cid;
-      if (rdFix) rdFix.textContent = btn.getAttribute("data-fix") || "Click Open Claim to inspect the full clean-room A/B compiler probe and verification history.";
-      if (rdOpen) rdOpen.setAttribute("href", btn.getAttribute("data-href") || "/catalog");
-    }
-
-    function stepTape(delta) {
-      var vis = visibleTapes();
-      if (!vis.length) return;
-      var idx = vis.indexOf(activeTape);
-      var nextIdx = idx < 0 ? 0 : (idx + delta + vis.length) % vis.length;
-      selectTape(vis[nextIdx], true);
-    }
-
-    function applyStackFilter(flt, textNeedle) {
-      activeFilter = flt || activeFilter;
-      var q = (textNeedle || "").trim().toLowerCase();
-      var shown = 0;
-      tapes.forEach(function (tp) {
-        var isa = tp.getAttribute("data-isa") || "";
-        var ver = tp.getAttribute("data-verified") === "1";
-        var hay = (tp.getAttribute("data-search") || "").toLowerCase();
-        var ok = true;
-        if (activeFilter === "x64") ok = (isa.indexOf("x64-") === 0);
-        else if (activeFilter === "x86") ok = (isa.indexOf("x86-") === 0);
-        else if (activeFilter === "console") ok = (isa.indexOf("x64-") !== 0 && isa.indexOf("x86-") !== 0);
-        else if (activeFilter === "verified") ok = ver;
-        if (ok && q && hay.indexOf(q) === -1) ok = false;
-        tp.setAttribute("data-hidden", ok ? "false" : "true");
-        if (ok) shown++;
-      });
-      if (countBadge) countBadge.textContent = shown + " claims";
-      var vis = visibleTapes();
-      if (vis.length && (!activeTape || activeTape.getAttribute("data-hidden") === "true")) {
-        selectTape(vis[0], false);
-      }
-    }
-
-    tapes.forEach(function (tp) {
-      tp.addEventListener("mouseenter", function () { selectTape(tp, false); });
-      tp.addEventListener("focus", function () { selectTape(tp, false); });
-      tp.addEventListener("click", function () { selectTape(tp, true); });
-      tp.addEventListener("dblclick", function () {
-        var href = tp.getAttribute("data-href");
-        if (href) window.location.href = href;
-      });
-      tp.addEventListener("keydown", function (e) {
-        if (e.key === "ArrowRight") { e.preventDefault(); stepTape(1); if (activeTape) activeTape.focus(); }
-        else if (e.key === "ArrowLeft") { e.preventDefault(); stepTape(-1); if (activeTape) activeTape.focus(); }
-        else if (e.key === "Enter") {
-          var href = tp.getAttribute("data-href");
-          if (href) window.location.href = href;
+        if (g.ct) {
+          g.ct.textContent = "";
+          var b = doc.createElement("b");
+          b.textContent = fmtN(active ? gn : g.cells.length);
+          g.ct.appendChild(b);
+          if (active) g.ct.appendChild(doc.createTextNode(" / " + fmtN(g.cells.length)));
         }
+        g.el.classList.toggle("dim", active && gn === 0);
+        lit += gn;
+      });
+      wallBody.classList.toggle("lit", active);
+      if (wallCount) wallCount.textContent = active ? fmtN(lit) + " of " + fmtN(wallCells.length) + " lit" : "";
+    };
+
+    // Left/Right and the readout's arrows walk the lit claims while a filter is on, else every claim.
+    var stepCell = function (delta, focusIt) {
+      var pool = (litSym || litText) ? wallCells.filter(function (a) { return a.classList.contains("on"); }) : wallCells;
+      if (!pool.length) return;
+      var i = pool.indexOf(activeCell);
+      var ni = i < 0 ? (delta > 0 ? 0 : pool.length - 1) : (i + delta + pool.length) % pool.length;
+      selectCell(pool[ni], focusIt);
+    };
+
+    // Up/Down move by screen row inside a compiler group, then on to the next group.
+    var rowStep = function (a, down) {
+      var g = a._g;
+      var r0 = a.getBoundingClientRect();
+      var best = null, bestRow = 0, bestDx = 0;
+      g.cells.forEach(function (c) {
+        var r = c.getBoundingClientRect();
+        var dy = down ? r.top - r0.top : r0.top - r.top;
+        if (dy < 1) return;
+        var dx = Math.abs(r.left - r0.left);
+        if (!best || dy < bestRow - 0.5 || (Math.abs(dy - bestRow) <= 0.5 && dx < bestDx)) {
+          best = c; bestRow = dy; bestDx = dx;
+        }
+      });
+      if (best) return best;
+      var gi = wallGroups.indexOf(g) + (down ? 1 : -1);
+      var ng = wallGroups[gi];
+      if (!ng || !ng.cells.length) return null;
+      return down ? ng.cells[0] : ng.cells[ng.cells.length - 1];
+    };
+
+    wallBody.addEventListener("mouseover", function (e) {
+      var a = e.target.closest && e.target.closest(".wg-cells a");
+      if (a) selectCell(a, false);
+    });
+    wallBody.addEventListener("focusin", function (e) {
+      var a = e.target.closest && e.target.closest(".wg-cells a");
+      if (a && a !== activeCell) selectCell(a, false);
+      else if (a) loadWallData();
+    });
+    wallBody.addEventListener("click", function (e) {
+      // On touch screens the first tap picks the square and the second opens it.
+      var a = e.target.closest && e.target.closest(".wg-cells a");
+      if (a && touchOnly && a !== activeCell) { e.preventDefault(); selectCell(a, false); }
+    });
+    wallBody.addEventListener("keydown", function (e) {
+      var a = e.target.closest && e.target.closest(".wg-cells a");
+      if (!a || e.altKey || e.ctrlKey || e.metaKey) return;
+      var to = null;
+      if (e.key === "ArrowRight") { e.preventDefault(); stepCell(1, true); return; }
+      if (e.key === "ArrowLeft") { e.preventDefault(); stepCell(-1, true); return; }
+      if (e.key === "ArrowDown") to = rowStep(a, true);
+      else if (e.key === "ArrowUp") to = rowStep(a, false);
+      else if (e.key === "Home") to = a._g.cells[0];
+      else if (e.key === "End") to = a._g.cells[a._g.cells.length - 1];
+      else return;
+      e.preventDefault();
+      if (to) selectCell(to, true);
+    });
+
+    var wallChips = Array.prototype.slice.call(wall.querySelectorAll("[data-wall-sym]"));
+    wallChips.forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        var sym = chip.getAttribute("data-wall-sym") || "";
+        litSym = (sym && sym === litSym) ? "" : sym;
+        wallChips.forEach(function (x) {
+          x.setAttribute("aria-pressed", String((x.getAttribute("data-wall-sym") || "") === litSym));
+        });
+        applyLit();
       });
     });
 
-    holorack.querySelectorAll("[data-stack-filter]").forEach(function (fb) {
-      fb.addEventListener("click", function () {
-        var flt = fb.getAttribute("data-stack-filter");
-        holorack.querySelectorAll("[data-stack-filter]").forEach(function (x) {
-          x.setAttribute("aria-pressed", String(x === fb));
-        });
-        var sIn = doc.getElementById("odl-shelf-filter");
-        applyStackFilter(flt, sIn ? sIn.value : "");
-      });
-    });
+    wallFilterText = function (q) {
+      litText = (q || "").trim().toLowerCase();
+      if (litText) loadWallData();
+      applyLit();
+    };
 
-    if (rdPrev) rdPrev.addEventListener("click", function () { stepTape(-1); });
-    if (rdNext) rdNext.addEventListener("click", function () { stepTape(1); });
-
-    if (tapes.length) selectTape(tapes[0], false);
+    if (rdPrev) rdPrev.addEventListener("click", function () { stepCell(-1, false); });
+    if (rdNext) rdNext.addEventListener("click", function () { stepCell(1, false); });
   }
 
   // ------------------------------------------------------------------ Pip-Boy Split-Pane Project Archive Selector
@@ -375,7 +466,10 @@
     function selectProj(el) {
       if (!el) return;
       activeProjEl = el;
-      projItems.forEach(function (x) { x.setAttribute("aria-selected", String(x === el)); });
+      projItems.forEach(function (x) {
+        x.setAttribute("aria-selected", String(x === el));
+        x.setAttribute("tabindex", x === el ? "0" : "-1");
+      });
       var acc = el.getAttribute("data-access") || "OPEN";
       var pct = el.getAttribute("data-pct") || "0";
       var claimsN = el.getAttribute("data-claims") || "0";
@@ -390,7 +484,7 @@
       if (dMw) dMw.textContent = el.getAttribute("data-mw") || "";
       if (dOr) dOr.textContent = el.getAttribute("data-oracles") || "";
       if (dPid) dPid.textContent = el.getAttribute("data-pid") || "";
-      if (dCl) dCl.textContent = claimsN + " CLAIMS (" + pct + "%)";
+      if (dCl) dCl.textContent = claimsN + " OF " + (projList.getAttribute("data-total") || "?") + " CLAIMS (" + pct + "%)";
       if (dOpen) dOpen.setAttribute("href", el.getAttribute("href") || "/catalog");
       if (dBar) {
         dBar.querySelectorAll("rect.fill, rect.stripes").forEach(function (r) {
@@ -461,28 +555,7 @@
         var hay = (row.getAttribute("data-filter") || "").toLowerCase();
         row.setAttribute("data-filtered", (!q || hay.indexOf(q) !== -1) ? "show" : "hide");
       });
-      var hr = doc.getElementById("odl-holotape-rack");
-      if (hr) {
-        var curF = hr.querySelector('[data-stack-filter][aria-pressed="true"]');
-        var flt = curF ? curF.getAttribute("data-stack-filter") : "all";
-        var tps = Array.prototype.slice.call(hr.querySelectorAll(".tape"));
-        var shown = 0;
-        tps.forEach(function (tp) {
-          var isa = tp.getAttribute("data-isa") || "";
-          var ver = tp.getAttribute("data-verified") === "1";
-          var hay = (tp.getAttribute("data-search") || "").toLowerCase();
-          var ok = true;
-          if (flt === "x64") ok = (isa.indexOf("x64-") === 0);
-          else if (flt === "x86") ok = (isa.indexOf("x86-") === 0);
-          else if (flt === "console") ok = (isa.indexOf("x64-") !== 0 && isa.indexOf("x86-") !== 0);
-          else if (flt === "verified") ok = ver;
-          if (ok && q && hay.indexOf(q) === -1) ok = false;
-          tp.setAttribute("data-hidden", ok ? "false" : "true");
-          if (ok) shown++;
-        });
-        var cb = doc.getElementById("odl-stack-count");
-        if (cb) cb.textContent = shown + " claims";
-      }
+      if (wallFilterText) wallFilterText(q);
     });
     shelfFilter.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && shelfFilter.value.trim()) {
