@@ -24,7 +24,7 @@
     "sret"
   ],
   "fix": "To get direct rcx sret forwarding with no stack struct buffers or movups copies on MSVC 19.29, return a single named local on all paths; returning two distinct locals on branches blocks NRVO.",
-  "body": "When a function returns a 32-byte struct by value on Win64 (`sret` pointer in `rcx`), MSVC 19.29's `RVO` pass applies NRVO if a single named local `r` is returned, passing `rcx` straight to `fill(&r, k)` with a 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. Returning two distinct local structs across a branch (`if (k > 0) return a; return b;`) whose addresses escape to `fill` blocks both `RVO` and round-3 `SsaOptimize` SROA (which can otherwise sink non-escaping inline-initialized structs directly into `[rcx]` on 19.29), growing the frame to `sub rsp, 96` and copying via `movups`.",
+  "body": "When a function returns a 32-byte struct by value on Win64 (`sret` pointer in `rcx`), MSVC 19.29 applies NRVO if a single named local `r` is returned, passing `rcx` straight to `fill(&r, k)` with a 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. Returning two distinct local structs across a branch (`if (k > 0) return a; return b;`) whose addresses escape to `fill` prevents it, growing the frame to `sub rsp, 96` and copying via `movups`.",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",

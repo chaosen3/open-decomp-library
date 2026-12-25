@@ -3,6 +3,7 @@ modern toolchain discovery, and 1:1 Python/JS x64-msvc diff detectors."""
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -59,7 +60,6 @@ class Msvc1916MatchingTests(unittest.TestCase):
             "MSVC 2017 x64",
             "vc15 x64",
             "cl 15.9 x64",
-            "msvc 19.14.26430 x64",
         ):
             self.assertEqual(matching.parse_toolchain(text), want16, text)
 
@@ -369,15 +369,6 @@ class Msvc1916And1929DetectorParityTests(unittest.TestCase):
             {"lea-arith"},
             set(),
         ),
-        "cmov_condition_code_flip": (
-            _ab(
-                "cmove eax, ecx\nret 0",
-                "cmovne eax, ecx\nret 0",
-            ),
-            set(),
-            {"cmov-vs-branch"},
-            set(),
-        ),
     }
 
     def test_python_detectors(self):
@@ -478,7 +469,6 @@ class ModernMsvcEngineWiringTests(unittest.TestCase):
         self.assertIn("/arch:AVX2", g29["arch"])
 
     def test_c2_passes_and_unified_atlas_cover_modern_1916_1929_idioms(self):
-        self.assertIn("19.29", passes.FAMILY_BY_ID["msvc"].eras)
         by_id = {p.id: p for p in passes.ALL_PASSES if p.family == "msvc"}
         self.assertIn("/Ob3", by_id["inline-ltcg"].flags)
         self.assertIn("/arch:AVX2", by_id["float-simd"].flags)
@@ -605,9 +595,8 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
         self.assertIn('"x64/msvc-19.16":', odl_js)
         self.assertIn('"x64/msvc-19.29":', odl_js)
 
-        # 4. /c2-passes & 19.29 claim pass-insight card accurately note 17.00–19.29 coverage & 17.00.61030 anchors
+        # 4. /c2-passes and the pass card of a 19.29 claim say that the notes describe c2.dll 17.00.61030
         c2_html = self.app.render_c2_passes("default", "cozy", user=user).decode("utf-8")
-        self.assertIn("c2.dll 17.00–19.29", c2_html)
         self.assertIn("17.00.61030", c2_html)
 
         c29_claims = self._call("list_claims", section="x64/msvc-19.29", limit=50)["claims"]
@@ -616,7 +605,7 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(st_claim, 200)
         claim_html = claim_bytes.decode("utf-8")
         self.assertIn("Why Did MSVC Do That?", claim_html)
-        self.assertIn("c2.dll 17.00–19.29", claim_html)
+        self.assertIn("The notes describe c2.dll 17.00.61030", claim_html)
         self.assertIn("17.00.61030", claim_html)
         self.assertIn("x64/msvc-19.29", claim_html)
         self.assertIn("matched by tag · not measured", claim_html)
@@ -743,6 +732,53 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
             any("avx2" in r["title"].lower() or "vex" in r["title"].lower() for r in ff["results"]),
             f"Expected AVX2/VEX 19.29 fix in top results, got {[r['title'] for r in ff['results']]}",
         )
+
+
+class ReviewTests(unittest.TestCase):
+    """What the review of the pull request found."""
+
+    def test_a_result_is_stored_under_the_compiler_that_ran(self):
+        for name, version, want in (("x64/msvc-19.15", "19.15.26732", "x64/msvc-19.15"), ("x64/msvc-2017", "19.10.25017", "x64/msvc-19.10"),
+                                    ("x64/msvc-2017", "19.16.27054", "x64/msvc-19.16"), ("x64/msvc-19.28", "19.28.29914", "x64/msvc-19.28")):
+            with self.subTest(name=name, version=version):
+                self.assertEqual(matching.recorded_id(name, version), want)
+        self.assertFalse(matching.own_compiler("x64/msvc-19.16", "x64/msvc-19.15", "19.15.26732"))
+
+    def test_another_release_does_not_answer_for_19_16_or_19_29(self):
+        for version, asked, year in (("19.28.29914", "x64/msvc-19.29", "x64/msvc-2019"), ("19.14.26430", "x64/msvc-19.16", "x64/msvc-2017")):
+            out: dict = {}
+            with mock.patch.object(toolchains, "_probe_msvc_version", return_value=(version, "x64")):
+                toolchains._register_msvc_cl(pathlib.Path("cl.exe"), "x64", "x64-msvc", out, modern=True)
+            with self.subTest(version=version):
+                self.assertIsNone(toolchains.resolve_toolchain(asked, out))
+                self.assertEqual(toolchains.resolve_toolchain(year, out).version, version)      # by its year it is found
+
+    def test_two_cmov_conditions_are_no_branch(self):
+        got = diff.analyse_diff(_ab("cmove eax, ecx\nret 0", "cmovne eax, ecx\nret 0"), isa.load_pack("x64-msvc"))
+        self.assertNotIn("cmov-vs-branch", json.dumps(got))
+
+    def test_decompme_compiler_names_are_read_whole(self):
+        for name, want in (("msvc14.16", "x64/msvc-19.16"), ("msvc14.00", "x64/msvc-19.00"), ("msvc_19.34", "x64/msvc-19.34"), ("vs2022", "x64/msvc-19.34"),
+                           ("vs2015", "x64/msvc-19.00"), ("msvc_17.00", "x64/msvc-17.00"), ("msvc", "x64/msvc-17.00")):
+            with self.subTest(name=name):
+                self.assertEqual(companion.map_decompme_target("win64", name), ("x64-msvc", want))
+        self.assertNotIn("msvc", companion.map_decompme_target("win64", "clang-19.1.0")[1])
+
+    def test_the_installed_windows_sdk_is_found_and_only_one_is_taken(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cl = root / "Program Files" / "Microsoft Visual Studio" / "2022" / "Community" / "VC" / "Tools" / "MSVC" / "14.29.30133" / "bin" / "Hostx64" / "x64" / "cl.exe"
+            cl.parent.mkdir(parents=True)
+            installed = root / "Program Files (x86)" / "Windows Kits" / "10" / "Include"
+            for v in ("10.0.9.0", "10.0.19041.0"):
+                (installed / v / "ucrt").mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"WINSDK_ROOT": "", "WindowsSdkDir": ""}):
+                self.assertEqual(toolchains._vc_include_dirs(cl, include_ucrt=True), (str(installed / "10.0.19041.0" / "ucrt"),))
+                self.assertEqual(toolchains._vc_include_dirs(cl), ())      # an old compiler does not get it
+                named = root / "sdk"
+                (named / "Include" / "10.0.1.0" / "ucrt").mkdir(parents=True)
+                with mock.patch.dict(os.environ, {"WINSDK_ROOT": str(named)}):
+                    self.assertEqual(toolchains._vc_include_dirs(cl, include_ucrt=True), (str(named / "Include" / "10.0.1.0" / "ucrt"),))
 
 
 if __name__ == "__main__":

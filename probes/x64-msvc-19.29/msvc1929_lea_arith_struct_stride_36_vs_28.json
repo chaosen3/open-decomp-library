@@ -21,7 +21,7 @@
     "struct-size",
     "imul"
   ],
-  "fix": "When array indexing emits chained lea instructions instead of imul + add (or vice versa) on MSVC 19.29 x64, verify sizeof(T): strides factoring as (1|2|3|5|9)*2^k (such as 36 = 9*4) lower to lea chains, while non-SIB strides (such as 28 = 7*4) emit imul + add.",
+  "fix": "When array indexing emits two chained lea instead of imul + add (or the reverse) on MSVC 19.29 x64, check sizeof(T): 36 (9*4) gives the lea pair and 28 (7*4) gives imul + add. Strides such as 48, 80, 96 and 144 give lea + shl + add.",
   "body": "For pointer arithmetic `&p[i].v[0]` under `/O2`, MSVC 19.29 strength-reduces 36-byte struct strides (`9 * 4`) into two SIB-scaled `lea` instructions (`lea rax, [rdx+rdx*8]; lea rax, [rcx+rax*4]`) with zero multiply instructions. A 28-byte struct (`7 * 4`) cannot be factored into x86-64 SIB scales `{1,2,4,8}`, so MSVC emits `imul rax, rdx, 28` followed by `add rax, rcx`.",
   "probe": {
     "toolchain": "x64/msvc-19.29",

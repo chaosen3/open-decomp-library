@@ -3,7 +3,7 @@
   "mode": "synthetic",
   "id": "mingw-x86-signed-div-pow2",
   "title": "On MinGW Win32 x86 GCC, signed x / 4 emits bias + sar whereas unsigned x / 4 emits shr",
-  "sections": ["x86/mingw-gcc", "x86/msvc"],
+  "sections": ["x86/mingw-gcc"],
   "isa": "x86-msvc",
   "symptoms": ["extent"],
   "patterns": ["width-extend"],

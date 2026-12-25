@@ -25,7 +25,7 @@ class C2Pass:
     symptoms: tuple[str, ...]
     patterns: tuple[str, ...]
     keywords: tuple[str, ...]                          # case-insensitive regexes on title/fix/body
-    msvc_eras: str = "MSVC 2005–2019 (14.00–19.29, c2.dll)"
+    msvc_eras: str = "MSVC 2005–2012 (c2.dll)"
 
 
 # All 12 core MSVC backend passes verified directly against msvc2012-c2.sqlite3 (10,326 MS-PDB symbols)
@@ -45,7 +45,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         symptoms=("register-swap",),
         patterns=("save-order",),
         keywords=(r"\bregalloc\b", r"\bspill", r"\bcoloring\b", r"\bregister\s+(?:swap|choice|alloc)"),
-        msvc_eras="MSVC 2012–2019 (`ncolor.obj`) & 2005/2008 (`color.obj`)",
+        msvc_eras="MSVC 2012 (`ncolor.obj`) & 2005/2008 (`color.obj`)",
     ),
     C2Pass(
         id="stackpack-frame",
@@ -84,7 +84,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="question-cmov",
         title="Conditional Select, CMOV & SetCC Lowering",
         stage="Control Flow",
-        summary="Converts simple `if`/ternary expressions into branchless `cmov`, `setcc`, `sbb`, or (MSVC 19.16+) scalar `minss`/`maxss` clamp sequences (`question.obj`) and validates SSA cmov blocks (`SsaSearchCmovs`).",
+        summary="Converts simple `if`/ternary expressions into branchless `cmov`, `setcc`, `sbb`, or (MSVC 19.00 and later) scalar `minss`/`maxss` clamp sequences (`question.obj`) and validates SSA cmov blocks (`SsaSearchCmovs`).",
         units=("question.obj", "ssa_alias.obj"),
         anchor_symbols=(
             ("0x100468b0", "QuesTryCMovPattern", "question.obj"),
@@ -163,7 +163,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="loop-strength",
         title="Loop Rotation, Unrolling & Strength Reduction",
         stage="Loops",
-        summary="Transforms top-tested loops into bottom-tested rotated loops (`LgDontDupLoopTest`), hoists loop invariants (`LoptHoistFinalValues`), unrolls fixed-trip SIMD/scalar loops (`LurUnroll`, raised threshold in MSVC 19.29), and turns scaled struct-stride indexing into additive pointer walks (`LoptStrengthReduce`, `LurTryStrengthReduceVar`).",
+        summary="Transforms top-tested loops into bottom-tested rotated loops (`LgDontDupLoopTest`), hoists loop invariants (`LoptHoistFinalValues`), unrolls loops with a fixed trip count, and turns scaled struct-stride indexing into additive pointer walks (`LoptStrengthReduce`, `LurTryStrengthReduceVar`).",
         units=("lur.obj", "globlopt.obj", "lg.obj", "globopt.obj"),
         anchor_symbols=(
             ("0x1015e900", "LoptStrengthReduce", "globlopt.obj"),
@@ -174,13 +174,13 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("loop-rotation",),
         patterns=(),
-        keywords=(r"strength[\s_-]*reduc", r"stride", r"countdown\s+loop", r"loop\s+bound", r"post-?decrement", r"unroll", r"\bLurUnroll\b"),
+        keywords=(r"strength[\s_-]*reduc", r"stride", r"countdown\s+loop", r"loop\s+bound", r"post-?decrement", r"unroll", r"\bfixed[\s_-]*trip"),
     ),
     C2Pass(
         id="ssa-peeps-dse",
         title="SSA Peepholes, Alias Analysis & Dead-Store Elimination",
         stage="Optimization",
-        summary="Eliminates dead stores (`PpSsaDeadStores`, `GoptDeadStores`), folds redundant moves/zero-idioms/widths (`SsaPeeps`, `Peeps`), runs modern pre-/post-color SSA passes (`LateGlobalOptimizePreColor`/`PostColor`, `RVO`/SROA `sret` sinking, distributive reassociation and `dec`->`sub 1` in MSVC 19.16+), and determines whether memory loads can stay cached across calls (`ssa_alias.obj`).",
+        summary="Eliminates dead stores (`PpSsaDeadStores`, `GoptDeadStores`), folds redundant moves/zero-idioms/widths (`SsaPeeps`, `Peeps`), reassociates distributive arithmetic and writes `sub 1` for `dec` (MSVC 19.00 and later), and determines whether memory loads can stay cached across calls (`ssa_alias.obj`).",
         units=("ssapeeps.obj", "ssapeepscommon.obj", "peeps.obj", "ssa_alias.obj", "globopt.obj"),
         anchor_symbols=(
             ("0x1007ce80", "SsaPeeps", "ssapeeps.obj"),
@@ -191,7 +191,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         ),
         symptoms=("dead-store",),
         patterns=("zero-idiom", "width-extend", "lea-arith", "imm-diff"),
-        keywords=(r"\bdead[\s_-]*store", r"\bmovzx\b", r"\bmovsx\b", r"\bxor\s+e?ax", r"/O1\b", r"push\s+imm", r"LateGlobalOptimize", r"\bRVO\b", r"\bNRVO\b", r"reassociat"),
+        keywords=(r"\bdead[\s_-]*store", r"\bmovzx\b", r"\bmovsx\b", r"\bxor\s+e?ax", r"/O1\b", r"push\s+imm", r"\bRVO\b", r"\bNRVO\b", r"reassociat"),
     ),
     C2Pass(
         id="float-simd",

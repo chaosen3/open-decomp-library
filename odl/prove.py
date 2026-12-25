@@ -266,6 +266,12 @@ def build_probe_document(
         raise ValueError("compiler returned empty instruction list for Side A or Side B")
     if no_effect:
         check_no_effect(compile_res, mode=mode)
+    elif a_insns != b_insns and compile_res.get("asm_same"):
+        raise ValueError(
+            "Side A and Side B compile to the same code; the listings differ only in how they are printed (label numbers, "
+            "names of locals, or the sign of a one-byte constant) — adjust sources or flags so they diverge, or pass "
+            "--no-effect to record that the change has no effect"
+        )
     elif a_insns == b_insns:
         if a_trunc or b_trunc:
             advice = (

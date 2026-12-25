@@ -3,7 +3,7 @@
   "mode": "synthetic",
   "id": "mingw-x86-stdcall-vs-cdecl",
   "title": "On MinGW Win32 x86 GCC, __attribute__((stdcall)) pops 8 bytes with ret 0x8 while __attribute__((cdecl)) emits plain ret",
-  "sections": ["x86/mingw-gcc", "x86/msvc"],
+  "sections": ["x86/mingw-gcc"],
   "isa": "x86-msvc",
   "symptoms": ["calling-conv"],
   "patterns": ["return-shape"],

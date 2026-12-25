@@ -3,7 +3,7 @@
   "mode": "synthetic",
   "id": "mingw-x86-ebp-frame",
   "title": "On MinGW Win32 x86 GCC (NWN2 / Legacy Win32), -fno-omit-frame-pointer emits push ebp / mov ebp, esp while -fomit-frame-pointer omits ebp setup",
-  "sections": ["x86/mingw-gcc", "x86/msvc"],
+  "sections": ["x86/mingw-gcc"],
   "isa": "x86-msvc",
   "symptoms": ["ebp-frame", "flags", "frame-size"],
   "patterns": [],

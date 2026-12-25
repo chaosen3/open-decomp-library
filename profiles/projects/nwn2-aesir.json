@@ -6,13 +6,14 @@
   "public_read": true,
   "default_isa": "x86-msvc",
   "isa_packs": ["x86-msvc"],
-  "inherits_sections": ["x86/msvc-2005", "x86/msvc-2003", "x86/mingw-gcc", "x86/msvc", "mw/aurora", "mw/granny2", "mw/miles", "mw/bink", "mw/dinkumware"],
+  "inherits_sections": ["x86/msvc-2005", "x86/msvc-2003", "x86/msvc-6.0", "x86/mingw-gcc", "x86/msvc", "mw/aurora", "mw/granny2", "mw/miles", "mw/bink", "mw/dinkumware"],
   "oracles": ["byte-match", "asm-contrast"],
   "upstream_repo": "https://nwn2.dnd35tools.top/",
   "sections": [
     {"slug": "x86/msvc", "kind": "toolchain", "title": "Win32 x86 MSVC", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
     {"slug": "x86/msvc-2005", "kind": "toolchain", "title": "MSVC 2005 SP1 x86 (vc8_sp1 · 14.00.50727.762)", "arch": "x86", "compiler": "msvc", "version": "14.00.50727.762", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc"},
     {"slug": "x86/msvc-2003", "kind": "toolchain", "title": "MSVC .NET 2003 x86 (vc71 · 13.10.3077)", "arch": "x86", "compiler": "msvc", "version": "13.10.3077", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc"},
+    {"slug": "x86/msvc-6.0", "kind": "toolchain", "title": "MSVC 6.0 SP5 x86 (cl 12.00.8966)", "arch": "x86", "compiler": "msvc", "version": "12.00.8966", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc"},
     {"slug": "mw/aurora", "kind": "middleware", "title": "BioWare Aurora / Obsidian Electron Engine", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
     {"slug": "mw/granny2", "kind": "middleware", "title": "RAD Granny 3D (granny2.dll)", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
     {"slug": "mw/miles", "kind": "middleware", "title": "RAD Miles Sound System (mss32.dll)", "arch": "x86", "compiler": "msvc", "isa_pack": "x86-msvc"},
@@ -21,14 +22,23 @@
     {"slug": "proj/nwn2-aesir", "kind": "project", "title": "Neverwinter Nights 2 Complete (GoG 1.23)", "arch": "x86", "compiler": "msvc", "version": "14.00.50727.762", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc-2005"}
   ],
   "flag_variants": {
-    "default": "/O2 /Ob2 /Oi /Ot /Oy /GS- /MD /EHsc /GR",
+    "default": "/O2 /Ob2 /Oi /Ot /Oy /GS /MD /EHsc /GR",
     "accepted": [
-      "/O2 /Ob2 /Oi /Ot /Oy /GS- /MD /EHsc /GR",
-      "/O2 /Ob2 /Oi /Ot /Oy- /GS- /MD /EHsc /GR",
-      "/O2 /Ob2 /Oi /Ot /Oy /GS- /MD /GR"
+      "/O2 /Ob2 /Oi /Ot /Oy /GS /MD /EHsc /GR",
+      "/O2 /Ob2 /Oi /Ot /Oy- /GS /MD /EHsc /GR",
+      "/O2 /Ob2 /Oi /Ot /Oy /GS /MD /GR",
+      "/O2 /MD /EHsc /arch:SSE2 /fp:fast",
+      "/O2 /MD /EHa /arch:SSE2 /fp:fast",
+      "/O2 /MD /arch:SSE2 /fp:fast",
+      "/O2 /Ob2 /Oi /Ot /Oy /GS- /MD /EHsc /GR"
     ],
+    "miles": "/O2 /QIfist",
+    "granny2": "/O2 /G6",
+    "mssvoice": "/Od /TC",
+    "bink": "/O2 /GL",
     "unit_toolchains": {
-      "granny2": "x86/msvc-2003",
+      "granny2": "x86/msvc-6.0",
+      "mssvoice": "x86/msvc-6.0",
       "miles": "x86/msvc-2003",
       "bink": "x86/msvc-2003",
       "game": "x86/msvc-2005"

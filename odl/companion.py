@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import __version__, bisect as bisectm, diff as diffm, fingerprint as fpm, isa as isam
+from . import __version__, bisect as bisectm, diff as diffm, fingerprint as fpm, isa as isam, matching as matchm
 
 DEFAULT_ODL_URL = "https://odl.hashemlabs.com"
 DEFAULT_DECOMPME_API = "https://decomp.me/api"
@@ -65,12 +65,15 @@ def map_decompme_target(platform: str, compiler: str) -> tuple[str, str]:
         return "arm-gcc", "arm/gcc"
     if "mingw" in both:
         return "x86-msvc", "x86/mingw-gcc"
-    if any(k in both for k in ("win64", "x64", "amd64")) and any(k in both for k in ("msvc", "vc", "vs", "cl")):
-        if any(k in both for k in ("19.29", "19.2", "2019", "vc16", "16.11")):
-            return "x64-msvc", "x64/msvc-19.29"
-        if any(k in both for k in ("19.16", "19.1", "2017", "vc15", "15.9")):
-            return "x64-msvc", "x64/msvc-19.16"
-        if any(k in both for k in ("19.00", "2015", "vc14")):
+    if any(k in both for k in ("win64", "x64", "amd64")) and any(k in both for k in ("msvc", "vc", "vs", "cl")) and "clang" not in c:
+        words = c.replace("_", " ")
+        known = matchm.parse_toolchain(f"{words} x64")
+        toolset = re.search(r"(?<![\d.])14\.([0-4]\d)", words)      # msvc14.16 is the toolset of cl 19.16
+        if known.family == "msvc" and known.version.startswith(("17.", "18.", "19.")):
+            return "x64-msvc", f"x64/msvc-{known.version}"
+        if toolset:
+            return "x64-msvc", "x64/msvc-19.00" if int(toolset[1]) < 10 else f"x64/msvc-19.{toolset[1]}"
+        if "2015" in words or "vc14" in words:
             return "x64-msvc", "x64/msvc-19.00"
         return "x64-msvc", "x64/msvc-17.00"
     if any(k in both for k in ("win32", "msvc", "vc6", "vc7", "vc8", "vc9", "vc10", "vc11")):

@@ -1040,7 +1040,6 @@
       var cmovO = orig.filter(function (r) { return r.startsWith("cmov"); }).map(function (r) { return r.split(" ")[0]; });
       var cmovN = new_.filter(function (r) { return r.startsWith("cmov"); }).map(function (r) { return r.split(" ")[0]; });
       var cmovW = Math.abs(cmovO.length - cmovN.length);
-      if (cmovW === 0 && cmovO.length && cmovO.join(",") !== cmovN.join(",")) cmovW = cmovO.length;
       var fminBranch = ((fmO > fmN && fcN > fcO && jcN > jcO) || (fmN > fmO && fcO > fcN && jcO > jcN)) ? Math.abs(fmO - fmN) : 0;
       addPat("cmov-vs-branch", cmovW + fminBranch, "cmov or branchless minss/maxss differs from conditional branches");
       var zer = pairs.filter(function (pr) { return (RE_XORZ.test(pr[0]) && RE_MOVZ.test(pr[1])) || (RE_XORZ.test(pr[1]) && RE_MOVZ.test(pr[0])); }).length;

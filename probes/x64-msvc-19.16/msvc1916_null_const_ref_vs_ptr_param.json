@@ -2,7 +2,7 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "msvc1916_null_const_ref_vs_ptr_param",
-  "title": "On MSVC 19.16 x64 /O2, passing a struct parameter by const reference vs const pointer produces byte-identical assembly",
+  "title": "On MSVC 19.16 x64 /O2, reading the fields of a struct parameter through a const reference or a const pointer produces identical assembly",
   "isa": "x64-msvc",
   "sections": [
     "x64/msvc-19.16",
@@ -23,7 +23,7 @@
     "null-result"
   ],
   "fix": "Do not spend tries switching between const T& and const T* parameters to fix load order or register allocation on MSVC 19.16 x64; both lower identically through rcx when no null check is added.",
-  "body": "Measured null result: on MSVC 19.16 x64 `/O2`, taking a 16-byte `Vec4` parameter as `const Vec4&` vs `const Vec4*` compiles to the exact same 6 instructions (`movss xmm0, [rcx+12]; movss xmm1, [rcx+4]; mulss xmm0, [rcx+8]; mulss xmm1, [rcx]; addss xmm0, xmm1; ret 0`). Only mangled symbol names (if C++ linkage) or an explicit null check on the pointer side can distinguish them.",
+  "body": "Measured null result: on MSVC 19.16 x64 `/O2`, taking a 16-byte `Vec4` parameter as `const Vec4&` vs `const Vec4*` compiles to the exact same 6 instructions (`movss xmm0, [rcx+12]; movss xmm1, [rcx+4]; mulss xmm0, [rcx+8]; mulss xmm1, [rcx]; addss xmm0, xmm1; ret 0`). Mangled names (with C++ linkage) and a null check on the pointer side can distinguish them. The compiler adds such a check itself where the pointer is converted to a second base class: 2 instructions by reference, 6 by pointer.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

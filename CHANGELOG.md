@@ -2,6 +2,38 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.16] — 2026-12-25
+
+Visual Studio 2017 joins as a compiler of its own and 2019 is supported throughout (pull request #3 by fo4sf), and corrections from an audit of the x86 rules by kylechoidev (issue #4) and from the challenges filed with it.
+
+### MSVC 2017 (19.16) and 2019 (19.29), by fo4sf
+- **50 new rules for x64:** 25 for cl 19.16 and 25 for cl 19.29, each with its A/B test, all checked on the real compilers.
+- `x64/msvc-19.16` has a section of its own. Names such as `vs2017`, `vc15` and `15.9` are read as 19.16.
+- **Compiler discovery finds modern Visual Studio folders** (`VC/Tools/MSVC/<version>/bin/Host.../cl.exe`, all editions of 2017, 2019 and 2022), the folder of a developer prompt, and folders named in `MSVC_*_ROOT`. The headers of the Windows 10 SDK come from `WINSDK_ROOT`, an SDK beside the compiler, `WindowsSdkDir`, or the installed SDK, in this order. Where two compilers share a name such as `msvc-2019`, the newest one is taken; an exact id always wins.
+- **Diff analyser, x64:** AVX, VEX and FMA code against SSE (`/arch:AVX2`), `minss`/`maxss` against a compare and branch, direct, register and memory calls told apart, and `sub 1` against `dec`. The Python and the browser version agree.
+- A constant such as `-2147483648` no longer counts as an exception-handling state (`, -2` was looked for without a word end).
+- Playground presets, a fingerprint suite, flag bisection and starter templates for both compilers.
+- `win64` targets of decomp.me are no longer sent to MIPS GCC (`"n64"` is part of `"win64"`), and their compiler names are read whole.
+
+### Checker
+- **The sign of a one-byte constant is no difference.** MSVC prints `cmp byte ptr [x], -1` for one source and `cmp byte ptr [x], 255` for another; the byte is the same. Such a pair passed as "A and B differ". `asm_same`, `asm_differs`, `odl prove`, and cross-checks now see the same code. Of the 1,799 rules that could be run, one changes its verdict (L1594, retired since).
+- `asm_differs` also fails when the listings differ only in label numbers or names of locals, as cross-checks already had it.
+- `odl prove` refuses such a pair and names `--no-effect`. Before, it wrote a probe that claims a difference.
+- `/QIfist` is an accepted MSVC flag.
+
+### Store & API
+- **`resolve_challenge` takes `amended`:** the challenge was right and the claim has been corrected since. The claim stays and is no longer disputed. It needs an amendment made after the challenge. Until now a right challenge could only retire the claim or be dismissed.
+- **`amend_claim` takes `sections`**, so an author or admin can correct wrong tags. Every section must exist. `odl sync` does not carry such a change to a mirror that already holds the claim.
+
+### Web pages
+- A closed challenge shows its resolution. Before, the page gave the challenge alone.
+
+### Rules & profiles
+- `/fp:fast` does not fold `(x * 2.0f) * 3.0f` into one multiply on MSVC 2005 SP1, 2008 SP1, or 2012, as two packaged rules said. Their texts now give what differs (the width of the constant and a rounding store), and their tests check it; the old tests looked for the same instruction on both sides.
+- The rule on `/arch:IA32` and `/arch:SSE2` names MSVC 2012: older compilers keep x87 code in many functions with `/arch:SSE2`.
+- The six MinGW rules are no longer tagged `x86/msvc`.
+- Neverwinter Nights 2: `/GS` is on by default, with the flag sets of the float code, Miles, Granny, Bink and the voice codec; Granny and the codec are built with Visual C++ 6. Neverwinter Nights 1: `/GS-` removed, which Visual C++ 6 does not have.
+
 ## [0.5.15] — 2026-12-25
 
 Rules measured on more than one compiler, records that can be taken back, probes for "this changes nothing", and symbol names of Cyberpunk 2077.

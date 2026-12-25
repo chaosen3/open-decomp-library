@@ -127,22 +127,20 @@ def _vc_include_dirs(cl_path: pathlib.Path, *, include_ucrt: bool = False) -> tu
         for cand in (cur / "include", cur / "VC" / "include", cur / "SDK" / "Include"):
             if cand.is_dir() and str(cand) not in inc:
                 inc.append(str(cand))
-        if include_ucrt:
-            wk10 = cur / "Windows Kits" / "10"
-            if wk10.is_dir():
-                for d in _winsdk10_include_dirs(wk10):
-                    if d not in inc:
-                        inc.append(d)
         if cur.parent == cur:
             break
         cur = cur.parent
     if include_ucrt:
-        for env_key in ("WINSDK_ROOT", "WindowsSdkDir"):
-            raw = os.environ.get(env_key, "").strip()
-            if raw and pathlib.Path(raw).is_dir():
-                for d in _winsdk10_include_dirs(pathlib.Path(raw)):
-                    if d not in inc:
-                        inc.append(d)
+        # The C runtime headers of cl 19 come with the Windows 10 SDK. One SDK is taken: the one named by hand, one kept
+        # beside the compiler, the one of a developer prompt, or the installed one (under "Program Files (x86)").
+        env = [os.environ.get(k, "").strip() for k in ("WINSDK_ROOT", "WindowsSdkDir")]
+        up = list(cl_path.parents)
+        places = [*env[:1], *(p / "Windows Kits" / "10" for p in up), *env[1:], *(p / "Program Files (x86)" / "Windows Kits" / "10" for p in up)]
+        for place in places:
+            dirs = _winsdk10_include_dirs(pathlib.Path(place)) if str(place) else []
+            if dirs:
+                inc.extend(d for d in dirs if d not in inc)
+                break
     return tuple(inc)
 
 
@@ -177,14 +175,10 @@ def _register_msvc_cl(
             aliases.extend([f"{eff_arch}/msvc-2015", f"{eff_arch}/vc14"])
         elif 10 <= minor <= 19:
             aliases.extend([f"{eff_arch}/msvc-2017", f"{eff_arch}/msvc-15.9", f"{eff_arch}/vc15"])
-            if major_minor != "19.16":
-                aliases.append(f"{eff_arch}/msvc-19.16")
             if eff_arch == "x64":
                 aliases.append("msvc-2017")
         elif 20 <= minor <= 29:
             aliases.extend([f"{eff_arch}/msvc-2019", f"{eff_arch}/msvc-16.11", f"{eff_arch}/vc16"])
-            if major_minor != "19.29":
-                aliases.append(f"{eff_arch}/msvc-19.29")
             if eff_arch == "x64":
                 aliases.append("msvc-2019")
         elif minor >= 30:

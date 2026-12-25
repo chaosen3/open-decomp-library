@@ -122,14 +122,6 @@ def _same_code(run: probem.ProbeRun, expect: dict[str, Any]) -> bool:
     return False
 
 
-def _passes(check: probem.CheckResult, same: bool, expect: dict[str, Any]) -> bool:
-    """`check.passed`, corrected for `asm_differs`: `verify_probe` goes by the text of the instructions there, so other
-    label numbers alone would pass it. (`asm_same` needs no correction: it uses the rule of `_same_code`.)"""
-    if check.name == "asm_differs" and not expect.get("allow_metadata_diff"):  # verify_probe counts label numbers
-        return check.passed and not same
-    return check.passed
-
-
 def classify(probe: dict[str, Any], run: probem.ProbeRun) -> dict[str, Any]:
     """Outcome and display counts of one verified probe run."""
     if run.error:
@@ -139,7 +131,7 @@ def classify(probe: dict[str, Any], run: probem.ProbeRun) -> dict[str, Any]:
     expect = probe["expect"]
     a, b = run.a_instructions, run.b_instructions
     same = _same_code(run, expect)
-    passed = sum(1 for c in run.checks if _passes(c, same, expect))
+    passed = sum(1 for c in run.checks if c.passed)
     total = len(run.checks)
     # `odl prove` writes these for A/B pairs that differ only in length; the probe verifier does not evaluate them.
     for key, want in expect.items():

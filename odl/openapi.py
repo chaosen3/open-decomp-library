@@ -240,6 +240,8 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
         ("confirm", "Confirm another contributor's claim with an independent reproduction."),
         ("post_cross_check", "Record how a claim's probe behaves on a compiler other than its own (checker key or admin; never changes the claim)."),
         ("challenge", "Challenge a claim with counter-evidence or narrowed scope."),
+        ("resolve_challenge", "Admin or challenger: close a challenge as upheld (retires the claim), amended (the claim was corrected) or dismissed."),
+        ("amend_claim", "Author or admin: correct a claim's title, body, fix, symptoms, patterns, sections or probe, with a reason."),
     ):
         read_get_paths[f"/api/v1/{wtool}"] = {
             "post": {

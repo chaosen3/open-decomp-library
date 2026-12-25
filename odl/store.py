@@ -1718,6 +1718,14 @@ def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *,
     probe_json = row["probe"]
     if data.get("probe") is not None:
         probe_json = json.dumps(_validate_probe_payload(data["probe"]))
+    new_secs: list[str] | None = None
+    if data.get("sections") is not None:
+        new_secs = list(dict.fromkeys(s for s in (str(x).strip().lower() for x in _str_list(data["sections"])) if s))
+        if not new_secs:
+            raise StoreError(400, "'sections' cannot be empty.")
+        for s in new_secs:      # only sections there are: a correction must not make one up by a typing error
+            if not conn.execute("SELECT 1 FROM sections WHERE slug = ?", (s,)).fetchone():
+                raise StoreError(400, f"there is no section {s!r}")
 
     ts = utc_now()
     new_rev = int(row["revision"]) + 1
@@ -1725,6 +1733,9 @@ def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *,
         "UPDATE claims SET title=?, body=?, fix=?, symptoms=?, patterns=?, probe=?, revision=?, updated_at=? WHERE id=?",
         (title, body, fix, json.dumps(syms), json.dumps(pats), probe_json, new_rev, ts, cid),
     )
+    if new_secs is not None:
+        conn.execute("DELETE FROM claim_sections WHERE claim_id = ?", (cid,))
+        conn.executemany("INSERT INTO claim_sections(claim_id, section_slug) VALUES(?,?)", [(cid, s) for s in new_secs])
     secs = [r[0] for r in conn.execute("SELECT section_slug FROM claim_sections WHERE claim_id = ?", (cid,)).fetchall()]
     tags = [r[0] for r in conn.execute("SELECT tag FROM claim_tags WHERE claim_id = ?", (cid,)).fetchall()]
     snap_d: dict[str, Any] = {"title": title, "body": body, "fix": fix, "symptoms": syms, "patterns": pats, "sections": secs}
@@ -1742,7 +1753,10 @@ def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *,
 
 
 def resolve_challenge(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
-    """Admin or original challenger resolves an open challenge ('upheld' retires claim, 'dismissed' restores status)."""
+    """Admin or original challenger resolves an open challenge.
+
+    'upheld' retires the claim. 'amended' keeps it: the challenge was right and the claim has been corrected since.
+    'dismissed' keeps it as it was."""
     ch_id = int(data.get("challenge_id") or 0)
     ch = conn.execute("SELECT * FROM challenges WHERE id = ?", (ch_id,)).fetchone()
     if not ch:
@@ -1752,8 +1766,12 @@ def resolve_challenge(conn: sqlite3.Connection, actor: Actor, data: dict[str, An
     if not actor.is_admin and ch["member_id"] != actor.member_id:
         raise StoreError(403, "only an admin or the original challenger can resolve this challenge.")
     outcome = str(data.get("outcome") or "").strip().lower()
-    if outcome not in ("upheld", "dismissed"):
-        raise StoreError(400, "outcome must be 'upheld' or 'dismissed'.")
+    if outcome not in ("upheld", "amended", "dismissed"):
+        raise StoreError(400, "outcome must be 'upheld', 'amended' or 'dismissed'.")
+    if outcome == "amended":
+        now = conn.execute("SELECT revision FROM claims WHERE id = ?", (ch["claim_id"],)).fetchone()
+        if now["revision"] <= ch["claim_revision"]:
+            raise StoreError(409, f"{ch['claim_id']} has not been amended since the challenge; correct it with amend_claim first.")
     resolution = _check_clean("resolution", data.get("resolution"))
     if not resolution:
         raise StoreError(400, "resolving a challenge requires a 'resolution'.")

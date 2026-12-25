@@ -2,13 +2,13 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "x86-msvc-17-fp-fast-vs-precise-x87",
-  "title": "Under /arch:IA32, /fp:fast folds (x * 2.0f) * 3.0f into a single constant multiply while /fp:precise keeps two x87 fmulp operations",
+  "title": "On x86 MSVC in x87 code, /fp:precise multiplies a float by an 8-byte constant and rounds the result through fstp/fld; /fp:fast uses the 4-byte constant and leaves the rounding out",
   "sections": ["x86/msvc-17.00", "x86/msvc", "mw/renderware"],
   "isa": "x86-msvc",
   "symptoms": ["flags", "x87-fpu-stack", "constant-load"],
   "patterns": [],
-  "fix": "Compare /fp:fast against /fp:precise when x87 float constant folding or expression reassociation differs.",
-  "notes": "Clean-room Win32 x87 floating-point model probe.",
+  "fix": "If the target has an fstp/fld pair of a float temporary before ret, or fmul qword ptr with a float constant, build with /fp:precise; if both are missing, try /fp:fast.",
+  "notes": "Clean-room Win32 x87 floating-point model probe. Both settings keep the two operations: fadd st(0), st(0) for the doubling, then one fmul by 3.0. Nothing is folded into one multiply by 6.0. MSVC 2005 SP1 and 2008 SP1 give the same listing.",
   "probe": {
     "toolchain": "x86/msvc-17.00",
     "flags": "/O2 /GS- /Oy /GR- /arch:IA32 /fp:fast",
@@ -18,9 +18,21 @@
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": true,
-      "a_contains": ["^fmulp?\\s+"],
-      "b_contains": ["^fmulp?\\s+"],
-      "summary": "/fp:fast reassociates (x * 2.0f) * 3.0f into a single multiply by 6.0f; /fp:precise preserves both separate multiplies."
+      "a_contains": [
+        "^fmul\\s+dword ptr"
+      ],
+      "a_absent": [
+        "^fstp\\b",
+        "^fmul\\s+qword ptr"
+      ],
+      "b_contains": [
+        "^fmul\\s+qword ptr",
+        "^fstp\\s+dword ptr"
+      ],
+      "b_absent": [
+        "^fmul\\s+dword ptr"
+      ],
+      "summary": "/fp:fast multiplies by the 4-byte constant and returns the value as it is; /fp:precise multiplies by the 8-byte constant and rounds the result through a float temporary."
     }
   }
 }

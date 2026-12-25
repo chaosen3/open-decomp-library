@@ -180,6 +180,12 @@ class WineLimitTests(unittest.TestCase):
         else:
             self.assertIsNone(probe._posix_rlimit_preexec(self._tc(["wibo"])))
 
+    def test_qifist_is_an_accepted_flag_of_msvc_alone(self):
+        self.assertEqual(probe.validate_probe_flags("/O2 /QIfist /G6", "x86/msvc-2003"), ["/O2", "/QIfist", "/G6"])
+        for flags, tc in (("/QIfist-", "x86/msvc-2003"), ("/QIfistx", "x86/msvc-2003"), ("/QIfist", "x86/mingw-gcc")):
+            with self.subTest(flags=flags, tc=tc), self.assertRaises(probe.ProbeError):
+                probe.validate_probe_flags(flags, tc)
+
     def test_gy_and_gw_are_accepted_flags(self):
         from odl import probe
         self.assertEqual(probe.validate_probe_flags("/O2 /Gy /Gw /Gy- /GS-", "x64/msvc-17.00", "flags"), ["/O2", "/Gy", "/Gw", "/Gy-", "/GS-"])

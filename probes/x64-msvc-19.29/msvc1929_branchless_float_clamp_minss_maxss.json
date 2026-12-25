@@ -24,8 +24,8 @@
     "maxss",
     "branchless"
   ],
-  "fix": "On MSVC 19.29+, keep a two-sided float clamp free of side effects inside the if-blocks to get branchless maxss + minss; any conditional store forces comiss + jbe branches.",
-  "body": "Unlike MSVC 17.00 (which lowered `if (v < lo) v = lo; if (v > hi) v = hi;` with `comiss` and conditional branches), MSVC 19.29 `/O2` folds a pure two-sided float clamp in round 1 of pre-lower `SsaOptimize` and lowers it in `Lower` to branchless `maxss xmm1, xmm0; minss xmm2, xmm1; movaps xmm0, xmm2; ret 0`. Recording a clamp flag to memory inside the `if` bodies disables if-conversion and emits two `comiss` + `jbe` branches with zero `minss`/`maxss`.",
+  "fix": "On MSVC 19.29, keep a two-sided float clamp free of side effects inside the if-blocks to get branchless maxss + minss; any conditional store forces comiss + jbe branches.",
+  "body": "Unlike MSVC 17.00 (which lowered `if (v < lo) v = lo; if (v > hi) v = hi;` with `comiss` and conditional branches), MSVC 19.29 `/O2` turns a pure two-sided float clamp into branchless `maxss xmm1, xmm0; minss xmm2, xmm1; movaps xmm0, xmm2; ret 0`. Recording a clamp flag to memory inside the `if` bodies disables if-conversion and emits two `comiss` + `jbe` branches with zero `minss`/`maxss`.",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",

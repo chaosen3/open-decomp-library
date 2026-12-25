@@ -20,7 +20,7 @@
     {"slug": "proj/nwn1", "kind": "project", "title": "Neverwinter Nights 1 Diamond (1.69)", "arch": "x86", "compiler": "msvc", "version": "12.00.8966", "isa_pack": "x86-msvc", "parent_slug": "x86/msvc-6.0"}
   ],
   "flag_variants": {
-    "default": "/O2 /Ob2 /Oi /Ot /GS- /MD /GX /GR",
+    "default": "/O2 /Ob2 /Oi /Ot /MD /GX /GR",
     "accepted": [
       "/O2 /Ob2 /Oi /Ot /MD /GX /GR",
       "/O2 /Ob2 /Oi /Ot /Oy- /MD /GX /GR",

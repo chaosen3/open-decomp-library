@@ -2,7 +2,7 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "msvc1916_struct_dword_store_order",
-  "title": "On MSVC 19.16 x64 /O2, non-volatile 32-bit struct field assignments preserve exact source mov dword ptr store order across offsets",
+  "title": "On MSVC 19.16 x64 /O2, storing values already in registers into 32-bit struct fields keeps the source order of the stores",
   "isa": "x64-msvc",
   "sections": [
     "x64/msvc-19.16",
@@ -20,7 +20,7 @@
     "struct"
   ],
   "fix": "When identical mov dword ptr [rcx+off], reg field stores appear in a different order under MSVC 19.16 /O2, reorder the source field assignments to match the target offset sequence.",
-  "body": "Under `/O2`, MSVC 19.16 emits consecutive 32-bit struct field writes (`p->z`, `p->x`, `p->y`) in exact source statement order (`[rcx+8]`, `[rcx]`, `[rcx+4]`) rather than canonicalizing by ascending field offset. Reordering the assignments to `p->x`, `p->y`, `p->z` emits the identical three `mov dword ptr` instructions in ascending offset order.",
+  "body": "Under `/O2`, MSVC 19.16 emits consecutive 32-bit struct field writes of values that are already in registers (`p->z`, `p->x`, `p->y`) in exact source statement order (`[rcx+8]`, `[rcx]`, `[rcx+4]`) rather than canonicalizing by ascending field offset. Reordering the assignments to `p->x`, `p->y`, `p->z` emits the identical three `mov dword ptr` instructions in ascending offset order. Other values can break the order: `z = 0; x = 0; y = 0` becomes one 8-byte store to y and z and then the store to x, and a value that is computed first can be stored last.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

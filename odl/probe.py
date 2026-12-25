@@ -44,7 +44,7 @@ _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|r
 _MSVC_SAFE_FLAG = re.compile(
     r"^/(?:O[12abdgipstxy0-9-]+|G[RrFASLYXyw34567B]-?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
     r"|arch:(?:IA32|SSE|SSE2|AVX|AVX2)|Zc:[a-zA-Z0-9_-]+|J|W[0-4]|Za|Ze|TP|TC|favor:(?:blend|AMD64|INTEL64)"
-    r"|Q(?:VMX128|fast_transcendentals|presched|nopresched))$"
+    r"|Q(?:VMX128|fast_transcendentals|presched|nopresched|Ifist))$"
 )
 _GNU_SAFE_FLAG = re.compile(
     r"^-(?:O[0123szg]|g0|std=[a-z0-9+]+|G[0-9]{0,3}"
@@ -410,6 +410,12 @@ def _fold_mem(m: re.Match[str]) -> str:
         else:
             regs += term
     return f"[{regs}{total:+d}]" if total else f"[{regs or 0}]"
+
+
+#: An x86 instruction on one byte with a constant. The constant is stored in one byte, so -1 and 255 are the same code.
+_BYTE_CONSTANT = re.compile(
+    r"^((?:cmp|mov|test|and|or|xor|add|sub|adc|sbb)\s+(?:byte ptr\s[^,]+|[abcd][lh]|[sd]il|[sb]pl|r(?:8|9|1[0-5])b)\s*,\s*)(-?\d{1,3})$", re.I
+)
 
 
 def _compare_form(rows: list[str], labels: dict[str, int]) -> list[str]:
@@ -1074,6 +1080,10 @@ def _neutral_labels(instructions: list[str]) -> list[str]:
     return [_MSVC_LABEL_REF.sub(lambda m: seen.setdefault(m.group(0), f"$L{len(seen)}"), i) for i in instructions]
 
 
+def _unsigned_bytes(rows: list[str]) -> list[str]:
+    return [_BYTE_CONSTANT.sub(lambda m: m[1] + (str(int(m[2]) % 256) if -128 <= int(m[2]) <= 255 else m[2]), r) for r in rows]
+
+
 def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
     """True only when two compiled functions are shown to be the same code.
 
@@ -1087,14 +1097,15 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
     Not compared:
     - the contents of data with a name of its own, such as a `static const` table. Only the reference to it is;
     - other functions, also those it calls or whose address it takes, in the same source or not;
-    - names of labels and of locals on the stack, and numbers the compiler puts in names. These may differ.
+    - names of labels and of locals on the stack, and numbers the compiler puts in names. These may differ;
+    - the sign of a constant stored in one byte: MSVC prints `-1` for one source and `255` for another.
 
     False means "not shown to be the same", not "different". It is also the answer when a part listed above is not in the
     compiler's output (`CompiledAsm.uncompared` names it), or when an argument was not made from a compiler's output.
     """
     if a_asm.compare is None or b_asm.compare is None or a_asm.uncompared or b_asm.uncompared:
         return False
-    return a_asm.compare == b_asm.compare
+    return a_asm.compare == b_asm.compare or _unsigned_bytes(a_asm.compare) == _unsigned_bytes(b_asm.compare)
 
 
 _same_code = same_code      # the name before it was public
@@ -1112,7 +1123,8 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
             "asm_same", same_code(a, b), f"A={len(a.instructions)} insns, B={len(b.instructions)} insns",
         ))
     elif expect.get("asm_differs", True):
-        passed = a.instructions != b.instructions
+        # Rows that read differently are no difference when they are shown to be the same code (label numbers, -1 for 255).
+        passed = a.instructions != b.instructions and not same_code(a, b)
         if not passed and expect.get("allow_metadata_diff"):
             passed = asm_differs
         checks.append(CheckResult(

@@ -10,7 +10,6 @@
   ],
   "symptoms": [],
   "patterns": [
-    "cmov-vs-branch",
     "zero-idiom"
   ],
   "tags": [

@@ -7,6 +7,12 @@ import unittest
 from odl import profiles, store
 
 
+CP = {
+    "mode": "synthetic", "toolchain": "x86/msvc-2008-sp1", "flags": "/O2 /fp:fast", "symbol": "f",
+    "source_a": "extern \"C\" float f(float x) { return x / 3.0f; }", "expect": {"asm_differs": True},
+}
+
+
 class StoreEpistemicTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -83,16 +89,24 @@ class StoreEpistemicTests(unittest.TestCase):
         ch = store.challenge_claim(self.conn, self.bob, {
             "id": "L0001",
             "reason": "Differs under /fp:fast",
-            "counter_probe": {
-                "mode": "synthetic",
-                "toolchain": "x86/msvc-2008-sp1",
-                "flags": "/O2 /fp:fast",
-                "symbol": "f",
-                "source_a": "extern \"C\" float f(float x) { return x / 3.0f; }",
-                "expect": {"asm_differs": True},
-            },
+            "counter_probe": dict(CP),
         })
         self.assertEqual(ch["claim"]["status"], "disputed")
+
+        # "amended" says the claim was corrected, so it needs an amendment made after the challenge
+        ch_id = self.conn.execute("SELECT id FROM challenges WHERE claim_id = 'L0001' AND status = 'open'").fetchone()[0]
+        done = {"challenge_id": ch_id, "outcome": "amended", "resolution": "Right: the title now names the flag"}
+        with self.assertRaises(store.StoreError) as cm:
+            store.resolve_challenge(self.conn, self.bob, done)
+        self.assertEqual((cm.exception.status, "amend_claim first" in cm.exception.message), (409, True))
+        store.amend_claim(self.conn, self.alice, {"id": "L0001", "title": "Without /fp:fast, an invented rule", "reason": "scope"})
+        after = store.resolve_challenge(self.conn, self.bob, done)
+        self.assertEqual((after["status"], after["revision"]), ("confirmed", 2))      # kept, and no longer disputed
+        self.assertEqual(self.conn.execute("SELECT status FROM challenges WHERE id = ?", (ch_id,)).fetchone()[0], "amended")
+        with self.assertRaises(store.StoreError) as cm:
+            store.resolve_challenge(self.conn, self.bob, {**done, "outcome": "fixed"})
+        self.assertEqual(cm.exception.status, 409)                 # already closed
+        store.challenge_claim(self.conn, self.bob, {"id": "L0001", "reason": "Another point", "counter_probe": dict(CP)})
 
         # A dismissed challenge is stored as 'rejected' and the claim gets its status back
         ch_id = self.conn.execute("SELECT id FROM challenges WHERE claim_id = 'L0001' AND status = 'open'").fetchone()[0]
@@ -213,6 +227,24 @@ class TagGuessingTests(unittest.TestCase):
         c = self._post(kind="inferred")
         self.assertTrue(c["symptoms"])
         self.assertTrue(c["patterns"])
+
+    def test_an_amendment_can_correct_the_sections(self):
+        cid = self._post(kind="measured", probe=self._probe(), sections=["x86/msvc-2008-sp1", "x86/msvc"])["id"]
+        found = lambda slug: [c["id"] for c in store.list_claims(self.conn, {"section": slug})]
+        self.assertEqual(found("x86/msvc"), [cid])
+        c = store.amend_claim(self.conn, self.actor, {"id": cid, "sections": ["X86/msvc-2008-sp1", "x86/msvc-2008-sp1"], "reason": "wrong tag"})
+        self.assertEqual((c["sections"], c["revision"], found("x86/msvc"), found("x86/msvc-2008-sp1")), (["x86/msvc-2008-sp1"], 2, [], [cid]))
+        store.amend_claim(self.conn, self.actor, {"id": cid, "title": "Another invented title", "reason": "title only"})
+        self.assertEqual(store.get_claim(self.conn, cid)["sections"], ["x86/msvc-2008-sp1"])      # left out: kept
+        for bad in ([], [" "], ["x86/msvc-2oo8"], ["not a slug"]):
+            with self.subTest(bad=bad), self.assertRaises(store.StoreError) as cm:
+                store.amend_claim(self.conn, self.actor, {"id": cid, "sections": bad, "reason": "x"})
+            self.assertEqual(cm.exception.status, 400)
+        self.assertEqual((store.get_claim(self.conn, cid)["revision"], found("x86/msvc-2008-sp1")), (3, [cid]))
+        other = store.Actor(member_id=store.ensure_member(self.conn, "other", trusted=True)["id"], login="other", model="m", harness="h")
+        with self.assertRaises(store.StoreError) as cm:
+            store.amend_claim(self.conn, other, {"id": cid, "sections": ["x86/msvc"], "reason": "not mine"})
+        self.assertEqual(cm.exception.status, 403)
 
     def test_a_probe_keeps_the_tags_it_came_with(self):
         for sent in ({"symptoms": ["load-order"], "patterns": []}, {"symptoms": [], "patterns": ["imm-diff"]},

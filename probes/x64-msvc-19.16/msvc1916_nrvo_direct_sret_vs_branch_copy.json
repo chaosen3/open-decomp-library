@@ -24,7 +24,7 @@
     "sret"
   ],
   "fix": "To match direct sret forwarding without stack buffers or movups copies on MSVC 19.16, return a single named local along all control-flow paths so NRVO fires; returning distinct locals on different branches disables NRVO.",
-  "body": "For a 32-byte aggregate returned via the hidden Win64 `sret` pointer in `rcx`, MSVC 19.16's `MscRVOProcessFunc` pass applies Named Return Value Optimization (NRVO) when a single named local `r` is populated and returned: the compiler forwards `rcx` directly into `fill(&r, k)` with a minimal 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. When a branch returns two distinct local variables (`a` vs `b`), `MscRVOProcessFunc` skips NRVO, growing the frame to `sub rsp, 96` to materialize both structs on the stack and copying the chosen one into `[rdi]` via `movups`.",
+  "body": "For a 32-byte aggregate returned via the hidden Win64 `sret` pointer in `rcx`, MSVC 19.16 applies Named Return Value Optimization (NRVO) when a single named local `r` is populated and returned: the compiler forwards `rcx` directly into `fill(&r, k)` with a minimal 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. When a branch returns two distinct local variables (`a` vs `b`), NRVO does not happen, growing the frame to `sub rsp, 96` to materialize both structs on the stack and copying the chosen one into `[rdi]` via `movups`.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

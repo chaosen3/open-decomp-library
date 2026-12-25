@@ -366,6 +366,16 @@ class NoEffectTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, words):
                 prove.build_probe_document(pg_req=req, compile_res={**res, **extra}, mode="remote")
 
+    def test_rows_that_only_read_differently_are_no_difference(self):
+        req = prove.pgm.validate_playground_request({"toolchain": self.TC, "symbol": "probe_fn", "flags": "/O2",
+                                                     "source_a": self.A, "source_b": self.CAST})
+        res = {"ok": True, "asm_differs": True, "a_instructions": ["cmp byte ptr _x$[esp-4], -1"], "b_instructions": ["cmp byte ptr _x$[esp-4], 255"]}
+        with self.assertRaisesRegex(ValueError, "compile to the same code.*--no-effect"):
+            prove.build_probe_document(pg_req=req, compile_res={**res, "asm_same": True}, mode="remote")
+        for older in ({}, {"asm_same": False}):      # a worker that does not say so, or found a difference
+            doc, _meta = prove.build_probe_document(pg_req=req, compile_res={**res, **older}, mode="remote")
+            self.assertTrue(doc["probe"]["expect"]["asm_differs"])
+
     def test_name_of_a_lambda_is_not_called_a_different_instruction(self):
         a, b = ([f"call ??r<lambda_{h}>@@qebahh@z", "ret 0"] for h in ("67ab", "d80f"))
         with self.assertRaisesRegex(ValueError, "a name the compiler makes up"):

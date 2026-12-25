@@ -195,6 +195,23 @@ class NullResultProbeTests(unittest.TestCase):
     def _asm(self, *ins):
         return probe.extract_msvc_proc("\n".join(["f PROC", *("\t" + i for i in ins), "$LN6@f:", "$LN90@f:", "f ENDP"]), "f")
 
+    def test_a_byte_constant_with_another_sign_is_the_same_code(self):
+        def asm(row):
+            return probe.extract_msvc_proc(f"f PROC\n\t{row}\n\tsete\tal\n\tret\t0\nf ENDP\n", "f")
+
+        def verdicts(a, b):
+            a, b = asm(a), asm(b)
+            return (probe.same_code(a, b), probe._eval_expect({"asm_differs": True}, a, b)[1][0].passed, probe._eval_expect({"asm_same": True}, a, b)[1][0].passed)
+
+        for a, b in (("cmp\tBYTE PTR _x$[esp-4], -1", "cmp\tBYTE PTR _x$[esp-4], 255"), ("and\tcl, -2", "and\tcl, 254"), ("mov\tr8b, -128", "mov\tr8b, 128")):
+            with self.subTest(a=a):
+                self.assertNotEqual(asm(a).instructions, asm(b).instructions)      # printed as the compiler printed it
+                self.assertEqual(verdicts(a, b), (True, False, True))
+        for a, b in (("cmp\tBYTE PTR _x$[esp-4], -1", "cmp\tBYTE PTR _x$[esp-4], 254"), ("cmp\tDWORD PTR _x$[esp-4], -1", "cmp\tDWORD PTR _x$[esp-4], 255"),
+                     ("and\tecx, -2", "and\tecx, 254"), ("cmp\tBYTE PTR _x$[esp-4], -1", "cmp\tWORD PTR _x$[esp-4], 255")):
+            with self.subTest(a=a, b=b):
+                self.assertEqual(verdicts(a, b), (False, True, False))
+
     def test_asm_same_fails_on_any_real_difference_but_ignores_label_numbers(self):
         exp = {"asm_differs": False, "asm_same": True}
         a = self._asm("jle short $LN6@f", "add eax, ecx")

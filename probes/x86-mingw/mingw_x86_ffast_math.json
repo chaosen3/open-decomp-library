@@ -3,7 +3,7 @@
   "mode": "synthetic",
   "id": "mingw-x86-ffast-math-div-to-mul",
   "title": "On MinGW Win32 x86 GCC, -ffast-math turns x / 3.0f into a reciprocal multiply while default math emits division",
-  "sections": ["x86/mingw-gcc", "x86/msvc"],
+  "sections": ["x86/mingw-gcc"],
   "isa": "x86-msvc",
   "symptoms": ["flags", "x87-fpu-stack"],
   "patterns": [],

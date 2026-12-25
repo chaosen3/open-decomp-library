@@ -2,7 +2,7 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "msvc1916_no_speculative_devirt_base_ptr",
-  "title": "On MSVC 19.16 x64 /O2, virtual calls in a loop through a base pointer to a local object stay indirect unless devirtualized via final",
+  "title": "On MSVC 19.16 x64 /O2, virtual calls in a loop through a base pointer to a local object stay indirect; through a pointer to a final class they are inlined",
   "isa": "x64-msvc",
   "sections": [
     "x64/msvc-19.16",
@@ -23,8 +23,8 @@
     "vtable",
     "devirtualization"
   ],
-  "fix": "MSVC 19.16 does not emit guarded speculative devirtualization for base-pointer virtual calls in loops (that starts in 19.29); use a concrete final type only if the target inlined the virtual call.",
-  "body": "When two stack-allocated derived objects are dispatched in a loop through base-class pointers (`Node* p0 = &a; p0->update(...)`), MSVC 19.16 (VS 2017) emits plain indirect vtable calls (`call qword ptr [rax+8]`) with no speculative target comparison—marking the boundary before MSVC 19.29's guarded speculative devirtualization. Dispatching through concrete `final` derived pointers lets 19.16 devirtualize and inline the loop body completely.",
+  "fix": "MSVC 19.16 does not emit guarded speculative devirtualization for base-pointer virtual calls in loops (that starts in 19.29); call through a pointer to a final class only if the target inlined the virtual call.",
+  "body": "When two stack-allocated derived objects are dispatched in a loop through base-class pointers (`Node* p0 = &a; p0->update(...)`), MSVC 19.16 (VS 2017) emits plain indirect vtable calls (`call qword ptr [rax+8]`) with no speculative target comparison—marking the boundary before MSVC 19.29's guarded speculative devirtualization. Dispatching through pointers to `final` classes lets 19.16 devirtualize and inline the loop body completely. It takes both: `final` alone, or a pointer to the derived class without `final`, keeps the two indirect calls.",
   "probe": {
     "toolchain": "x64/msvc-19.16",
     "symbol": "probe_fn",

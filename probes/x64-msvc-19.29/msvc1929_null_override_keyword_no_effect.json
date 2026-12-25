@@ -29,8 +29,8 @@
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",
     "flags": "/O2 /GS- /GR-",
-    "source_a": "struct Base {\n    virtual int eval(int x) = 0;\n};\nstruct Impl : Base {\n    int k;\n    int eval(int x) override { return x * k + 3; }\n};\nextern \"C\" int probe_fn(Base* p, int x) {\n    return p->eval(x);\n}\n",
-    "source_b": "struct Base {\n    virtual int eval(int x) = 0;\n};\nstruct Impl : Base {\n    int k;\n    int eval(int x) { return x * k + 3; }\n};\nextern \"C\" int probe_fn(Base* p, int x) {\n    return p->eval(x);\n}\n",
+    "source_a": "struct Base {\n    virtual int eval(int x) = 0;\n};\nstruct Impl : Base {\n    int k;\n    int eval(int x) override { return x * k + 3; }\n};\nextern \"C\" int probe_fn(Impl* p, int x) {\n    return p->eval(x);\n}\n",
+    "source_b": "struct Base {\n    virtual int eval(int x) = 0;\n};\nstruct Impl : Base {\n    int k;\n    int eval(int x) { return x * k + 3; }\n};\nextern \"C\" int probe_fn(Impl* p, int x) {\n    return p->eval(x);\n}\n",
     "oracle": "asm-contrast",
     "expect": {
       "asm_differs": false,

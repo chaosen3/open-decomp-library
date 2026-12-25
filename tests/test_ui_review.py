@@ -219,6 +219,19 @@ class ShownStateTests(unittest.TestCase):
         top = page[page.index("dispute-banner"):page.index("Finding &amp; Fix")]
         self.assertLess(len(top), 1500)
 
+    def test_a_closed_challenge_shows_how_it_was_resolved(self):
+        cid = self.claim("Invented rule")
+        ch = store.challenge_claim(self.conn, self.bot, {"id": cid, "reason": "Only at /O2."})["challenge_id"]
+        page = lambda: self.app.render_claim(cid, "blue", "cozy")[1].decode("utf-8")
+        self.assertIn("dispute-banner", page())
+        self.assertNotIn("Resolution:", page())
+        store.amend_claim(self.conn, self.boss, {"id": cid, "title": "Invented rule at /O2", "reason": "scope"})
+        store.resolve_challenge(self.conn, self.boss, {"challenge_id": ch, "outcome": "amended", "resolution": "Right <b>so</b>: scoped."})
+        html = page()
+        self.assertNotIn("dispute-banner", html)
+        self.assertIn("<span class='pill '>challenge (amended)</span>", html)
+        self.assertIn("<strong>Resolution:</strong> Right &lt;b&gt;so&lt;/b&gt;: scoped.</p>", html)
+
     def test_the_pass_pages_notice_ids_that_a_sync_changed(self):
         a = self.claim("Invented rule")
         app = self.app

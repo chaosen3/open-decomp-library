@@ -926,8 +926,6 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     cmov_o = [r.split(" ", 1)[0] for r in orig if r.startswith("cmov")]
     cmov_n = [r.split(" ", 1)[0] for r in new if r.startswith("cmov")]
     cmov_w = abs(len(cmov_o) - len(cmov_n))
-    if cmov_w == 0 and cmov_o and cmov_o != cmov_n:
-        cmov_w = len(cmov_o)
     fm_o, fm_n = cnt(orig, _FMINMAX_X.match), cnt(new, _FMINMAX_X.match)
     fc_o, fc_n = cnt(orig, _FCOMI_X.match), cnt(new, _FCOMI_X.match)
     jc_o, jc_n = cnt(orig, pack.asm.branch_cond.match), cnt(new, pack.asm.branch_cond.match)
