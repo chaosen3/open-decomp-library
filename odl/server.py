@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import copy
 import hashlib
 import hmac
 import http.cookies
@@ -230,6 +231,34 @@ PASS_CACHE_SECONDS = 300
 #: ...and for this long without looking, so a burst of new checks costs one rebuild, not one per request.
 PASS_CACHE_MIN_SECONDS = 15
 
+#: Function pages: there is one for every address, so a crawler never runs out of them. At most this many are built at
+#: once, this many more may wait, and for this long; the others are asked to come back later.
+FN_PAGES_AT_ONCE = 2
+FN_PAGES_WAITING = 8
+FN_PAGE_WAIT_SECONDS = 5.0
+#: The same for all other pages together. More at once does not make them faster: they share one processor.
+PAGES_AT_ONCE = 4
+PAGES_WAITING = 28
+PAGE_WAIT_SECONDS = 8.0
+#: Not counted as pages: cheap answers, clients that wait for a compiler, and signing in, which waits for GitHub.
+UNGATED = (
+    "/healthz", "/robots.txt", "/favicon.ico", "/apple-touch-icon.png", "/static/", "/login", "/auth/",
+    "/api/v1/workers", "/api/v1/claim_status/", "/api/v1/playground_",
+)
+#: The rules a brief ranks for a compiler are kept for at most this long, and only while nothing they come from changed.
+RANK_CACHE_SECONDS = 60
+RANK_CACHE_ENTRIES = 64
+#: Requests answered at the same time, all kinds together. One more gets a short 503 instead of a thread.
+MAX_REQUESTS_AT_ONCE = 96
+#: A client that sends or reads nothing for this long is dropped.
+SOCKET_TIMEOUT_SECONDS = 60
+BUSY_REPLY = (
+    b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nRetry-After: 10\r\n"
+    b"Cache-Control: no-store\r\nConnection: close\r\n\r\nThe library is busy. Please try again in a moment.\n"
+)
+#: Asked of crawlers that honour it.
+ROBOTS_TXT = b"User-agent: *\nDisallow: /fn/\nCrawl-delay: 5\n"
+
 
 #: An address that asks for a file gets a plain 404. (Section names such as x64/msvc-17.00 hold a dot too.)
 _FILE_NAME_RE = re.compile(r"\.(?:css|js|mjs|map|json|xml|txt|png|jpe?g|gif|svg|ico|webp|woff2?|php|aspx?|env|git|zip|gz|sql|sqlite3?|ya?ml|ini|bak)$", re.I)
@@ -311,6 +340,27 @@ class RateLimiter:
                 return 0
             self._prune(q, now, window)
             return len(q)
+
+
+class Gate:
+    """Lets `at_once` callers in, keeps `waiting` more for up to `seconds`, and turns the rest away at once."""
+
+    def __init__(self, at_once: int, waiting: int, seconds: float):
+        self.seconds = seconds
+        self._slots = threading.BoundedSemaphore(at_once)
+        self._places = threading.BoundedSemaphore(at_once + waiting)
+
+    def enter(self) -> bool:
+        if not self._places.acquire(blocking=False):
+            return False
+        if self._slots.acquire(timeout=self.seconds):
+            return True
+        self._places.release()
+        return False
+
+    def leave(self) -> None:
+        self._slots.release()
+        self._places.release()
 
 
 # What XML 1.0 does not allow, even escaped
@@ -402,6 +452,10 @@ class LibraryApp:
         self._static_versions: dict[str, str] = {}
         self._pass_lock = threading.Lock()
         self._pass_cache: dict[str, tuple[tuple, float, dict[str, Any]]] = {}
+        self._rank_lock = threading.Lock()
+        self._rank_cache: dict[tuple, tuple[tuple, float, dict[str, Any]]] = {}
+        self.fn_gate = Gate(FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
+        self.page_gate = Gate(PAGES_AT_ONCE, PAGES_WAITING, PAGE_WAIT_SECONDS)
         for name in ("style.css", "odl.js", "search.js", "playground.js", "highlight.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png"):
             fp = STATIC_DIR / name
             if fp.is_file():
@@ -661,7 +715,7 @@ class LibraryApp:
         if tool == "search_terms":
             return {"terms": store.search_terms(conn)}
         if tool == "brief":
-            return briefm.brief_one(conn, self.facts_path or None, self.profile, str(data.get("target") or data.get("address") or ""), project=str(data.get("project") or ""))
+            return briefm.brief_one(conn, self.facts_path or None, self.profile, str(data.get("target") or data.get("address") or ""), project=str(data.get("project") or ""), rank=self.ranked_for_brief)
         if tool == "brief_many":
             return briefm.brief_many(conn, self.facts_path or None, self.profile, data.get("targets") or data.get("addresses") or [], project=str(data.get("project") or ""))
         if tool == "facts_function":
@@ -1252,6 +1306,26 @@ class LibraryApp:
             val = build(_claims_for_passes(conn))
             self._pass_cache[key] = (stamp, time.monotonic(), val)
             return val
+
+    def ranked_for_brief(self, conn, ask: dict[str, Any]) -> dict[str, Any]:
+        """`store.find_fix_report` for a brief. Its question names only a compiler, so many functions share the answer.
+
+        The answer is kept while `store.rank_stamp` stays the same, for at most RANK_CACHE_SECONDS. The result is
+        the caller's own copy.
+        """
+        key = tuple(sorted((k, str(v)) for k, v in ask.items()))
+        stamp = store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old
+        now = time.monotonic()
+        with self._rank_lock:
+            hit = self._rank_cache.get(key)
+        if hit is None or hit[0] != stamp or now - hit[1] >= RANK_CACHE_SECONDS:
+            hit = (stamp, now, store.find_fix_report(conn, ask))
+            with self._rank_lock:
+                self._rank_cache.pop(key, None)
+                while len(self._rank_cache) >= RANK_CACHE_ENTRIES:
+                    self._rank_cache.pop(next(iter(self._rank_cache)))
+                self._rank_cache[key] = hit
+        return copy.deepcopy(hit[2])
 
     def c2_pass_index(self, conn) -> dict[str, Any]:
         """The c2.dll pass index over every claim (not only the newest 500). The dict is the caller's."""
@@ -3105,7 +3179,7 @@ class LibraryApp:
     ) -> tuple[int, bytes]:
         conn = self._conn()
         try:
-            b = briefm.brief_one(conn, self.facts_path or None, self.profile, target, project=project)
+            b = briefm.brief_one(conn, self.facts_path or None, self.profile, target, project=project, rank=self.ranked_for_brief)
         except store.StoreError as e:
             return e.status, self._page("Invalid target", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "catalog", theme, density, user=user, notice=notice)
         finally:
@@ -3982,6 +4056,9 @@ def make_handler(app: LibraryApp):
         server_version = "odl"
         sys_version = ""
 
+        timeout = SOCKET_TIMEOUT_SECONDS
+        _gate: Gate | None = None
+
         def version_string(self):
             return "odl"
 
@@ -3992,6 +4069,7 @@ def make_handler(app: LibraryApp):
             return app.client_ip(self.headers, self.client_address[0] if self.client_address else "127.0.0.1")
 
         def _send(self, status: int, body: bytes, ctype: str, extra_headers: list[tuple[str, str]] | None = None):
+            self._leave_gate()      # the page is built; a slow reader must not keep others out
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -4058,11 +4136,29 @@ def make_handler(app: LibraryApp):
                 return self._send(414, b"URI too long", "text/plain; charset=utf-8")
             u = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(u.path) or "/"
+            if path.startswith(UNGATED):
+                return self._get(u, path)
+            gate = app.fn_gate if path.startswith("/fn/") else app.page_gate
+            if not gate.enter():
+                return self._send(
+                    503, b"The library is busy. Please try again in a minute.\n", "text/plain; charset=utf-8", [("Retry-After", "60")])
+            self._gate = gate
+            try:
+                self._get(u, path)
+            finally:
+                self._leave_gate()
+
+        def _leave_gate(self) -> None:
+            gate, self._gate = self._gate, None
+            if gate is not None:
+                gate.leave()
+
+        def _get(self, u: urllib.parse.SplitResult, path: str):
             query = urllib.parse.parse_qs(u.query)
             theme, density = _read_prefs(self.headers)
 
             if path == "/robots.txt":
-                return self._send(200, b"User-agent: *\nAllow: /\n", "text/plain; charset=utf-8", [("Cache-Control", "public, max-age=86400")])
+                return self._send(200, ROBOTS_TXT, "text/plain; charset=utf-8", [("Cache-Control", "public, max-age=86400")])
 
             if path in ("/favicon.ico", "/apple-touch-icon.png"):
                 st_res = app.get_static(path[1:])
@@ -4936,7 +5032,39 @@ def make_handler(app: LibraryApp):
 
 
 class ODLServer(http.server.ThreadingHTTPServer):
+    """One thread for each request, up to MAX_REQUESTS_AT_ONCE.
+
+    Without a limit a flood starts threads until every file the process may open is taken, and then nothing is
+    answered any more, not even after the flood has ended.
+    """
+
     daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+        self._places = threading.BoundedSemaphore(MAX_REQUESTS_AT_ONCE)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._places.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(BUSY_REPLY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:       # no thread was started, so none gives the place back
+            self._places.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._places.release()
 
 
 def create_server(app: LibraryApp, host: str = "127.0.0.1", port: int = 8080) -> http.server.ThreadingHTTPServer:

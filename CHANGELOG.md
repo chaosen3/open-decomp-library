@@ -2,6 +2,17 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.21] — 2026-12-26
+
+**For anyone who runs a server that others can reach.** On 26 December the public site stopped answering for about half an hour and did not recover by itself. A server could be stopped by asking for many pages at once: each request got its own thread and its own open database, without a limit, until the process could not open any more files. Clients and compiler workers need no update.
+
+### Server
+- **At most 2 function pages (`/fn/...`) and 4 other pages are built at the same time.** A few more wait for some seconds; the rest get a 503 with `Retry-After`. Health checks, sign-in and the calls that wait for a compiler are not held up by this.
+- At most 96 requests are answered at once, all kinds together. One more gets a short 503 instead of a thread.
+- A client that sends or reads nothing for 60 seconds is dropped. More connections may wait to be accepted (128 instead of 5).
+- **Function pages and `brief` take about half the time.** The rules they list depend on the compiler only, so the list is kept for up to a minute, and only while no rule, check, tag or record has changed.
+- `robots.txt` asks crawlers to stay off function pages, of which there is one for every address, and to wait 5 seconds between pages.
+
 ## [0.5.20] — 2026-12-25
 
 **This version closes a hole in the check of probe sources; please upgrade** (see Security). Visual C++ 6.0 joins as a compiler, in three editions. A flag that a compiler ignores no longer counts as tested. **Upgrade the server, the relay and the checker workers together:** an older server or relay shows "not measured" as a failed check, and an older worker does not notice ignored flags.

@@ -2501,6 +2501,30 @@ def _asked_toolchain(data: dict[str, Any]) -> str:
     return sec if sec and not tc and matchm.parse_toolchain(sec) else tc
 
 
+def rank_stamp(conn: sqlite3.Connection) -> tuple[Any, ...]:
+    """Changes with everything `find_fix_report` reads (a test holds its tables against RANK_TABLES).
+
+    Most writes add an event, but not all do, so the tables are looked at as well."""
+    return tuple(conn.execute(
+        "SELECT (SELECT COALESCE(MAX(id), 0) FROM events), (SELECT COALESCE(MAX(id), 0) FROM audit), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(updated_at), '') || ' ' || SUM(revision) || ' ' || SUM(LENGTH(status)) FROM claims), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(created_at), '') FROM claim_labels), "
+        "(SELECT COUNT(*) FROM claim_sections), (SELECT COUNT(*) FROM claim_tags), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(created_at), '') FROM claim_duplicates), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(id), 0) FROM confirmations), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(id), 0) FROM cross_checks), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(updated_at), '') || ' ' || COUNT(withdrawn_at) FROM applied_records), "
+        "(SELECT COALESCE(GROUP_CONCAT(login || trusted || is_admin || blocked), '') FROM members)"
+    ).fetchone())
+
+
+#: What `rank_stamp` watches.
+RANK_TABLES = frozenset({
+    "applied_records", "claim_duplicates", "claim_labels", "claim_sections", "claim_tags", "claims", "confirmations",
+    "cross_checks", "members",
+})
+
+
 def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
     """`_rank_claims`, plus rules of other compilers that were cross-checked on the asked one, in `cross_checked`."""
     tables = _ClaimTables(conn)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import pathlib
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from . import facts as factsm, matching as matchm, profiles as profm, store
 
@@ -65,7 +65,9 @@ def brief_one(
     *,
     project: str = "",
     cross_checked: bool = True,
+    rank: Callable[[sqlite3.Connection, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """`rank` stands in for `store.find_fix_report`, for a caller that keeps its answers."""
     tref = store.norm_target(target)
     identity: dict[str, Any] = {"note": "no symbol facts loaded"}
     build: dict[str, Any] = {}
@@ -187,7 +189,7 @@ def brief_one(
         "isa": eff_isa,
         "limit": MAX_CLAIMS,
     }
-    ranked = store.find_fix_report(conn, ask) if cross_checked else {"results": store.find_fix(conn, ask)}
+    ranked = (rank or store.find_fix_report)(conn, ask) if cross_checked else {"results": store.find_fix(conn, ask)}
 
     def compact(c: dict[str, Any]) -> dict[str, Any]:
         return {
