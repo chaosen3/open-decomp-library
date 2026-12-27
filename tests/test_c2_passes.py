@@ -29,7 +29,10 @@ def every_pass(claim: dict) -> dict[str, dict]:
 
 class FunctionsPerCompilerTests(unittest.TestCase):
     def names(self, hit: dict) -> list[str]:
-        return [s["name"] for s in hit["anchor_symbols"]]
+        return [s["name"] for s in hit["anchor_symbols"] if not s["relation"]]
+
+    def others(self, hit: dict) -> list[str]:
+        return [f'{s["name"]}: {s["relation"]}' for s in hit["anchor_symbols"] if s["relation"]]
 
     def test_table_agrees_with_the_listed_functions(self):
         listed = {nm: f"{va} {unit}" for p in c2_passes.C2_PASSES for va, nm, unit in p.anchor_symbols}
@@ -41,10 +44,37 @@ class FunctionsPerCompilerTests(unittest.TestCase):
             self.assertRegex(row["version"], r"^\d+\.\d\d\.\d+(\.\d+)?$")
             self.assertLessEqual(set(row["functions"]), set(listed), tc)
             self.assertLessEqual(set(row["units"].split()), units, tc)
-            for where in row["functions"].values():
+            for where in [*row["functions"].values(), *row["stand_ins"].values()]:
                 self.assertRegex(where, r"^0x[0-9a-f]{8,9} [\w-]+\.obj$")
         for tc in ("x86/msvc-6.0", "x86/msvc-2003"):
             self.assertNotIn(tc, c2_functions.TABLE)
+
+    def test_a_stand_in_is_named_only_where_the_listed_function_is_missing(self):
+        listed = {nm for p in c2_passes.C2_PASSES for _va, nm, _unit in p.anchor_symbols}
+        self.assertLessEqual(set(c2_functions.STAND_INS), listed)
+        used = {tc: {} for tc in c2_functions.TABLE}
+        for name, found in c2_functions.STAND_INS.items():
+            for s in found:
+                self.assertNotIn(s.name, listed)
+                self.assertIn(name, s.relation.format(name))
+                for tc in s.toolchains:
+                    self.assertNotIn(name, c2_functions.TABLE[tc]["functions"], tc)
+                    used[tc][s.name] = s.unit
+        self.assertEqual(used, {tc: {nm: w.split()[1] for nm, w in row["stand_ins"].items()} for tc, row in c2_functions.TABLE.items()})
+        self.assertEqual({tc for tc, row in c2_functions.TABLE.items() if row["stand_ins"]}, {tc for tc in c2_functions.TABLE if tc.startswith("x86/")})
+
+        old, old_x86 = every_pass(claim_about("x86/msvc-2008-sp1")), every_pass(claim_about("x86/msvc-17.00"))
+        self.assertEqual(self.others(old["regalloc-ncolor"]), [
+            "Color: does the job of NColor, another algorithm", "CmdPostspill: does the job of NColPostspill, for constants only",
+            "SpillReg: does the job of NColSpillAllocatedReg, for constants only"])
+        self.assertEqual(old["regalloc-ncolor"]["units"], ["color.obj", "interf.obj", "globregs.obj", "colormd.obj"])
+        self.assertEqual(self.others(old["question-cmov"]), [
+            "LoTryCMOVBlock: does the job of QuesTryCMovPattern, only with /arch:SSE or higher",
+            "FindSetccPattern: QuesTrySetCCPattern under another name", "FindSbbPattern: QuesTrySBBPattern under another name"])
+        self.assertEqual(self.others(old_x86["switch-lowering"]), ["LoSetOpcode: includes LoSwitch"])
+        self.assertEqual(self.others(old_x86["regalloc-ncolor"]), [])
+        # nothing merges stores there, so nothing is named in place of PpSsaBlockSIMD
+        self.assertEqual((self.names(old["sched-storecombine"]), self.others(old["sched-storecombine"])), (["Schedule", "SchSelectInstrs"], []))
 
     def test_a_claim_shows_exactly_the_functions_its_compiler_has(self):
         for tc, row in c2_functions.TABLE.items():
@@ -52,21 +82,25 @@ class FunctionsPerCompilerTests(unittest.TestCase):
             by_atlas = {p["id"]: p for p in passes.match_claim_passes(claim_about(tc), max_passes=99)}
             for p in c2_passes.C2_PASSES:
                 want = [f'{nm} {row["functions"][nm]}' for _va, nm, _unit in p.anchor_symbols if nm in row["functions"]]
+                in_place = [f'{s.name} {row["stand_ins"][s.name]}' for _va, nm, _unit in p.anchor_symbols
+                            for s in c2_functions.STAND_INS.get(nm, ()) if tc in s.toolchains]
                 units = [u for u in p.units if u in row["units"].split()]
+                units = list(dict.fromkeys([*units, *(w.split()[2] for w in in_place)]))
                 for shown in (by_c2[p.id], by_atlas[p.id]):
                     self.assertEqual((shown["functions_from"], shown["functions_known"]), (tc, True))
-                    self.assertEqual([f'{s["name"]} {s["va"]} {s["unit"]}' for s in shown["anchor_symbols"]], want)
+                    self.assertEqual([f'{s["name"]} {s["va"]} {s["unit"]}' for s in shown["anchor_symbols"] if not s["relation"]], want)
+                    self.assertEqual([f'{s["name"]} {s["va"]} {s["unit"]}' for s in shown["anchor_symbols"] if s["relation"]], in_place)
                     self.assertEqual(shown["units"], units)
                     self.assertEqual({bool(s["href"]) for s in shown["anchor_symbols"]} - {tc == c2_functions.REFERENCE}, set())
-                    self.assertEqual("None of the functions" in shown["functions_note"], not want)
+                    self.assertEqual("None of the functions" in shown["functions_note"], not want + in_place)
                     self.assertIn(row["version"], shown["functions_note"])
                 self.assertEqual([u["unit"] for u in by_atlas[p.id]["unit_links"]], units)
 
         # the same, written out for a few
         old, new = every_pass(claim_about("x86/msvc-2005")), every_pass(claim_about("x64/msvc-19.29"))
         self.assertEqual(self.names(old["regalloc-ncolor"]), ["Spillcosts"])
-        self.assertEqual(old["regalloc-ncolor"]["units"], ["color.obj", "interf.obj", "globregs.obj"])
-        self.assertEqual((self.names(old["stackpack-frame"]), old["stackpack-frame"]["units"]), ([], ["mdmisc.obj", "mdmiscw.obj"]))
+        self.assertEqual(old["regalloc-ncolor"]["units"], ["color.obj", "interf.obj", "globregs.obj", "colormd.obj"])
+        self.assertEqual((self.names(old["stackpack-frame"]), old["stackpack-frame"]["units"]), ([], ["mdmisc.obj", "mdmiscw.obj", "stack.obj"]))
         self.assertIn("Visual C++ 2005 x86", old["stackpack-frame"]["functions_note"])
         self.assertEqual(self.names(new["inline-ltcg"]), ["GetInlineCandidates", "InlineInlinee", "ActualsToFormals"])
         self.assertEqual(self.names(new["regalloc-ncolor"]), ["NColor", "NColPostspill", "NColSpillAllocatedReg", "Spillcosts"])
@@ -139,17 +173,25 @@ class FunctionsPerCompilerTests(unittest.TestCase):
     def test_versions_as_text(self):
         for name, want in (("Spillcosts", "2005 to 2019"), ("NColor", "2012 to 2019"), ("LurTryStrengthReduceVar", "2008 to 2019"),
                            ("PtInlMakeInlineeCopy", "2005 to 2017"), ("LoSwitch", "2012 to 2019, x64 only"),
-                           ("MdmCalculateFrameInfo", "x86 2015 to 2019, x64 2012 to 2019"),
-                           ("MTDependencyGraph::Schedule", "x86 2012 to 2015, x64 2012")):
+                           ("MdmCalculateFrameInfo", "x86 2015 to 2019, x64 2012 to 2019")):
             self.assertEqual(c2_functions.function_versions(name), want)
         self.assertEqual(c2_functions.unit_versions("unwindmd.obj"), "2012 to 2019, x64 only")
         self.assertEqual(c2_functions._where(["x86/msvc-2005", "x86/msvc-17.00"]), "2005, 2012, x86 only")
+        self.assertEqual([f'{s["name"]}: {s["relation"]} ({s["versions"]})' for p in c2_passes.C2_PASSES if p.id == "lowering-intrinsics"
+                          for s in c2_functions.stand_ins(p.anchor_symbols)], [
+            "LoDivide: includes LoDivOrRemByPow2 for a division (2005 to 2019, x86 only)",
+            "LoRemainder: includes LoDivOrRemByPow2 for a remainder by a negative divisor (2005 to 2019, x86 only)",
+            "CgiFinalLowerHardIntrin: does the job of LoDivOrRemByPow2 for a remainder by a positive divisor (2005 to 2019, x86 only)",
+            "gen_intrin: CgiLowerIntrin under another name (2005 to 2017, x86 only)",
+            "CgiGenIntrin: CgiLowerIntrin under another name (2019, x86 only)",
+            "do_blkmov: does the job of CgiMemcpy, also for memset (2005 to 2019, x86 only)"])
         idx = c2_passes.build_pass_index([])
         atlas = {p["id"]: p for p in passes.build_pass_atlas([], family="msvc")["passes"]}
         self.assertEqual(len(idx["functions_checked_in"]), len(c2_functions.TABLE))
         for p in idx["passes"]:
             self.assertTrue(all(s["versions"] and s["href"] for s in [*p["anchor_symbols"], *p["units"]]))
-            self.assertEqual((p["anchor_symbols"], p["units"]), (atlas[p["id"]]["anchor_symbols"], atlas[p["id"]]["units"]))
+            for key in ("anchor_symbols", "units", "stand_ins"):
+                self.assertEqual(p[key], atlas[p["id"]][key])
 
 
 class C2PassesTests(unittest.TestCase):
@@ -306,6 +348,7 @@ class C2PassesTests(unittest.TestCase):
         for page in (html_p, html_a):  # both say which versions have a function and an object file
             self.assertRegex(page, r'LoSwitch</span><span class="c2-va">0x10155030</span> <span class="c2-va">· 2012 to 2019, x64 only</span></a>')
             self.assertRegex(page, r'>ptinl\.obj <span class="c2-va">· 2005 to 2017</span></a>')
+            self.assertRegex(page, r'>LoSetOpcode</span> <span class="c2-va">· includes LoSwitch</span> <span class="c2-va">· 2005 to 2019, x86 only</span></span>')
         self.assertIn("L0001", html_p)
         self.assertIn("L0002", html_p)
         self.assertNotIn("L0003", html_p)
@@ -324,7 +367,8 @@ class C2PassesTests(unittest.TestCase):
         st, html_c2 = self._get("/claim/L0002")
         self.assertIn("(Visual C++ 2012 x86)", html_c2)
         self.assertIn("QuesTryCMovPattern", html_c2)
-        self.assertNotIn("QuesTrySetCCPattern", html_c2)
+        self.assertNotIn(">QuesTrySetCCPattern<", html_c2)
+        self.assertRegex(html_c2, r'FindSetccPattern</span><span class="c2-va">0x[0-9a-f]+</span> <span class="c2-va">· QuesTrySetCCPattern under another name</span></span>')
         self.assertNotIn("/fn/0x", html_c2)
         self.assertNotIn('href=""', html_c2)
 
@@ -373,9 +417,12 @@ class C2PassesTests(unittest.TestCase):
         self.assertEqual(mcp_body["passes"][0]["id"], "question-cmov")
         self.assertEqual(mcp_body["compiler"], "Visual C++ 2012 x86")
         self.assertIn("Visual C++ 2012 x86", mcp_body["passes"][0]["functions_note"])
-        self.assertFalse([e for e in mcp_body["passes"][0]["entry_points"] if "SetCC" in e])
+        self.assertEqual([re.sub("0x[0-9a-f]+", "0x", e) for e in mcp_body["passes"][0]["entry_points"]], [
+            "QuesTryCMovPattern 0x", "FindSetccPattern 0x (QuesTrySetCCPattern under another name)",
+            "FindSbbPattern 0x (QuesTrySBBPattern under another name)", "SsaSearchCmovs 0x"])
         full = mcp_compact._pass_list(c2_passes.build_pass_index([]), {"pass_id": "switch-lowering"})
         self.assertIn("LoSwitch 0x10155030 (2012 to 2019, x64 only)", [e for p in full["passes"] for e in p["entry_points"]])
+        self.assertIn(["LoSetOpcode: includes LoSwitch (2005 to 2019, x86 only)"], [p.get("in_other_versions") for p in full["passes"]])
 
         # 6. /jump.json & /shelf/msvc2012-c2 link to /c2-passes
         st, jraw = self._get("/jump.json")

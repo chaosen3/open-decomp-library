@@ -114,8 +114,10 @@ def _pass_list(o: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             row["stage"] = p.get("stage", "")
             row["summary"] = p.get("summary", "")
             row["units"] = [u["unit"] if isinstance(u, dict) else u for u in p.get("units") or []]
-            row["entry_points"] = [f"{a['name']} {a['va']}" + (f" ({a['versions']})" if a.get("versions") else "")
+            row["entry_points"] = [f"{a['name']} {a['va']}" + (f" ({a.get('versions') or a['relation']})" if a.get("versions") or a.get("relation") else "")
                                    for a in p.get("anchor_symbols") or []]
+            if p.get("stand_ins"):
+                row["in_other_versions"] = [f"{s['name']}: {s['relation']} ({s['versions']})" for s in p["stand_ins"]]
             if p.get("functions_note"):
                 row["functions_note"] = p["functions_note"]
             if p.get("claims"):

@@ -5,8 +5,9 @@ passes, `.obj` translation units, and Microsoft published PDB symbol entry point
 `/facts?project=msvc2012-c2` (from NoahBPeterson/MSVC-2012-Decomp `data/functions.csv`).
 
 The functions and object files below are those of the 2012 x64 back end (17.00.61030). Other versions
-lack some of them, so a claim shows only what `odl.c2_functions` found in its own compiler. The
-summaries name no function, because they are shown for every version.
+lack some of them, so a claim shows only what `odl.c2_functions` found in its own compiler: the
+listed functions it has, and those that take the place of the others. The summaries name no
+function, because they are shown for every version.
 
 Strictly clean-room: symbol names, `.obj` unit names, and virtual addresses only —
 zero binary bytes, zero disassembly, zero Microsoft source code.
@@ -107,11 +108,10 @@ C2_PASSES: tuple[C2Pass, ...] = (
         title="Instruction Scheduling & Store Combining",
         stage="Scheduling",
         summary="Orders memory loads, stores, and ALU ops by their dependencies. Visual C++ 2012 and later also merge adjacent stores of constants into wider ones, in 2019 up to a whole XMM register.",
-        units=("sched.obj", "mtdependency.obj", "storecombine.obj"),
+        units=("sched.obj", "storecombine.obj"),
         anchor_symbols=(
             ("0x100bf7e0", "Schedule", "sched.obj"),
             ("0x100e5600", "SchSelectInstrs", "sched.obj"),
-            ("0x100f2e30", "MTDependencyGraph::Schedule", "mtdependency.obj"),
             ("0x1007e0e0", "PpSsaBlockSIMD", "storecombine.obj"),
         ),
         symptoms=("store-order", "load-order"),
@@ -372,6 +372,7 @@ def build_pass_index(claims: list[dict[str, Any]]) -> dict[str, Any]:
             "msvc_eras": p.msvc_eras,
             "units": reference_units(p),
             "anchor_symbols": reference_functions(p),
+            "stand_ins": c2fm.stand_ins(p.anchor_symbols),
             "symptoms": list(p.symptoms),
             "patterns": list(p.patterns),
             "claim_count": len(clist),

@@ -720,6 +720,7 @@ def build_pass_atlas(
             "flags": list(p.flags),
             "units": c2pm.reference_units(p) if p.family == "msvc" else [{"unit": u, "href": ""} for u in p.units],
             "anchor_symbols": c2pm.reference_functions(p) if p.family == "msvc" else [],
+            "stand_ins": c2fm.stand_ins(p.anchor_symbols),
             "symptoms": list(p.symptoms),
             "patterns": list(p.patterns),
             "claim_count": len(clist),

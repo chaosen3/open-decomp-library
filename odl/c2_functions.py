@@ -5,6 +5,8 @@ from the 2012 x64 back end, and other versions lack some of the functions, so a 
 compiler must not show them. This module holds, for every back end whose public symbol file was
 read, the listed functions that exist there with their own address and object file.
 
+`STAND_INS` names what takes the place of a listed function in a back end without it.
+
 Source: the public c2.pdb of each compiler on Microsoft's symbol server, matched to its c2.dll by
 id. Names, object files, and addresses only. Visual C++ 6.0 and 2003 have no public symbol file.
 
@@ -54,6 +56,44 @@ def _version_id(name: str) -> str:
 _BY_ID = {_version_id(tc): tc for tc in LABELS}
 
 
+class StandIn(NamedTuple):
+    """A function that takes the place of a listed one in some back ends."""
+    name: str
+    unit: str
+    relation: str                   # with the listed function's name for {}
+    toolchains: tuple[str, ...]
+
+
+# Found by comparing the code, callers, and callees of the back ends, not by similar names. A listed
+# function that is missing from a back end and has no entry here has nothing in its place there.
+_OLD = ("x86/msvc-2005", "x86/msvc-2008-sp1")
+_X86 = (*_OLD, "x86/msvc-17.00", "x86/msvc-19.00", "x86/msvc-19.16", "x86/msvc-19.29")
+_RENAMED, _LATER = "{} under another name", "the later {}"
+_INCLUDES, _INSTEAD = "includes {}", "does the job of {}"
+STAND_INS: dict[str, tuple[StandIn, ...]] = {
+    "NColor": (StandIn("Color", "color.obj", f"{_INSTEAD}, another algorithm", _OLD),),
+    "NColPostspill": (StandIn("CmdPostspill", "colormd.obj", f"{_INSTEAD}, for constants only", _OLD),),
+    "NColSpillAllocatedReg": (StandIn("SpillReg", "colormd.obj", f"{_INSTEAD}, for constants only", _OLD),),
+    "StackPack::ColorStackElements": (StandIn("ColorStackElements", "stack.obj", _LATER, _OLD),),
+    "StackPack::StkAllocateSecurityCookie": (StandIn("StkAllocateSecurityCookie", "stack.obj", _LATER, _OLD),),
+    "MdmCalculateFrameInfo": (StandIn("MdmInsertEntryExit", "mdmisc.obj", "includes the frame-size sum of {}", _X86[:3]),),
+    "QuesTryCMovPattern": (StandIn("LoTryCMOVBlock", "finlower.obj", f"{_INSTEAD}, only with /arch:SSE or higher", _OLD),),
+    "QuesTrySetCCPattern": (StandIn("FindSetccPattern", "question.obj", _RENAMED, _X86),),
+    "QuesTrySBBPattern": (StandIn("FindSbbPattern", "question.obj", _RENAMED, _X86),),
+    "LoSwitch": (StandIn("LoSetOpcode", "lower.obj", _INCLUDES, _X86),),
+    "MscCollectRegsKilledByTailcall": (StandIn("PpCallRetToJmp", "peeps.obj", f"{_INSTEAD}, together with MscCollectUsedRegs", _OLD),),
+    "SsaPeeps": (StandIn("LateGlobalOptimize", "lglobopt.obj", f"{_INCLUDES}, without store combining", _OLD),),
+    "GoptDeadStores": (StandIn("GdfRemoveDeadStores", "globdf.obj", _INSTEAD, _OLD),),
+    "MscIsFloatOrVectorConstant": (StandIn("IsFloatConstant", "lowerflt.obj", f"{_INSTEAD}, for scalar constants only", _OLD),),
+    "LoDivOrRemByPow2": (StandIn("LoDivide", "lower.obj", f"{_INCLUDES} for a division", _X86),
+                         StandIn("LoRemainder", "lower.obj", f"{_INCLUDES} for a remainder by a negative divisor", _X86),
+                         StandIn("CgiFinalLowerHardIntrin", "cgintrin.obj", f"{_INSTEAD} for a remainder by a positive divisor", _X86)),
+    "CgiLowerIntrin": (StandIn("gen_intrin", "cgintrin.obj", _RENAMED, _X86[:5]),
+                       StandIn("CgiGenIntrin", "cgintrin.obj", _RENAMED, _X86[5:])),
+    "CgiMemcpy": (StandIn("do_blkmov", "cgintrin.obj", f"{_INSTEAD}, also for memset", _X86),),
+}
+
+
 class Compiler(NamedTuple):
     """The compiler whose functions a claim shows."""
     toolchain: str          # a key of LABELS, or the claim's own name for a version not listed there
@@ -99,8 +139,9 @@ def source_note(own: Compiler) -> str:
 
 
 def in_compiler(anchors: tuple[tuple[str, str, str], ...], units: tuple[str, ...], own: Compiler) -> dict[str, Any]:
-    """The listed functions and object files that exist in one compiler.
+    """The listed functions and object files that exist in one compiler, and what takes the place of the others.
 
+    `relation` is empty for a listed function. For a stand-in it says what that is to the listed one.
     `functions_known` is False when no symbol file of that compiler was read. Then both lists are empty.
     """
     row = TABLE.get(own.toolchain)
@@ -111,13 +152,18 @@ def in_compiler(anchors: tuple[tuple[str, str, str], ...], units: tuple[str, ...
     for _va, name, _unit in anchors:
         if name in row["functions"]:
             va, unit = row["functions"][name].split()
-            found.append({"va": va, "name": name, "unit": unit,
+            found.append({"va": va, "name": name, "unit": unit, "relation": "",
                           "href": f"/fn/{va}?project={FACTS_PROJECT}" if own.toolchain == REFERENCE else ""})
+        for s in STAND_INS.get(name, ()):
+            if own.toolchain in s.toolchains:
+                va, unit = row["stand_ins"][s.name].split()
+                found.append({"va": va, "name": s.name, "unit": unit, "relation": s.relation.format(name), "href": ""})
     note = source_note(own) if found else (
-        f"None of the functions listed for this step exist under those names in {own.label} ({own.build}).")
+        f"None of the functions listed for this step exist in {own.label} ({own.build}).")
     have = set(row["units"].split())
+    own_units = [u for u in units if u in have] + [s["unit"] for s in found if s["relation"]]
     return {"functions_from": own.toolchain, "functions_known": True, "anchor_symbols": found,
-            "units": [u for u in units if u in have], "functions_note": note}
+            "units": list(dict.fromkeys(own_units)), "functions_note": note}
 
 
 def unit_links(units: list[str] | tuple[str, ...], functions_from: str) -> list[dict[str, str]]:
@@ -148,6 +194,12 @@ def _where(compilers: list[str]) -> str:
 
 def function_versions(name: str) -> str:
     return _where([tc for tc in TABLE if name in TABLE[tc]["functions"]])
+
+
+def stand_ins(anchors: tuple[tuple[str, str, str], ...]) -> list[dict[str, str]]:
+    """What takes the place of the functions of one step in other versions, without addresses."""
+    return [{"name": s.name, "unit": s.unit, "relation": s.relation.format(name), "versions": _where(list(s.toolchains))}
+            for _va, name, _unit in anchors for s in STAND_INS.get(name, ())]
 
 
 def unit_versions(unit: str) -> str:
@@ -200,9 +252,12 @@ def main(argv: list[str]) -> int:
     out = ['"""Generated by `python -m odl.c2_functions FOLDER`; see odl/c2_functions.py. Do not edit by hand."""', "", "TABLE = {"]
     folders = {d.name.replace("_", "/", 1): d for d in pathlib.Path(argv[0]).iterdir() if d.is_dir()}
     for tc in (t for t in LABELS if t in folders):
-        row = read_compiler(folders[tc], names, units)
+        others = {s.name: s.unit for ss in STAND_INS.values() for s in ss if tc in s.toolchains}
+        row = read_compiler(folders[tc], {**names, **others}, units)
         out += [f'    "{tc}": {{', f'        "version": "{row["version"]}",', f'        "units": "{row["units"]}",', '        "functions": {']
-        out += [f'            "{nm}": "{where}",' for nm, where in row["functions"].items()]
+        out += [f'            "{nm}": "{where}",' for nm, where in row["functions"].items() if nm in names]
+        out += ["        },", '        "stand_ins": {']
+        out += [f'            "{nm}": "{where}",' for nm, where in row["functions"].items() if nm in others]
         out += ["        },", "    },"]
     table = pathlib.Path(__file__).with_name("c2_function_table.py")
     table.write_text("\n".join([*out, "}", ""]), encoding="utf-8", newline="\n")

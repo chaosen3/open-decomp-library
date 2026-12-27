@@ -420,13 +420,13 @@
         hh.appendChild(mk("span", "pill sec", hp.stage));
         hb.appendChild(hh);
         var symsRow = mk("div", "c2-syms");
-        var anchors = (hp.anchor_symbols || []).slice(0, 3);
+        var anchors = hp.anchor_symbols || [];
         if (anchors.length) {
           anchors.forEach(function (s) {
             var sa = mk(s.href ? "a" : "span", "c2-sym");
             if (s.href) { sa.href = s.href; }
             sa.appendChild(mk("span", "mono", s.name));
-            sa.appendChild(mk("span", "c2-va", s.va));
+            sa.appendChild(mk("span", "c2-va", s.va + (s.relation ? " \u00b7 " + s.relation : "")));
             symsRow.appendChild(sa);
           });
         } else {

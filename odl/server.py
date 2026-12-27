@@ -301,11 +301,23 @@ def _code_spans(text: str) -> str:
 
 
 # On the pages about passes: what the addresses and years beside a function name mean.
+COUNTERPARTS = "Counterparts in other versions (years: versions where it takes that place; others may have it too)"
 REFERENCE_FUNCTIONS = "MS-PDB Entry Points (2012 x64 addresses; years: versions that have the function)"
 
 
 def _versions(item: dict[str, Any]) -> str:
     return f' <span class="c2-va">· {ui.esc(item["versions"])}</span>' if item.get("versions") else ""
+
+
+def _relation(function: dict[str, str]) -> str:
+    """What a function is to the listed one whose place it takes; empty for a listed function."""
+    return f' <span class="c2-va">· {ui.esc(function["relation"])}</span>' if function.get("relation") else ""
+
+
+def _stand_in_row(stand_ins: list[dict[str, str]]) -> str:
+    """The functions that take the place of the listed ones in other versions (for the pages about passes)."""
+    pills = "".join(f'<span class="c2-sym"><span class="mono">{ui.esc(s["name"])}</span>{_relation(s)}{_versions(s)}</span>' for s in stand_ins)
+    return f'<div class="c2-meta-row"><span class="c2-k">{COUNTERPARTS}</span><div class="c2-syms">{pills}</div></div>' if pills else ""
 
 
 def _unit_pills(units: list[dict[str, str]]) -> str:
@@ -321,7 +333,7 @@ def _function_pills(functions: list[dict[str, str]]) -> str:
     """Functions of a compiler pass, linked where they have a page (2012 x64 only)."""
     out = []
     for s in functions:
-        inner = f'<span class="mono">{ui.esc(s["name"])}</span><span class="c2-va">{ui.esc(s["va"])}</span>{_versions(s)}'
+        inner = f'<span class="mono">{ui.esc(s["name"])}</span><span class="c2-va">{ui.esc(s["va"])}</span>{_relation(s)}{_versions(s)}'
         out.append(f'<a class="c2-sym" href="{ui.esc(s["href"])}">{inner}</a>' if s["href"] else f'<span class="c2-sym">{inner}</span>')
     return "".join(out)
 
@@ -2786,6 +2798,7 @@ class LibraryApp:
                 f'<div class="small muted">Applies to: {_code_spans(p["msvc_eras"])}</div>'
                 f'<div class="c2-meta-row"><span class="c2-k">c2.dll Units (.obj)</span><div class="c2-syms">{u_pills}</div></div>'
                 f'<div class="c2-meta-row"><span class="c2-k">{REFERENCE_FUNCTIONS}</span><div class="c2-syms">{s_pills}</div></div>'
+                f'{_stand_in_row(p["stand_ins"])}'
                 f'<div class="c2-meta-row"><span class="c2-k">Linked ODL Claims</span>{claims_html}</div>'
                 '</div></article>'
             )
@@ -2801,8 +2814,8 @@ class LibraryApp:
             '</div></div>'
             f'{stats}'
             '<div class="notice"><strong>Versions:</strong> functions, units, and addresses here are those of Visual C++ 2012 x64 (<code class="mono">c2.dll 17.00.61030</code>). '
-            'The years beside a name are the versions whose public symbol file has it. Read so far: 2005 and 2008 SP1 (x86), and 2012, 2015, 2017, and 2019 (x86 and x64). '
-            'Visual C++ 6.0 and 2003 have no public symbol file; 2010 and 2013 were not read. Each claim shows only the functions its own compiler has.</div>'
+            'The years beside a unit or an entry point are the versions whose public symbol file has it. Read so far: 2005 and 2008 SP1 (x86), and 2012, 2015, 2017, and 2019 (x86 and x64). '
+            'Visual C++ 6.0 and 2003 have no public symbol file; 2010 and 2013 were not read. Each claim shows only functions its own compiler has.</div>'
             '<div class="notice"><strong>Clean-room provenance:</strong> symbol names, <code class="mono">.obj</code> units, and virtual addresses are indexed strictly from public Microsoft PDB metadata (<a href="/shelf/msvc2012-c2">NoahBPeterson/MSVC-2012-Decomp</a>) — zero binary bytes, disassembly, or proprietary source code.</div>'
             f'<div class="chips" role="navigation" aria-label="Jump to compiler pass">{jump_chips}</div>'
             f'<div class="c2-pass-list">{"".join(pass_cards)}</div>'
@@ -2878,7 +2891,7 @@ class LibraryApp:
             anchor_row = (
                 f'<div class="c2-meta-row"><span class="c2-k">{REFERENCE_FUNCTIONS}</span><div class="c2-syms">{s_pills}</div></div>'
                 if s_pills else ""
-            )
+            ) + _stand_in_row(p["stand_ins"])
             flags_row = (
                 f'<div class="c2-meta-row"><span class="c2-k">Key Flags</span><div class="c2-syms">{f_pills}</div></div>'
                 if f_pills else ""
