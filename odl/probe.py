@@ -1387,6 +1387,10 @@ def _compile_side(
         return asm
 
     if tc.driver in ("gcc", "clang"):
+        if tc.driver == "clang":
+            # Without this, clang runs its own assembler over inline assembly even when it only writes a listing, and so
+            # reads the files that `.include` and `.incbin` name before `_refuse_asm_files` can see them.
+            flag_tokens.append("-fno-integrated-as")
         if tc.parser == "objdump":
             dis = _find_disassembler(tc)
             if dis:
@@ -1394,7 +1398,8 @@ def _compile_side(
                 if p.returncode == 0 and asm_path.is_file():
                     # Assemble the text that was looked at: with __TIME__ in the source a second compile can give another.
                     _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"))
-                    p = subprocess.run([*wrap, tc.compiler, "-c", *flag_tokens, "-o", obj_path.name, "-x", "assembler", asm_path.name], **run_kw)
+                    own_as = [f for f in flag_tokens if f != "-fno-integrated-as"]      # clang's; it needs no other program
+                    p = subprocess.run([*wrap, tc.compiler, "-c", *own_as, "-o", obj_path.name, "-x", "assembler", asm_path.name], **run_kw)
                 if p.returncode != 0 or not obj_path.is_file():
                     msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
                     raise ProbeError(f"{tc.driver} compile failed for {tag} (exit {p.returncode}): {msg}")

@@ -11,6 +11,7 @@ from unittest import mock
 
 from odl import brief, checker, crosscheck, patterns, probe, store, toolchains
 
+CLANG = shutil.which("clang") or shutil.which("clang", path=r"C:\Program Files\LLVM\bin") or ""
 TAIL = "\nint probe_fn(int a) { return a; }\n"
 REFUSED = {
     "after a comment": '/**/ #include "x.h"',
@@ -138,6 +139,30 @@ class FilterTests(unittest.TestCase):
             self.assertTrue(done["ok"], done)
             compiled = [word for cmd in commands for word in cmd if str(word).endswith((".c", ".cpp"))]
             self.assertEqual(len(compiled), 2)      # once a side; a second compile could give another text
+
+    @unittest.skipUnless(CLANG, "needs clang")
+    def test_clang_reads_no_file_for_its_listing(self):
+        """Clang runs its own assembler over inline assembly while it writes a listing, unless it is told not to."""
+        objdump = shutil.which("llvm-objdump", path=str(pathlib.Path(CLANG).parent)) or shutil.which("llvm-objdump")
+        with tempfile.TemporaryDirectory() as td:
+            secret = pathlib.Path(td) / "secret"
+            secret.write_text("first_line of_it", encoding="utf-8")
+            for name in ("bin", "lude"):
+                for source in ('__asm__(".inc" "%s \\"%s\\"");\nint probe_fn(int a) { return a; }\n', 'int probe_fn(int a) { __asm__(".\\151nc%s \\"%s\\""); return a; }\n'):
+                    for parser in ("gnu", *(["objdump"] if objdump else [])):
+                        # As the plain driver of the machine and, where that is another one, for Linux
+                        for target in ((), ("--target=x86_64-linux-gnu",), ("--target=aarch64-linux-gnu",)):
+                            tc = toolchains.Toolchain(id="x64/clang", driver="clang", arch="x64", isa_pack="x64-gcc", compiler=CLANG,
+                                                      parser=parser, disassembler=objdump or "", extra_flags=target)
+                            text = source % (name, secret.as_posix())
+                            probe.validate_probe_source(text)       # the text alone does not show it
+                            done = json.dumps(probe.compile_ab_preview(
+                                {"toolchain": "x64/clang", "symbol": "probe_fn", "flags": "-O2", "source_a": text, "source_b": TAIL}, {"x64/clang": tc}))
+                            with self.subTest(name=name, parser=parser, target=target):
+                                self.assertNotIn("first_line", done)
+                                self.assertNotIn("66 69 72 73 74", done)
+                                if parser == "objdump":
+                                    self.assertIn("assembler directive", done)
 
 
 class SlowThingsTests(unittest.TestCase):
