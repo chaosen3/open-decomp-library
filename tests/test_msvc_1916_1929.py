@@ -595,7 +595,7 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
         self.assertIn('"x64/msvc-19.16":', odl_js)
         self.assertIn('"x64/msvc-19.29":', odl_js)
 
-        # 4. /c2-passes and the pass card of a 19.29 claim say that the notes describe c2.dll 17.00.61030
+        # 4. /c2-passes says that it lists c2.dll 17.00.61030; the pass card of a 19.29 claim shows 19.29's own functions
         c2_html = self.app.render_c2_passes("default", "cozy", user=user).decode("utf-8")
         self.assertIn("17.00.61030", c2_html)
 
@@ -605,8 +605,8 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(st_claim, 200)
         claim_html = claim_bytes.decode("utf-8")
         self.assertIn("Why Did MSVC Do That?", claim_html)
-        self.assertIn("The notes describe c2.dll 17.00.61030", claim_html)
-        self.assertIn("17.00.61030", claim_html)
+        self.assertIn("those of Visual C++ 2019 x64 (c2.dll 19.29.", claim_html)
+        self.assertNotIn("17.00.61030", claim_html)
         self.assertIn("x64/msvc-19.29", claim_html)
         self.assertIn("matched by tag · not measured", claim_html)
 

@@ -114,13 +114,16 @@ def _pass_list(o: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             row["stage"] = p.get("stage", "")
             row["summary"] = p.get("summary", "")
             row["units"] = [u["unit"] if isinstance(u, dict) else u for u in p.get("units") or []]
-            row["entry_points"] = [f"{a['name']} {a['va']}".strip() for a in p.get("anchor_symbols") or []]
+            row["entry_points"] = [f"{a['name']} {a['va']}" + (f" ({a['versions']})" if a.get("versions") else "")
+                                   for a in p.get("anchor_symbols") or []]
+            if p.get("functions_note"):
+                row["functions_note"] = p["functions_note"]
             if p.get("claims"):
                 row["claims"] = [{"id": c["id"], "title": c["title"]} for c in p["claims"][:PASS_CLAIMS_SHOWN]]
         else:
             row["symptoms"] = [*(p.get("symptoms") or []), *(p.get("patterns") or [])]
         rows.append(row)
-    out = {k: o[k] for k in ("target", "claim_id", "title", "family") if o.get(k)}
+    out = {k: o[k] for k in ("target", "compiler", "claim_id", "title", "family") if o.get(k)}
     out["passes"] = rows
     if not one:
         out["note"] = "Pass pass_id for a summary, source units, entry points, and its claims."

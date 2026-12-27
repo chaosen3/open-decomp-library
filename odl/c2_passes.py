@@ -1,8 +1,12 @@
-"""Clean-room Visual C++ 2012 Backend (`c2.dll` 17.00.61030) Compiler-Pass Index.
+"""Clean-room Visual C++ Backend (`c2.dll`) Compiler-Pass Index.
 
 Links empirically verified MSVC x86/x64 claims in ODL to the corresponding backend compiler
 passes, `.obj` translation units, and Microsoft published PDB symbol entry points in
 `/facts?project=msvc2012-c2` (from NoahBPeterson/MSVC-2012-Decomp `data/functions.csv`).
+
+The functions and object files below are those of the 2012 x64 back end (17.00.61030). Other versions
+lack some of them, so a claim shows only what `odl.c2_functions` found in its own compiler. The
+summaries name no function, because they are shown for every version.
 
 Strictly clean-room: symbol names, `.obj` unit names, and virtual addresses only —
 zero binary bytes, zero disassembly, zero Microsoft source code.
@@ -12,6 +16,8 @@ from __future__ import annotations
 import dataclasses
 import re
 from typing import Any
+
+from . import c2_functions as c2fm
 
 
 @dataclasses.dataclass(frozen=True)
@@ -25,16 +31,16 @@ class C2Pass:
     symptoms: tuple[str, ...]
     patterns: tuple[str, ...]
     keywords: tuple[str, ...]                          # case-insensitive regexes on title/fix/body
-    msvc_eras: str = "MSVC 2005–2012 (c2.dll)"
+    msvc_eras: str = "Visual C++ 2005 to 2019 (`c2.dll`)"
 
 
 # All 12 core MSVC backend passes verified directly against msvc2012-c2.sqlite3 (10,326 MS-PDB symbols)
 C2_PASSES: tuple[C2Pass, ...] = (
     C2Pass(
         id="regalloc-ncolor",
-        title="Register Coloring & Spills (NColor / Legacy Color)",
+        title="Register Coloring & Spills",
         stage="Allocation",
-        summary="Chaitin-Briggs graph-coloring register allocator (`ncolor.obj`) plus the legacy 2005/2008 allocator (`color.obj`) retained inside `c2.dll`. Governs register choice, spill insertion, live-range splitting, and callee-saved push/pop order.",
+        summary="Graph-coloring register allocator. Governs register choice, spill insertion, live-range splitting, and callee-saved push/pop order. Visual C++ 2005 and 2008 have only the older allocator (`color.obj`); 2012 and later have a newer one (`ncolor.obj`) beside it.",
         units=("ncolor.obj", "color.obj", "interf.obj", "globregs.obj"),
         anchor_symbols=(
             ("0x10066390", "NColor", "ncolor.obj"),
@@ -45,13 +51,13 @@ C2_PASSES: tuple[C2Pass, ...] = (
         symptoms=("register-swap",),
         patterns=("save-order",),
         keywords=(r"\bregalloc\b", r"\bspill", r"\bcoloring\b", r"\bregister\s+(?:swap|choice|alloc)"),
-        msvc_eras="MSVC 2012 (`ncolor.obj`) & 2005/2008 (`color.obj`)",
+        msvc_eras="Visual C++ 2005 to 2019 (`color.obj`), 2012 to 2019 (`ncolor.obj`)",
     ),
     C2Pass(
         id="stackpack-frame",
         title="Stack Frame Packing, Home Space & Security Cookies",
         stage="Frame & ABI",
-        summary="Packs local stack slots by liveness (`stackpack.obj`), allocates Win64 32-byte parameter home space (`NColAttemptToReuseParamHome` / `MdmUsesParamHomeLocations`), places `/GS` security cookies, and toggles `/Oy` frame-pointer omission.",
+        summary="Packs local stack slots by liveness, allocates Win64 32-byte parameter home space, places `/GS` security cookies, and toggles `/Oy` frame-pointer omission.",
         units=("stackpack.obj", "mdmisc.obj", "mdmiscw.obj", "unwindmd.obj"),
         anchor_symbols=(
             ("0x100e1b40", "StackPack::ColorStackElements", "stackpack.obj"),
@@ -68,7 +74,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="eh-unwind",
         title="C++ Exception Handling, State Numbering & SEH",
         stage="Exceptions",
-        summary="Assigns C++ EH state numbers (`EhStateNumbering`), lowers destructor unwind actions (`canon_OPDTORACTION`, `EhMakeFunclet`), and emits Win64 `__CxxFrameHandler3` (FH3, through 19.16) / `__CxxFrameHandler4` (FH4, default in 19.29) or Win32 `fs:[0]` SEH chains under `/EHsc`.",
+        summary="Assigns C++ EH state numbers, lowers destructor unwind actions, and emits Win64 `__CxxFrameHandler3` (FH3, through 19.16) / `__CxxFrameHandler4` (FH4, default in 19.29) or Win32 `fs:[0]` SEH chains under `/EHsc`.",
         units=("ehexcept.obj", "sehgenw.obj", "ip-except.obj", "unwindmd.obj"),
         anchor_symbols=(
             ("0x1010a020", "EhStateNumbering", "ehexcept.obj"),
@@ -84,7 +90,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="question-cmov",
         title="Conditional Select, CMOV & SetCC Lowering",
         stage="Control Flow",
-        summary="Converts simple `if`/ternary expressions into branchless `cmov`, `setcc`, `sbb`, or (MSVC 19.00 and later) scalar `minss`/`maxss` clamp sequences (`question.obj`) and validates SSA cmov blocks (`SsaSearchCmovs`).",
+        summary="Converts simple `if`/ternary expressions into branchless `cmov`, `setcc`, `sbb`, or (MSVC 19.00 and later) scalar `minss`/`maxss` clamp sequences.",
         units=("question.obj", "ssa_alias.obj"),
         anchor_symbols=(
             ("0x100468b0", "QuesTryCMovPattern", "question.obj"),
@@ -100,7 +106,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="sched-storecombine",
         title="Instruction Scheduling & Store Combining",
         stage="Scheduling",
-        summary="Orders memory loads, stores, and ALU ops via dependency graphs (`sched.obj`, `mtdependency.obj`) and coalesces adjacent scalar stores into wider integer/XMM writes (`storecombine.obj`).",
+        summary="Orders memory loads, stores, and ALU ops by their dependencies. Visual C++ 2012 and later also merge adjacent stores of constants into wider ones, in 2019 up to a whole XMM register.",
         units=("sched.obj", "mtdependency.obj", "storecombine.obj"),
         anchor_symbols=(
             ("0x100bf7e0", "Schedule", "sched.obj"),
@@ -116,7 +122,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="inline-ltcg",
         title="Inlining & Whole-Program LTCG",
         stage="Interprocedural",
-        summary="Evaluates `/Ob1` / `/Ob2` / `/Ob3` (MSVC 19.2x) inline heuristics (`GetInlineCandidates`, `InlineInlinee`), duplicates inlinee blocks (`ptinl.obj`), emits guarded speculative devirtualization in MSVC 19.29, and drives `/GL` cross-TU optimizations (`ltcg.obj`).",
+        summary="Evaluates `/Ob1` / `/Ob2` / `/Ob3` (MSVC 19.2x) inline heuristics, copies inlined bodies into the caller, emits guarded speculative devirtualization in MSVC 19.29, and drives `/GL` cross-TU optimizations.",
         units=("inline.obj", "ptinl.obj", "pogoinline.obj", "ltcg.obj"),
         anchor_symbols=(
             ("0x100bba70", "GetInlineCandidates", "inline.obj"),
@@ -132,7 +138,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="switch-lowering",
         title="Switch Jump-Table & Compare-Tree Lowering",
         stage="Control Flow",
-        summary="Decides whether a `switch` lowers to an indexed indirect jump table (`jmp DWORD PTR [reg*4]`) or a balanced `cmp`/`je`/`jg` decision tree (`fg.obj`, `lower.obj`, `switch.obj`).",
+        summary="Decides whether a `switch` lowers to an indexed indirect jump table (`jmp DWORD PTR [reg*4]`) or a balanced `cmp`/`je`/`jg` decision tree.",
         units=("fg.obj", "lower.obj", "switch.obj"),
         anchor_symbols=(
             ("0x1011b380", "FgLowerSwitches", "fg.obj"),
@@ -147,7 +153,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="tail-epilogue",
         title="Tail-Call & Common-Tail Merging",
         stage="Control Flow",
-        summary="Converts eligible forwarding calls into sibling tail jumps (`MscCollectRegsKilledByTailcall`) and merges identical function exits into a shared epilogue (`FgDoCommonTailMerge`).",
+        summary="Converts eligible forwarding calls into sibling tail jumps and merges identical function exits into a shared epilogue.",
         units=("fgopt.obj", "ssapeeps.obj", "misc.obj"),
         anchor_symbols=(
             ("0x100b4e10", "FgDoCommonTailMerge", "fgopt.obj"),
@@ -163,7 +169,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="loop-strength",
         title="Loop Rotation, Unrolling & Strength Reduction",
         stage="Loops",
-        summary="Transforms top-tested loops into bottom-tested rotated loops (`LgDontDupLoopTest`), hoists loop invariants (`LoptHoistFinalValues`), unrolls loops with a fixed trip count, and turns scaled struct-stride indexing into additive pointer walks (`LoptStrengthReduce`, `LurTryStrengthReduceVar`).",
+        summary="Transforms top-tested loops into bottom-tested rotated loops, hoists loop invariants, unrolls loops with a fixed trip count, and turns scaled struct-stride indexing into additive pointer walks.",
         units=("lur.obj", "globlopt.obj", "lg.obj", "globopt.obj"),
         anchor_symbols=(
             ("0x1015e900", "LoptStrengthReduce", "globlopt.obj"),
@@ -180,7 +186,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="ssa-peeps-dse",
         title="SSA Peepholes, Alias Analysis & Dead-Store Elimination",
         stage="Optimization",
-        summary="Eliminates dead stores (`PpSsaDeadStores`, `GoptDeadStores`), folds redundant moves/zero-idioms/widths (`SsaPeeps`, `Peeps`), reassociates distributive arithmetic and writes `sub 1` for `dec` (MSVC 19.00 and later), and determines whether memory loads can stay cached across calls (`ssa_alias.obj`).",
+        summary="Eliminates dead stores, folds redundant moves/zero-idioms/widths, reassociates distributive arithmetic and writes `sub 1` for `dec` (MSVC 19.00 and later), and determines whether memory loads can stay cached across calls.",
         units=("ssapeeps.obj", "ssapeepscommon.obj", "peeps.obj", "ssa_alias.obj", "globopt.obj"),
         anchor_symbols=(
             ("0x1007ce80", "SsaPeeps", "ssapeeps.obj"),
@@ -197,7 +203,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="float-simd",
         title="Floating-Point Folding, Constants & Auto-Vectorization",
         stage="Float & SIMD",
-        summary="Controls `/fp:fast` vs `/fp:precise` algebraic folding (`OptApplyFloatArith`), `.rdata` float/double literal pooling (`MscAddFloatConstSsr`), x87 vs `/arch:SSE2` vs `/arch:AVX2` VEX/FMA lowering, and SIMD auto-vectorization (`vect.obj`).",
+        summary="Controls `/fp:fast` vs `/fp:precise` algebraic folding, `.rdata` float/double literal pooling, x87 vs `/arch:SSE2` vs `/arch:AVX2` VEX/FMA lowering, and (Visual C++ 2012 and later) SIMD auto-vectorization.",
         units=("optimize.obj", "misc.obj", "vect.obj", "vect_dd.obj"),
         anchor_symbols=(
             ("0x10061bc0", "OptApplyFloatArith", "optimize.obj"),
@@ -213,7 +219,7 @@ C2_PASSES: tuple[C2Pass, ...] = (
         id="lowering-intrinsics",
         title="Tuple Lowering, Calling Conventions, Div/Pow2 & Intrinsics",
         stage="Lowering",
-        summary="Lowers high-level ops to x86/x64 tuples (`LoLowerTuple`), handles signed power-of-two division (`LoDivOrRemByPow2`), calling conventions (`__thiscall`/`__fastcall`/`__stdcall`, `/Gr`, sret), vtable stores, and `_Interlocked*` / `memcpy` intrinsics (`cgintrin.obj`).",
+        summary="Lowers high-level ops to x86/x64 tuples, handles signed power-of-two division, calling conventions (`__thiscall`/`__fastcall`/`__stdcall`, `/Gr`, sret), vtable stores, and `_Interlocked*` / `memcpy` intrinsics.",
         units=("lower.obj", "lowerw.obj", "cgintrin.obj", "cg.obj"),
         anchor_symbols=(
             ("0x10146070", "LoLowerTuple", "lower.obj"),
@@ -255,9 +261,13 @@ def is_msvc_claim(claim: dict[str, Any]) -> bool:
 
 
 def match_claim_passes(claim: dict[str, Any], *, max_passes: int = 3) -> list[dict[str, Any]]:
-    """Return the most relevant `c2.dll` backend compiler passes for an MSVC claim."""
+    """Return the most relevant `c2.dll` backend compiler passes for an MSVC claim.
+
+    Functions and object files are those of the claim's own compiler (see `c2_functions.in_compiler`).
+    """
     if not is_msvc_claim(claim):
         return []
+    own = c2fm.compiler_of(claim)
     c_syms = set(str(s).lower() for s in (claim.get("symptoms") or ()))
     c_pats = set(str(p).lower() for p in (claim.get("patterns") or ()))
     hay = " ".join([
@@ -296,15 +306,36 @@ def match_claim_passes(claim: dict[str, Any], *, max_passes: int = 3) -> list[di
             "stage": p.stage,
             "summary": p.summary,
             "msvc_eras": p.msvc_eras,
-            "units": list(p.units),
-            "anchor_symbols": [
-                {"va": va, "name": nm, "unit": u, "href": f"/fn/{va}?project=msvc2012-c2"}
-                for va, nm, u in p.anchor_symbols
-            ],
+            **c2fm.in_compiler(p.anchor_symbols, p.units, own),
             "score": score,
             "reasons": reasons[:4],
         })
     return out
+
+
+def claim_passes(claim: dict[str, Any]) -> dict[str, Any]:
+    """The API answer for one claim: its compiler (empty when that is not Visual C++) and the passes that match it."""
+    own = c2fm.compiler_of(claim) if is_msvc_claim(claim) else None
+    return {
+        "target": own.build if own else "",
+        "compiler": own.label if own else "",
+        "claim_id": claim["id"],
+        "title": claim["title"],
+        "passes": match_claim_passes(claim, max_passes=5),
+    }
+
+
+def reference_functions(p: Any) -> list[dict[str, str]]:
+    """Every function listed for an MSVC pass, with the versions that have it (for the pages about passes)."""
+    return [
+        {"va": va, "name": nm, "unit": u, "href": f"/fn/{va}?project={c2fm.FACTS_PROJECT}",
+         "versions": c2fm.function_versions(nm)}
+        for va, nm, u in p.anchor_symbols
+    ]
+
+
+def reference_units(p: Any) -> list[dict[str, str]]:
+    return [{**u, "versions": c2fm.unit_versions(u["unit"])} for u in c2fm.unit_links(p.units, c2fm.REFERENCE)]
 
 
 def build_pass_index(claims: list[dict[str, Any]]) -> dict[str, Any]:
@@ -339,11 +370,8 @@ def build_pass_index(claims: list[dict[str, Any]]) -> dict[str, Any]:
             "stage": p.stage,
             "summary": p.summary,
             "msvc_eras": p.msvc_eras,
-            "units": [{"unit": u, "href": f"/facts?project=msvc2012-c2&unit={u}"} for u in p.units],
-            "anchor_symbols": [
-                {"va": va, "name": nm, "unit": u, "href": f"/fn/{va}?project=msvc2012-c2"}
-                for va, nm, u in p.anchor_symbols
-            ],
+            "units": reference_units(p),
+            "anchor_symbols": reference_functions(p),
             "symptoms": list(p.symptoms),
             "patterns": list(p.patterns),
             "claim_count": len(clist),
@@ -352,6 +380,8 @@ def build_pass_index(claims: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "target": "c2.dll 17.00.61030",
+        "functions_from": c2fm.REFERENCE,
+        "functions_checked_in": c2fm.checked_compilers(),
         "project": "msvc2012-c2",
         "upstream": "NoahBPeterson/MSVC-2012-Decomp",
         "pass_count": len(passes_out),

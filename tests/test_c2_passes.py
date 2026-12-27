@@ -1,12 +1,155 @@
 import json
 import pathlib
 import re
+import struct
 import tempfile
 import threading
 import unittest
 import urllib.request
 
-from odl import c2_passes, profiles, server, store, web_auth
+from odl import c2_functions, c2_passes, mcp_compact, passes, profiles, server, store, web_auth
+from tests.test_pdb_importer import _build_synthetic_msf7_pdb
+
+
+def claim_about(*toolchains: str, probe: str = "", **more) -> dict:
+    """A claim that matches every MSVC pass, so that each pass shows its functions."""
+    c = {
+        "id": "L0001", "title": "t", "isa_pack": f"{(toolchains or ('x86/',))[0][:3]}-msvc", "sections": list(toolchains),
+        "symptoms": [s for p in c2_passes.C2_PASSES for s in p.symptoms],
+        "patterns": [s for p in c2_passes.C2_PASSES for s in p.patterns], "fix": "switch", **more,
+    }
+    return {**c, "probe": {"toolchain": probe}} if probe else c
+
+
+def every_pass(claim: dict) -> dict[str, dict]:
+    hits = {p["id"]: p for p in c2_passes.match_claim_passes(claim, max_passes=99)}
+    assert len(hits) == 12
+    return hits
+
+
+class FunctionsPerCompilerTests(unittest.TestCase):
+    def names(self, hit: dict) -> list[str]:
+        return [s["name"] for s in hit["anchor_symbols"]]
+
+    def test_table_agrees_with_the_listed_functions(self):
+        listed = {nm: f"{va} {unit}" for p in c2_passes.C2_PASSES for va, nm, unit in p.anchor_symbols}
+        self.assertEqual(c2_functions.TABLE[c2_functions.REFERENCE]["functions"], listed)
+        units = {u for p in c2_passes.C2_PASSES for u in p.units}
+        self.assertEqual(set(c2_functions.TABLE[c2_functions.REFERENCE]["units"].split()), units)
+        for tc, row in c2_functions.TABLE.items():
+            self.assertIn(tc, c2_functions.LABELS)
+            self.assertRegex(row["version"], r"^\d+\.\d\d\.\d+(\.\d+)?$")
+            self.assertLessEqual(set(row["functions"]), set(listed), tc)
+            self.assertLessEqual(set(row["units"].split()), units, tc)
+            for where in row["functions"].values():
+                self.assertRegex(where, r"^0x[0-9a-f]{8,9} [\w-]+\.obj$")
+        for tc in ("x86/msvc-6.0", "x86/msvc-2003"):
+            self.assertNotIn(tc, c2_functions.TABLE)
+
+    def test_a_claim_shows_exactly_the_functions_its_compiler_has(self):
+        for tc, row in c2_functions.TABLE.items():
+            by_c2 = every_pass(claim_about(tc))
+            by_atlas = {p["id"]: p for p in passes.match_claim_passes(claim_about(tc), max_passes=99)}
+            for p in c2_passes.C2_PASSES:
+                want = [f'{nm} {row["functions"][nm]}' for _va, nm, _unit in p.anchor_symbols if nm in row["functions"]]
+                units = [u for u in p.units if u in row["units"].split()]
+                for shown in (by_c2[p.id], by_atlas[p.id]):
+                    self.assertEqual((shown["functions_from"], shown["functions_known"]), (tc, True))
+                    self.assertEqual([f'{s["name"]} {s["va"]} {s["unit"]}' for s in shown["anchor_symbols"]], want)
+                    self.assertEqual(shown["units"], units)
+                    self.assertEqual({bool(s["href"]) for s in shown["anchor_symbols"]} - {tc == c2_functions.REFERENCE}, set())
+                    self.assertEqual("None of the functions" in shown["functions_note"], not want)
+                    self.assertIn(row["version"], shown["functions_note"])
+                self.assertEqual([u["unit"] for u in by_atlas[p.id]["unit_links"]], units)
+
+        # the same, written out for a few
+        old, new = every_pass(claim_about("x86/msvc-2005")), every_pass(claim_about("x64/msvc-19.29"))
+        self.assertEqual(self.names(old["regalloc-ncolor"]), ["Spillcosts"])
+        self.assertEqual(old["regalloc-ncolor"]["units"], ["color.obj", "interf.obj", "globregs.obj"])
+        self.assertEqual((self.names(old["stackpack-frame"]), old["stackpack-frame"]["units"]), ([], ["mdmisc.obj", "mdmiscw.obj"]))
+        self.assertIn("Visual C++ 2005 x86", old["stackpack-frame"]["functions_note"])
+        self.assertEqual(self.names(new["inline-ltcg"]), ["GetInlineCandidates", "InlineInlinee", "ActualsToFormals"])
+        self.assertEqual(self.names(new["regalloc-ncolor"]), ["NColor", "NColPostspill", "NColSpillAllocatedReg", "Spillcosts"])
+        # both 2012 back ends are 17.00.61030, and only the x64 one has LoSwitch
+        self.assertEqual(self.names(every_pass(claim_about("x86/msvc-17.00"))["switch-lowering"]), ["FgLowerSwitches", "SwNoDefPossibleCollapseCount"])
+        self.assertEqual(self.names(every_pass(claim_about("x64/msvc-17.00"))["switch-lowering"]), ["FgLowerSwitches", "LoSwitch", "SwNoDefPossibleCollapseCount"])
+
+    def test_which_compiler_a_claim_is_about(self):
+        def of(*sections, probe="", isa=""):
+            return tuple(c2_functions.compiler_of({"sections": list(sections), "probe": {"toolchain": probe} if probe else None, "isa_pack": isa}))
+        self.assertEqual(of("x64/msvc", "x64/msvc-19.16"), ("x64/msvc-19.16", True))
+        self.assertEqual(of("x64/msvc-17.00", probe="x86/msvc-2005"), ("x86/msvc-2005", True))  # what was measured
+        self.assertEqual(of("x64/msvc-17.00", probe="x64/gcc"), ("x64/msvc-17.00", True))
+        # other names of the same compilers
+        for name, want in (("x86/vc6", "x86/msvc-6.0"), ("x86/msvc-6.0-sp5pp", "x86/msvc-6.0"), ("x86/msvc-13.10", "x86/msvc-2003"),
+                           ("x86/msvc-14.00", "x86/msvc-2005"), ("x86/msvc-2005-sp1", "x86/msvc-2005"),
+                           ("x86/msvc-2008", "x86/msvc-2008-sp1"), ("x86/msvc-15.00", "x86/msvc-2008-sp1"),
+                           ("x64/msvc-2012", "x64/msvc-17.00"), ("x64/vc15", "x64/msvc-19.16"), ("x64/msvc-19.29.30159", "x64/msvc-19.29"),
+                           ("x64/msvc-19.44", "x64/msvc-19.44")):
+            self.assertEqual(of("x86/msvc", probe=name), (want, True), name)
+        self.assertEqual({c2_functions.compiler_of({"probe": {"toolchain": tc}}).toolchain for tc in c2_functions.LABELS}, set(c2_functions.LABELS))
+        # no version: the 2012 back end of the same architecture
+        self.assertEqual(of("mw/havok", "x86/msvc"), ("x86/msvc-17.00", False))
+        self.assertEqual(of("mw/c2-backend", isa="x86-msvc"), ("x86/msvc-17.00", False))
+        self.assertEqual(of("x64/msvc"), ("x64/msvc-17.00", False))
+        self.assertEqual(tuple(c2_functions.compiler_of({})), ("x64/msvc-17.00", False))
+
+    def test_a_compiler_without_a_symbol_file_shows_no_functions(self):
+        for tc, name in (("x86/msvc-2003", "Visual C++ 2003 x86"), ("x86/msvc-6.0", "Visual C++ 6.0 x86"),
+                         ("x86/msvc-6.0-sp6", "Visual C++ 6.0 x86"), ("x64/msvc-19.44", "x64/msvc-19.44")):
+            for hit in every_pass(claim_about(tc)).values():
+                self.assertEqual((hit["anchor_symbols"], hit["units"], hit["functions_known"]), ([], [], False))
+                self.assertIn(f"No public symbol file was read for {name}", hit["functions_note"])
+
+    def test_a_claim_without_a_version_is_told_which_functions_it_gets(self):
+        for section, name in (("x86/msvc", "Visual C++ 2012 x86"), ("x64/msvc", "Visual C++ 2012 x64")):
+            hits = every_pass(claim_about(section))
+            self.assertIn(f"those of {name} (c2.dll 17.00.61030). The claim names no compiler version.", hits["switch-lowering"]["functions_note"])
+            self.assertEqual("LoSwitch" in self.names(hits["switch-lowering"]), section == "x64/msvc")
+
+    def test_api_answer_names_the_compiler(self):
+        def of(claim):
+            return [c2_passes.claim_passes(claim)[k] for k in ("target", "compiler")]
+        self.assertEqual(of(claim_about("x64/msvc-17.00")), ["c2.dll 17.00.61030", "Visual C++ 2012 x64"])
+        self.assertEqual(of(claim_about("x86/msvc-2005")), ["c2.dll 14.00.50727.762", "Visual C++ 2005 x86"])
+        self.assertEqual(of(claim_about("x86/msvc-2003")), ["c2.dll", "Visual C++ 2003 x86"])
+        self.assertEqual(of({**claim_about("ppc/msvc-x360"), "isa_pack": "ppc-mwcc"}), ["", ""])
+
+    def test_summaries_name_no_function(self):
+        # a summary is shown for every version, so a function named in it would be wrong for some of them
+        listed = {nm.split("::")[-1] for p in c2_passes.C2_PASSES for _va, nm, _unit in p.anchor_symbols}
+        for p in c2_passes.C2_PASSES:
+            self.assertFalse(listed & set(re.findall(r"\w+", p.summary)), p.id)
+
+    def test_table_row_is_read_from_a_dll_and_its_symbol_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = pathlib.Path(td)
+            _build_synthetic_msf7_pdb(folder / "c2.pdb")
+            for magic, base_at, fmt, base in ((0x10B, 52, "<I", 0x10B00000), (0x20B, 48, "<Q", 0x180000000)):
+                dll = bytearray(512)
+                struct.pack_into("<I", dll, 0x3C, 0x80)
+                struct.pack_into("<H", dll, 0x80 + 24, magic)
+                struct.pack_into(fmt, dll, 0x80 + base_at, base)
+                struct.pack_into("<IIII", dll, 400, 0xFEEF04BD, 0x10000, 19 << 16 | 0, 24247 << 16 | 2)
+                (folder / "c2.dll").write_bytes(dll)
+                row = c2_functions.read_compiler(folder, {"NiNode::Update": "phboundbox.obj", "NColor": "ncolor.obj"}, {"phboundbox.obj", "ncolor.obj"})
+                self.assertEqual(row, {"version": "19.00.24247.2", "units": "phboundbox.obj",
+                                       "functions": {"NiNode::Update": f"{base + 0x10200:#x} phboundbox.obj"}})
+
+    def test_versions_as_text(self):
+        for name, want in (("Spillcosts", "2005 to 2019"), ("NColor", "2012 to 2019"), ("LurTryStrengthReduceVar", "2008 to 2019"),
+                           ("PtInlMakeInlineeCopy", "2005 to 2017"), ("LoSwitch", "2012 to 2019, x64 only"),
+                           ("MdmCalculateFrameInfo", "x86 2015 to 2019, x64 2012 to 2019"),
+                           ("MTDependencyGraph::Schedule", "x86 2012 to 2015, x64 2012")):
+            self.assertEqual(c2_functions.function_versions(name), want)
+        self.assertEqual(c2_functions.unit_versions("unwindmd.obj"), "2012 to 2019, x64 only")
+        self.assertEqual(c2_functions._where(["x86/msvc-2005", "x86/msvc-17.00"]), "2005, 2012, x86 only")
+        idx = c2_passes.build_pass_index([])
+        atlas = {p["id"]: p for p in passes.build_pass_atlas([], family="msvc")["passes"]}
+        self.assertEqual(len(idx["functions_checked_in"]), len(c2_functions.TABLE))
+        for p in idx["passes"]:
+            self.assertTrue(all(s["versions"] and s["href"] for s in [*p["anchor_symbols"], *p["units"]]))
+            self.assertEqual((p["anchor_symbols"], p["units"]), (atlas[p["id"]]["anchor_symbols"], atlas[p["id"]]["units"]))
 
 
 class C2PassesTests(unittest.TestCase):
@@ -158,6 +301,11 @@ class C2PassesTests(unittest.TestCase):
         self.assertIn("EhStateNumbering", html_p)
         self.assertIn("/fn/0x1010a020?project=msvc2012-c2", html_p)
         self.assertIn("/facts?project=msvc2012-c2&amp;unit=ehexcept.obj", html_p)
+        atlas_st, html_a = self._get("/passes?family=msvc")
+        self.assertEqual(atlas_st, 200)
+        for page in (html_p, html_a):  # both say which versions have a function and an object file
+            self.assertRegex(page, r'LoSwitch</span><span class="c2-va">0x10155030</span> <span class="c2-va">· 2012 to 2019, x64 only</span></a>')
+            self.assertRegex(page, r'>ptinl\.obj <span class="c2-va">· 2005 to 2017</span></a>')
         self.assertIn("L0001", html_p)
         self.assertIn("L0002", html_p)
         self.assertNotIn("L0003", html_p)
@@ -171,6 +319,14 @@ class C2PassesTests(unittest.TestCase):
         self.assertIn("EhStateNumbering", html_c1)
         self.assertIn("/c2-passes#eh-unwind", html_c1)
         self.assertNotIn("style=", html_c1)
+
+        # ... and a 2012 x86 claim shows the functions of that compiler: no links, no x64-only names
+        st, html_c2 = self._get("/claim/L0002")
+        self.assertIn("(Visual C++ 2012 x86)", html_c2)
+        self.assertIn("QuesTryCMovPattern", html_c2)
+        self.assertNotIn("QuesTrySetCCPattern", html_c2)
+        self.assertNotIn("/fn/0x", html_c2)
+        self.assertNotIn('href=""', html_c2)
 
         # 3. GET /claim/L0003 (PPC MWCC) omits the MSVC c2.dll card
         st, html_c3 = self._get("/claim/L0003")
@@ -189,6 +345,7 @@ class C2PassesTests(unittest.TestCase):
         self.assertEqual(st, 200)
         c1_doc = json.loads(raw_c1)
         self.assertEqual(c1_doc["passes"][0]["id"], "eh-unwind")
+        self.assertEqual(c1_doc["target"], "c2.dll 17.00.61030")
 
         st, raw_q = self._get("/api/v1/c2_passes?pass_id=question-cmov")
         self.assertEqual(st, 200)
@@ -214,6 +371,11 @@ class C2PassesTests(unittest.TestCase):
         self.assertFalse(mcall["result"]["isError"])
         mcp_body = json.loads(mcall["result"]["content"][0]["text"])
         self.assertEqual(mcp_body["passes"][0]["id"], "question-cmov")
+        self.assertEqual(mcp_body["compiler"], "Visual C++ 2012 x86")
+        self.assertIn("Visual C++ 2012 x86", mcp_body["passes"][0]["functions_note"])
+        self.assertFalse([e for e in mcp_body["passes"][0]["entry_points"] if "SetCC" in e])
+        full = mcp_compact._pass_list(c2_passes.build_pass_index([]), {"pass_id": "switch-lowering"})
+        self.assertIn("LoSwitch 0x10155030 (2012 to 2019, x64 only)", [e for p in full["passes"] for e in p["entry_points"]])
 
         # 6. /jump.json & /shelf/msvc2012-c2 link to /c2-passes
         st, jraw = self._get("/jump.json")

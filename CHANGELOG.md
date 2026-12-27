@@ -2,6 +2,15 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [Unreleased]
+
+### Compiler steps
+- **A Visual C++ rule now shows only functions that exist in its own compiler.** The functions listed for each compiler step came from the 2012 x64 back end and were shown for every version. That was wrong for about a third of the linked rules, among them nearly all for 2005 and 2008. Rule pages, the playground, the API and the MCP tools now give the names, addresses and object files of the rule's compiler, and say which one that is.
+- `/c2-passes` and `/passes` keep the 2012 x64 list and say which versions have each function and object file. Read so far: 2005 and 2008 SP1 (x86), and 2012, 2015, 2017 and 2019 (x86 and x64), all from Microsoft's public symbol files. For Visual C++ 6.0 and 2003 there is no such file, so rules for them show no function names.
+- The descriptions of the steps no longer name functions. Two of them now say from which version a feature is there: merging of adjacent stores and auto-vectorization, both in 2012 and later (tested: not in 2005 or 2008; 2010 was not tested).
+- API: a matched MSVC step has the new fields `functions_from`, `functions_known` and `functions_note`. `href` is empty for a function that has no page. For one rule, `target` is the build of its own compiler (empty for a rule about another compiler family), and the new field `compiler` names it.
+- `python -m odl.c2_functions FOLDER` rebuilds the list from `c2.dll` and `c2.pdb` files.
+
 ## [0.5.21] — 2026-12-26
 
 **For anyone who runs a server that others can reach.** On 26 December the public site stopped answering for about half an hour and did not recover by itself. A server could be stopped by asking for many pages at once: each request got its own thread and its own open database, without a limit, until the process could not open any more files. Clients and compiler workers need no update.

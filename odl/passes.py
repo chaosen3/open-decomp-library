@@ -2,7 +2,7 @@
 
 Generalizes the `c2.dll` compiler-pass index (`odl.c2_passes`) across all major
 compiler families supported by ODL:
-  - `msvc`     — Visual C++ 2003–2012 x86/x64 (`c2.dll`, linked to 10,326 MS-PDB symbols)
+  - `msvc`     — Visual C++ 6.0 to 2019 x86/x64 (`c2.dll`, function names per version in `odl.c2_functions`)
   - `xenon`    — Xbox 360 Xenon PowerPC MSVC (`c2.dll` PPC / VMX128)
   - `mwcc`     — Metrowerks CodeWarrior PowerPC (`mwcc` GameCube & Wii)
   - `ido`      — SGI IDO MIPS (`cfe` / `uopt` / `ugen` / `as1`, N64 5.3–7.1)
@@ -19,6 +19,7 @@ import dataclasses
 import re
 from typing import Any
 
+from . import c2_functions as c2fm
 from . import c2_passes as c2pm
 
 
@@ -57,9 +58,9 @@ FAMILIES: tuple[CompilerFamily, ...] = (
         name="MSVC c2.dll (x86 / x64)",
         short_name="MSVC c2.dll",
         question_title="Why Did MSVC Do That?",
-        subtitle="Visual C++ 2003–2012 x86/x64 backend passes cross-linked to public Microsoft PDB symbols (`c2.dll 17.00.61030`).",
-        eras="MSVC 7.1 (2003) – 17.00 (2012)",
-        provenance="Public Microsoft PDB metadata via NoahBPeterson/MSVC-2012-Decomp (`msvc2012-c2`).",
+        subtitle="Visual C++ 6.0 to 2019 x86/x64 backend passes. The steps and their function names were checked in Microsoft's public symbol files of six versions from 2005 to 2019; 6.0 and 2003 have none.",
+        eras="Visual C++ 6.0 (12.00) – 2019 (19.29)",
+        provenance="Public Microsoft PDB metadata: 2012 x64 via NoahBPeterson/MSVC-2012-Decomp (`msvc2012-c2`), other versions from Microsoft's symbol server.",
         facts_project="msvc2012-c2",
         default_tpl="x64/msvc-17.00",
     ),
@@ -574,23 +575,14 @@ def detect_claim_family(claim: dict[str, Any]) -> str | None:
     return None
 
 
-def _serialize_pass_hit(p: CompilerPass, *, score: int, reasons: list[str]) -> dict[str, Any]:
+def _serialize_pass_hit(p: CompilerPass, *, claim: dict[str, Any], score: int, reasons: list[str]) -> dict[str, Any]:
+    """One matched pass. An MSVC pass carries only the functions and object files its compiler has."""
     fam = FAMILY_BY_ID[p.family]
-    units_out = []
-    for u in p.units:
-        if fam.facts_project:
-            units_out.append({"unit": u, "href": f"/facts?project={fam.facts_project}&unit={u}"})
-        else:
-            units_out.append({"unit": u, "href": ""})
-    anchors_out = [
-        {
-            "va": va,
-            "name": nm,
-            "unit": u,
-            "href": f"/fn/{va}?project={fam.facts_project}" if fam.facts_project else "",
-        }
-        for va, nm, u in p.anchor_symbols
-    ]
+    if p.family == "msvc":
+        own = c2fm.in_compiler(p.anchor_symbols, p.units, c2fm.compiler_of(claim))
+        own["unit_links"] = c2fm.unit_links(own["units"], own["functions_from"])
+    else:
+        own = {"units": list(p.units), "unit_links": [{"unit": u, "href": ""} for u in p.units], "anchor_symbols": []}
     return {
         "id": p.id,
         "family": p.family,
@@ -602,9 +594,7 @@ def _serialize_pass_hit(p: CompilerPass, *, score: int, reasons: list[str]) -> d
         "summary": p.summary,
         "eras": p.eras,
         "flags": list(p.flags),
-        "units": list(p.units),
-        "unit_links": units_out,
-        "anchor_symbols": anchors_out,
+        **own,
         "href": f"/passes#{p.id}",
         "c2_href": f"/c2-passes#{p.id}" if p.family == "msvc" else "",
         "score": score,
@@ -653,7 +643,7 @@ def match_claim_passes(claim: dict[str, Any], *, max_passes: int = 3) -> list[di
 
     scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
     return [
-        _serialize_pass_hit(p, score=score, reasons=reasons)
+        _serialize_pass_hit(p, claim=claim, score=score, reasons=reasons)
         for score, _neg, p, reasons in scored[: max(1, max_passes)]
     ]
 
@@ -728,19 +718,8 @@ def build_pass_atlas(
             "summary": p.summary,
             "eras": p.eras,
             "flags": list(p.flags),
-            "units": [
-                {"unit": u, "href": f"/facts?project={fam.facts_project}&unit={u}" if fam.facts_project else ""}
-                for u in p.units
-            ],
-            "anchor_symbols": [
-                {
-                    "va": va,
-                    "name": nm,
-                    "unit": u,
-                    "href": f"/fn/{va}?project={fam.facts_project}" if fam.facts_project else "",
-                }
-                for va, nm, u in p.anchor_symbols
-            ],
+            "units": c2pm.reference_units(p) if p.family == "msvc" else [{"unit": u, "href": ""} for u in p.units],
+            "anchor_symbols": c2pm.reference_functions(p) if p.family == "msvc" else [],
             "symptoms": list(p.symptoms),
             "patterns": list(p.patterns),
             "claim_count": len(clist),

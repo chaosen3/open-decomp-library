@@ -408,6 +408,7 @@
     var c2b = mk("div", "body");
 
     if (c2Hits.length) {
+      var notesShown = [];
       c2Hits.forEach(function (hp) {
         var hb = mk("div", "c2-hit");
         var hh = mk("div", "c2-hit-head");
@@ -422,8 +423,8 @@
         var anchors = (hp.anchor_symbols || []).slice(0, 3);
         if (anchors.length) {
           anchors.forEach(function (s) {
-            var sa = mk("a", "c2-sym");
-            sa.href = s.href;
+            var sa = mk(s.href ? "a" : "span", "c2-sym");
+            if (s.href) { sa.href = s.href; }
             sa.appendChild(mk("span", "mono", s.name));
             sa.appendChild(mk("span", "c2-va", s.va));
             symsRow.appendChild(sa);
@@ -437,6 +438,10 @@
           });
         }
         hb.appendChild(symsRow);
+        if (hp.functions_note && notesShown.indexOf(hp.functions_note) < 0) {
+          notesShown.push(hp.functions_note);
+          hb.appendChild(mk("div", "small muted", hp.functions_note));
+        }
         c2b.appendChild(hb);
       });
     }

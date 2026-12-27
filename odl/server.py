@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 from typing import Any
 
-from . import backup as backupm, bisect as bisectm, brief as briefm, c2_passes as c2pm, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
+from . import backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
@@ -298,6 +298,32 @@ def _short_kit(kit_version: str) -> str:
 def _code_spans(text: str) -> str:
     """Escape text and convert inline `code` spans to <code class="mono"> safely."""
     return re.sub(r"`([^`]+)`", r'<code class="mono">\1</code>', ui.esc(text))
+
+
+# On the pages about passes: what the addresses and years beside a function name mean.
+REFERENCE_FUNCTIONS = "MS-PDB Entry Points (2012 x64 addresses; years: versions that have the function)"
+
+
+def _versions(item: dict[str, Any]) -> str:
+    return f' <span class="c2-va">· {ui.esc(item["versions"])}</span>' if item.get("versions") else ""
+
+
+def _unit_pills(units: list[dict[str, str]]) -> str:
+    """Object files of a compiler pass. Only those of the 2012 x64 back end have a page to link to."""
+    return "".join(
+        f'<a class="pill sec mono" href="{ui.esc(u["href"])}">{ui.esc(u["unit"])}{_versions(u)}</a>' if u["href"]
+        else f'<span class="pill sec mono">{ui.esc(u["unit"])}{_versions(u)}</span>'
+        for u in units
+    )
+
+
+def _function_pills(functions: list[dict[str, str]]) -> str:
+    """Functions of a compiler pass, linked where they have a page (2012 x64 only)."""
+    out = []
+    for s in functions:
+        inner = f'<span class="mono">{ui.esc(s["name"])}</span><span class="c2-va">{ui.esc(s["va"])}</span>{_versions(s)}'
+        out.append(f'<a class="c2-sym" href="{ui.esc(s["href"])}">{inner}</a>' if s["href"] else f'<span class="c2-sym">{inner}</span>')
+    return "".join(out)
 
 
 def safe_next(p: str | None) -> str:
@@ -776,12 +802,7 @@ class LibraryApp:
             cid = str(data.get("claim_id") or "").strip()
             if cid:
                 c = store.get_claim(conn, cid)
-                return {
-                    "target": "c2.dll 17.00.61030",
-                    "claim_id": c["id"],
-                    "title": c["title"],
-                    "passes": c2pm.match_claim_passes(c, max_passes=5),
-                }
+                return c2pm.claim_passes(c)
             idx = self.c2_pass_index(conn)
             pid = str(data.get("pass_id") or "").strip().lower()
             if pid:
@@ -2084,18 +2105,9 @@ class LibraryApp:
             fam_meta = passm.FAMILY_BY_ID[fam_id]
             pass_blocks = []
             for hp in pass_hits:
-                u_pills = "".join(
-                    (f'<a class="pill sec mono" href="{ui.esc(ul["href"])}">{ui.esc(ul["unit"])}</a>'
-                     if ul["href"]
-                     else f'<span class="pill sec mono">{ui.esc(ul["unit"])}</span>')
-                    for ul in hp["unit_links"]
-                )
+                u_pills = _unit_pills(hp["unit_links"])
                 f_pills = "".join(f'<span class="pill mono">{ui.esc(fl)}</span>' for fl in hp.get("flags") or ())
-                s_pills = "".join(
-                    f'<a class="c2-sym" href="{ui.esc(s["href"])}"><span class="mono">{ui.esc(s["name"])}</span>'
-                    f'<span class="c2-va">{ui.esc(s["va"])}</span></a>'
-                    for s in hp["anchor_symbols"]
-                )
+                s_pills = _function_pills(hp["anchor_symbols"])
                 r_pills = "".join(f'<span class="pill">{ui.esc(r)}</span>' for r in hp["reasons"])
                 pass_href = hp["c2_href"] or hp["href"]
                 anchor_row = (
@@ -2106,6 +2118,12 @@ class LibraryApp:
                     f'<div class="c2-meta-row"><span class="c2-k">Relevant Flags</span><div class="c2-syms">{f_pills}</div></div>'
                     if f_pills and not s_pills else ""
                 )
+                if fam_id == "msvc" and hp["functions_known"] and not s_pills:
+                    anchor_row = f'<p class="small muted">{ui.esc(hp["functions_note"])}</p>'
+                units_row = (
+                    f'<div class="c2-meta-row"><span class="c2-k">{"Units" if fam_id == "msvc" else "Pipeline Passes"}</span><div class="c2-syms">{u_pills}</div></div>'
+                    if u_pills else ""
+                )
                 pass_blocks.append(
                     '<div class="c2-hit">'
                     '<div class="c2-hit-head">'
@@ -2113,15 +2131,15 @@ class LibraryApp:
                     f'<span class="c2-hit-tags"><span class="pill sec">{ui.esc(hp["stage"])}</span>{r_pills}</span>'
                     '</div>'
                     f'<p class="small">{_code_spans(hp["summary"])}</p>'
-                    f'<div class="c2-meta-row"><span class="c2-k">{"Units" if fam_id == "msvc" else "Pipeline Passes"}</span><div class="c2-syms">{u_pills}</div></div>'
-                    f'{anchor_row}{flags_row}'
+                    f'{units_row}{anchor_row}{flags_row}'
                     '</div>'
                 )
             if fam_id == "msvc":
-                head_sub = "(c2.dll 17.00.61030)"
+                own_compiler = c2fm.compiler_of(c)
+                head_sub = f"({own_compiler.label})" if own_compiler.named else "(c2.dll)"
                 head_btn = '<a class="btn sm" href="/c2-passes">All 12 passes &rarr;</a>'
                 foot_note = (
-                    'Clean-room cross-link to public Microsoft PDB symbols from '
+                    'Clean-room cross-link to public Microsoft PDB symbols. The 2012 x64 functions have pages of their own on '
                     '<a href="/shelf/msvc2012-c2">msvc2012-c2</a> (NoahBPeterson/MSVC-2012-Decomp) · '
                     '<a href="/passes">Full Multi-Compiler Pass Atlas</a>.'
                 )
@@ -2130,17 +2148,11 @@ class LibraryApp:
                 head_btn = f'<a class="btn sm" href="/passes?family={ui.esc(fam_id)}">{ui.esc(fam_meta.short_name)} Atlas &rarr;</a>'
                 foot_note = f'Clean-room compiler pass reference: {_code_spans(fam_meta.provenance)} <a href="/passes">Browse all {len(passm.FAMILIES)} compiler backends</a>.'
             # The passes are picked by the claim's symptoms and keywords, not measured against it, and
-            # the MSVC notes describe one compiler build: say both, so the card is not read as proof.
-            ver_secs = [s for s in c["sections"] if "/" in s and not s.startswith("mw/") and re.search(r"\d", s.split("/", 1)[1])]
-            other_build = fam_id == "msvc" and ver_secs and not any("17.00" in s for s in ver_secs)
+            # function names differ between versions: say both, so the card is not read as proof.
             match_note = (
                 '<p class="small">Related compiler passes, matched to this claim by its symptoms and keywords. '
                 'They are background reading, not a measurement of this claim.'
-                + (
-                    f' The notes describe c2.dll 17.00.61030 (Visual C++ 2012); this claim is about '
-                    f'<span class="mono">{ui.esc(", ".join(ver_secs[:2]))}</span>, so details may differ.'
-                    if other_build else ""
-                )
+                + (f" {ui.esc(c2fm.source_note(own_compiler))}" if fam_id == "msvc" else "")
                 + '</p>'
             )
             c2_html = (
@@ -2730,7 +2742,7 @@ class LibraryApp:
             {"label": "Core Backend Passes", "value": idx["pass_count"], "sub": "ncolor · stackpack · ehexcept · lower", "tone": "accent"},
             {"label": "Linked ODL Claims", "value": idx["linked_claims"], "sub": "MSVC x86/x64 claims mapped live", "tone": "good", "href": "/catalog?isa=x64-msvc"},
             {"label": "c2.dll PDB Symbols", "value": c2_fn_cnt if c2_fn_cnt else "—", "sub": "212 .obj units · MSVC-2012-Decomp", "href": "/facts?project=msvc2012-c2"},
-            {"label": "Backend Family", "value": "MSVC 03–12", "sub": "x86 & x64 c2.dll codegen lineage", "tone": "warn"},
+            {"label": "Backends Checked", "value": len(idx["functions_checked_in"]), "sub": "Visual C++ 2005 to 2019, x86 & x64", "tone": "warn"},
         ])
 
         jump_chips = '<a class="chip" href="/c2-passes">&larr; All 12 passes</a>' if pid_q else "".join(
@@ -2740,15 +2752,8 @@ class LibraryApp:
 
         pass_cards = []
         for p in shown_passes:
-            u_pills = "".join(
-                f'<a class="pill sec mono" href="{ui.esc(u["href"])}">{ui.esc(u["unit"])}</a>'
-                for u in p["units"]
-            )
-            s_pills = "".join(
-                f'<a class="c2-sym" href="{ui.esc(s["href"])}"><span class="mono">{ui.esc(s["name"])}</span>'
-                f'<span class="c2-va">{ui.esc(s["va"])}</span></a>'
-                for s in p["anchor_symbols"]
-            )
+            u_pills = _unit_pills(p["units"])
+            s_pills = _function_pills(p["anchor_symbols"])
             if p["claims"]:
                 cl_rows = []
                 shown_claims = p["claims"] if pid_q else p["claims"][:PASS_LIST]
@@ -2780,14 +2785,14 @@ class LibraryApp:
                 f'<p>{_code_spans(p["summary"])}</p>'
                 f'<div class="small muted">Applies to: {_code_spans(p["msvc_eras"])}</div>'
                 f'<div class="c2-meta-row"><span class="c2-k">c2.dll Units (.obj)</span><div class="c2-syms">{u_pills}</div></div>'
-                f'<div class="c2-meta-row"><span class="c2-k">MS-PDB Entry Points</span><div class="c2-syms">{s_pills}</div></div>'
+                f'<div class="c2-meta-row"><span class="c2-k">{REFERENCE_FUNCTIONS}</span><div class="c2-syms">{s_pills}</div></div>'
                 f'<div class="c2-meta-row"><span class="c2-k">Linked ODL Claims</span>{claims_html}</div>'
                 '</div></article>'
             )
 
         body = (
             '<div class="head"><div><h1>c2.dll Backend Passes — Why Did MSVC Do That?</h1>'
-            '<div class="sub">Clean-room cross-index connecting verified MSVC x86/x64 claims in ODL directly to Visual C++ 2012 backend (<code class="mono">c2.dll 17.00.61030</code>) translation units and Microsoft published PDB entry points.</div></div>'
+            '<div class="sub">Clean-room cross-index connecting verified MSVC x86/x64 claims in ODL directly to Visual C++ backend (<code class="mono">c2.dll</code>) translation units and Microsoft published PDB entry points.</div></div>'
             '<div class="side">'
             '<a class="btn sm" href="/passes">All 6 Compilers &rarr;</a>'
             '<a class="btn sm" href="/facts?project=msvc2012-c2">c2.dll Symbols &rarr;</a>'
@@ -2795,6 +2800,9 @@ class LibraryApp:
             '<a class="btn sm" href="/api/v1/c2_passes">JSON</a>'
             '</div></div>'
             f'{stats}'
+            '<div class="notice"><strong>Versions:</strong> functions, units, and addresses here are those of Visual C++ 2012 x64 (<code class="mono">c2.dll 17.00.61030</code>). '
+            'The years beside a name are the versions whose public symbol file has it. Read so far: 2005 and 2008 SP1 (x86), and 2012, 2015, 2017, and 2019 (x86 and x64). '
+            'Visual C++ 6.0 and 2003 have no public symbol file; 2010 and 2013 were not read. Each claim shows only the functions its own compiler has.</div>'
             '<div class="notice"><strong>Clean-room provenance:</strong> symbol names, <code class="mono">.obj</code> units, and virtual addresses are indexed strictly from public Microsoft PDB metadata (<a href="/shelf/msvc2012-c2">NoahBPeterson/MSVC-2012-Decomp</a>) — zero binary bytes, disassembly, or proprietary source code.</div>'
             f'<div class="chips" role="navigation" aria-label="Jump to compiler pass">{jump_chips}</div>'
             f'<div class="c2-pass-list">{"".join(pass_cards)}</div>'
@@ -2842,18 +2850,9 @@ class LibraryApp:
         pass_cards = []
         for p in atlas["passes"]:
             fam = passm.FAMILY_BY_ID[p["family"]]
-            u_pills = "".join(
-                (f'<a class="pill sec mono" href="{ui.esc(u["href"])}">{ui.esc(u["unit"])}</a>'
-                 if u["href"]
-                 else f'<span class="pill sec mono">{ui.esc(u["unit"])}</span>')
-                for u in p["units"]
-            )
+            u_pills = _unit_pills(p["units"])
             f_pills = "".join(f'<span class="pill mono">{ui.esc(fl)}</span>' for fl in p["flags"])
-            s_pills = "".join(
-                f'<a class="c2-sym" href="{ui.esc(s["href"])}"><span class="mono">{ui.esc(s["name"])}</span>'
-                f'<span class="c2-va">{ui.esc(s["va"])}</span></a>'
-                for s in p["anchor_symbols"]
-            )
+            s_pills = _function_pills(p["anchor_symbols"])
             if p["claims"]:
                 cl_rows = []
                 for cl in p["claims"]:
@@ -2877,7 +2876,7 @@ class LibraryApp:
 
             ct_cls = "ok" if p["claim_count"] > 0 else ""
             anchor_row = (
-                f'<div class="c2-meta-row"><span class="c2-k">MS-PDB Entry Points</span><div class="c2-syms">{s_pills}</div></div>'
+                f'<div class="c2-meta-row"><span class="c2-k">{REFERENCE_FUNCTIONS}</span><div class="c2-syms">{s_pills}</div></div>'
                 if s_pills else ""
             )
             flags_row = (
@@ -4397,13 +4396,7 @@ def make_handler(app: LibraryApp):
                     cid_q = (query.get("claim_id") or [""])[0].strip()
                     if cid_q:
                         c = store.get_claim(conn, cid_q)
-                        return self._send_json(200, {
-                            "ok": True,
-                            "target": "c2.dll 17.00.61030",
-                            "claim_id": c["id"],
-                            "title": c["title"],
-                            "passes": c2pm.match_claim_passes(c, max_passes=5),
-                        })
+                        return self._send_json(200, {"ok": True, **c2pm.claim_passes(c)})
                     idx = app.c2_pass_index(conn)
                     pid_q = (query.get("pass_id") or [""])[0].strip().lower()
                     if pid_q:

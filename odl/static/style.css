@@ -1027,7 +1027,7 @@ pre code { background: none; padding: 0; border: 0; font-size: inherit; color: i
   border: 1px solid var(--line-strong); background: var(--page); color: var(--ink);
   padding: 0.22rem 0.55rem; font-size: 0.75rem; text-decoration: none;
 }
-.c2-sym:hover { border-color: var(--accent); color: var(--accent-ink); text-decoration: none; }
+a.c2-sym:hover { border-color: var(--accent); color: var(--accent-ink); text-decoration: none; }
 .c2-va { font-family: var(--font-mono); font-size: 0.69rem; color: var(--ink-3); }
 .c2-claims { display: grid; gap: 0.32rem; }
 .c2-claim {

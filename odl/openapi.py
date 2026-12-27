@@ -51,7 +51,7 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
         },
         "/api/v1/c2_passes": {
             "get": {
-                "summary": "Visual C++ 2012 c2.dll backend pass index linked to MS-PDB entry points",
+                "summary": "Visual C++ c2.dll backend pass index linked to MS-PDB entry points, with the versions that have each one",
                 "tags": ["Compiler Passes"],
                 "responses": {"200": {"description": "c2.dll pass index JSON"}},
             }

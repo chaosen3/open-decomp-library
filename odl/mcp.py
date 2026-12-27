@@ -151,7 +151,7 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
         "type": "object", "properties": {"toolchain": {"type": "string"}, "limit": {"type": "integer"}},
     }),
     "list_workers": ("List live air-gapped compiler verification farm nodes, registered toolchains, and recent checks.", GENERIC),
-    "list_c2_passes": ("Which Visual C++ 2012 backend (c2.dll 17.00.61030) pass causes an effect. Without arguments: a short index. With claim_id or pass_id: summary, .obj units, and entry points.", {
+    "list_c2_passes": ("Which Visual C++ backend (c2.dll) pass causes an effect. Without arguments: a short index. With claim_id: summary, .obj units, and entry points in the claim's own compiler. With pass_id: the 2012 x64 entry points and the versions that have them.", {
         "type": "object",
         "properties": {
             "claim_id": {"type": "string", "description": "Optional claim ID (e.g. L0001) to inspect its matching c2.dll backend passes"},
