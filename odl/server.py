@@ -188,10 +188,8 @@ def _read_cookies(headers) -> dict[str, str]:
 
 def _read_prefs(headers) -> tuple[str, str]:
     ck = _read_cookies(headers)
-    raw_t = (ck.get("odl_theme") or "enclave").strip().lower()
-    legacy = {"dark": "enclave", "paper": "enclave", "light": "enclave", "robco": "green"}
-    raw_t = legacy.get(raw_t, raw_t)
-    theme = raw_t if raw_t in ("enclave", "amber", "green") else "enclave"
+    raw_t = (ck.get("odl_theme") or "glacier").strip().lower()
+    theme = raw_t if raw_t in ("glacier", "steel", "copper") else "glacier"
     return theme, "standard"
 
 
@@ -1026,37 +1024,41 @@ class LibraryApp:
             ct = f' <span class="badge-ct">{count:,}</span>' if count is not None else ""
             return f'<li><a href="{href}"{cur}>{ui.esc(label)}{ct}</a></li>'
 
-        nav_html = (
+        nav_main = (
             nav_a("/", "Projects", "shelves")
             + nav_a("/catalog", "Catalog", "catalog", c_cnt)
-            + (nav_a(f"/catalog?author={urllib.parse.quote(str(user['login']))}", "My claims", "myclaims") if user else "")
-            + nav_a("/search", "Search/Diff", "search")
+            + nav_a("/search", "Search & Diff", "search")
             + nav_a("/playground", "Playground", "playground")
-            + nav_a("/sections", "Sections", "sections", s_cnt)
-            + nav_a("/roadmaps", "Roadmaps", "roadmaps", r_cnt)
-            + (nav_a("/facts", "Symbols", "facts", facts_cnt) if facts_meta else "")
-            + nav_a("/workers", "Workers", "workers", live_worker_cnt if live_worker_cnt > 0 else None)
+            + (nav_a("/facts", "Symbols", "facts") if facts_meta else "")
+            + nav_a("/workers", "Compilers", "workers", live_worker_cnt if live_worker_cnt > 0 else None)
+        )
+        nav_aux = (
+            nav_a("/sections", "Sections", "sections")
+            + nav_a("/roadmaps", "Roadmaps", "roadmaps")
             + '<li class="sep" aria-hidden="true"></li>'
             + nav_a("/rubric", "Rubric", "rubric")
             + nav_a("/start.md", "start.md", "start")
         )
-        if user:
-            nav_html += nav_a("/keys", "API Keys", "keys")
-            if user.get("is_admin"):
-                nav_html += nav_a("/audit", "Audit", "audit")
 
-        t_enclave = "true" if theme not in ("amber", "green") else "false"
-        t_amber = "true" if theme == "amber" else "false"
-        t_green = "true" if theme == "green" else "false"
+        t_glacier = "true" if theme not in ("steel", "copper") else "false"
+        t_steel = "true" if theme == "steel" else "false"
+        t_copper = "true" if theme == "copper" else "false"
 
         if user:
+            admin_drop = '<a href="/audit">Audit log</a>' if user.get("is_admin") else ""
             auth_html = (
                 '<span class="who">'
                 '<a class="btn primary sm" href="/new">+ New claim</a>'
-                f'<a class="pill sec" href="/catalog?author={ui.esc(urllib.parse.quote(str(user["login"])))}">{ui.esc(user["login"])}</a>'
+                '<details class="user-menu">'
+                f'<summary>{ui.esc(user["login"])}</summary>'
+                '<div class="user-drop">'
+                f'<a href="/catalog?author={ui.esc(urllib.parse.quote(str(user["login"])))}">My claims</a>'
+                '<a href="/keys">API keys</a>'
+                f'{admin_drop}'
+                '<div class="drop-sep" aria-hidden="true"></div>'
                 f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{ui.esc(user["csrf"])}">'
-                '<button type="submit" class="btn sm">Sign out</button></form>'
-                '</span>'
+                '<button type="submit">Sign out</button></form>'
+                '</div></details></span>'
             )
         else:
             auth_html = '<a class="btn primary sm" href="/login">Sign in</a>'
@@ -1090,38 +1092,44 @@ class LibraryApp:
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
-  <div class="bar">
-    <a class="brand" href="/">
-      <span class="brand-mark"><img src="{ui.esc(self.asset_url('apple-touch-icon.png'))}" alt="" width="40" height="40"></span>
-      <span class="brand-text">
-        <span class="name">{ui.esc(p.title)}</span>
-        <span class="tag2">{ui.esc(p.subtitle or 'Open Decompilation Library')}</span>
-      </span>
-    </a>
-    <div class="tools">
-      <button type="button" class="kbtn" data-open-palette>Jump <kbd>Ctrl K</kbd></button>
-      <div class="seg" role="group" aria-label="Terminal theme">
-        <button type="button" data-set-theme="enclave" aria-pressed="{t_enclave}">Blue</button>
-        <button type="button" data-set-theme="amber" aria-pressed="{t_amber}">Amber</button>
-        <button type="button" data-set-theme="green" aria-pressed="{t_green}">Green</button>
+  <div class="top-inner">
+    <div class="bar">
+      <a class="brand" href="/">
+        <span class="brand-mark"><img src="{ui.esc(self.asset_url('apple-touch-icon.png'))}" alt="" width="36" height="36"></span>
+        <span class="brand-text">
+          <span class="name">{ui.esc(p.title)}</span>
+          <span class="tag2">{ui.esc(p.subtitle or 'Compiler-Verified Codegen Commons')}</span>
+        </span>
+      </a>
+      <div class="tools">
+        <button type="button" class="kbtn" data-open-palette>Jump <kbd>Ctrl K</kbd></button>
+        <div class="seg" role="group" aria-label="Colour theme">
+          <button type="button" data-set-theme="glacier" aria-pressed="{t_glacier}">Glacier</button>
+          <button type="button" data-set-theme="steel" aria-pressed="{t_steel}">Steel</button>
+          <button type="button" data-set-theme="copper" aria-pressed="{t_copper}">Copper</button>
+        </div>
+        {auth_html}
       </div>
-      {auth_html}
     </div>
+    <nav class="views" aria-label="Primary"><ul>{nav_main}</ul><ul class="views-aux">{nav_aux}</ul></nav>
   </div>
-  <nav class="views" aria-label="Primary"><ul>{nav_html}</ul></nav>
 </header>
 <main id="main" tabindex="-1">{notice_html}{body_html}</main>
 <footer class="pip-status" aria-label="Library status">
-  <div class="pip-bar">
-    <a class="pip-cell" href="/catalog"><span>CLAIMS</span><strong>{c_cnt:04d}</strong></a>
-    <a class="pip-cell cert" href="/catalog"><span>VERIFIED</span><strong>{mc_cnt}/{c_cnt}</strong></a>
-    <a class="pip-cell" href="/roadmaps"><span>ROADMAPS</span><strong>{r_cnt:02d}</strong></a>
-    {f'<a class="pip-cell good" href="/facts"><span>SYMBOLS</span><strong>{facts_cnt:,}</strong></a>' if facts_cnt is not None else f'<a class="pip-cell" href="/sections"><span>SECTIONS</span><strong>{s_cnt:02d}</strong></a>'}
-    <span class="pip-cell grow"><a href="/playground">PLAYGROUND</a> · <a href="/workers">WORKERS</a> · <a href="/passes">PASS ATLAS</a> · <a href="/c2-passes">C2 PASSES</a> · <a href="/docs">API / OPENAPI</a> · <a href="/skill.md">SKILL.MD</a> · <a href="/feed.xml">ATOM</a> · <a href="/export/bundle.json">SYNC BUNDLE</a> · <a href="/start.md">MCP /mcp</a></span>
-  </div>
-  <div class="pip-subfoot">
-    <span>THE OPEN DECOMPILATION LIBRARY // PROFILE {ui.esc(p.id).upper()} // ZERO-LEAK CLEAN ROOM</span>
-    <span>TYPESET IN <a href="/static/fonts/Katagami-OFL.txt">KATAGAMI</a> &amp; <a href="/static/fonts/IoskeleyMono-OFL.txt">IOSKELEY MONO</a> (SIL OFL 1.1)</span>
+  <div class="pip-inner">
+    <div class="pip-bar">
+      <div class="pip-stats">
+        <a class="pip-cell" href="/catalog"><span>CLAIMS</span><strong>{c_cnt:,}</strong></a>
+        <a class="pip-cell cert" href="/catalog"><span>VERIFIED</span><strong>{mc_cnt}/{c_cnt}</strong></a>
+        <a class="pip-cell" href="/roadmaps"><span>ROADMAPS</span><strong>{r_cnt}</strong></a>
+        {f'<a class="pip-cell good" href="/facts"><span>SYMBOLS</span><strong>{facts_cnt:,}</strong></a>' if facts_cnt is not None else f'<a class="pip-cell" href="/sections"><span>SECTIONS</span><strong>{s_cnt}</strong></a>'}
+      </div>
+      <div class="pip-cell grow"><a href="/playground">Playground</a><a href="/workers">Compilers</a><a href="/passes">Pass Atlas</a><a href="/c2-passes">c2 Passes</a><a href="/docs">API</a><a href="/skill.md">skill.md</a><a href="/feed.xml">Atom</a><a href="/export/bundle.json">Bundle</a><a href="/start.md">MCP</a></div>
+    </div>
+    <div class="pip-subfoot">
+      <span>The Open Decompilation Library · {ui.esc(p.id)} · zero-leak clean room</span>
+      <span>Typeset in <a href="/static/fonts/Katagami-OFL.txt">Katagami</a> &amp; <a href="/static/fonts/IoskeleyMono-OFL.txt">Ioskeley Mono</a> (SIL OFL 1.1)</span>
+    </div>
   </div>
 </footer>
 <dialog id="odl-palette" class="palette" aria-label="Quick jump">
@@ -1454,7 +1462,14 @@ class LibraryApp:
             for slug in pr.inherits_sections:
                 sec_proj_map.setdefault(slug, []).append(short)
 
-        # 1. Pip-Boy Split-Pane Project Archive Selector (ZERO SaaS cards!)
+        mw_names = {
+            "mw/havok": "Havok", "mw/gamebryo": "Gamebryo", "mw/scaleform": "Scaleform",
+            "mw/umbra": "Umbra", "mw/renderware": "RenderWare 4", "mw/eastl": "EASTL",
+            "mw/idtech3": "id Tech 3 / Raven", "mw/dinkumware": "Dinkumware",
+        }
+        proj_facts_map = {d["project"]: d["functions"] for d in factsm.list_facts_dbs(self.facts_path)} if self.facts_path else {}
+
+        # 1. Split-Pane Project Workspace + Live Dossier
         proj_rows = []
         proj_meta_list = []
         plat_counts: dict[str, int] = {}
@@ -1463,6 +1478,15 @@ class LibraryApp:
             inh = len(_project_applicable_claims(pr, claims))
             tc_list = [s["slug"] for s in pr.sections if s.get("kind") == "toolchain" and s.get("version")]
             tc_label = " + ".join(tc_list[:2]) or pr.default_isa
+            mw_pairs = [
+                (mw_names.get(slug, slug.split("/", 1)[-1].title()), slug)
+                for slug in pr.inherits_sections
+                if slug.startswith("mw/")
+            ]
+            mw_links_attr = "|".join(f"{lbl}={slug}" for lbl, slug in mw_pairs)
+            flags_def = str((pr.flag_variants or {}).get("default") or "—")
+            syms_n = proj_facts_map.get(pr.id)
+            syms_txt = f"{syms_n:,}" if syms_n else ""
             access = (
                 "STATIC RECOMP" if "recomp" in (pr.source_status or "").lower()
                 else ("SOURCE REF" if pr.source_status else ("PRIVATE" if not pr.public_read else "OPEN"))
@@ -1475,28 +1499,36 @@ class LibraryApp:
             sel_attr = "true" if idx == 0 else "false"
             proj_meta_list.append({
                 "id": pr.id, "name": name, "ver": ver, "access": access,
-                "tc": tc_label, "isa": pr.default_isa, "mw": stack_summary,
-                "oracles": oracles, "claims": inh, "pct": pct, "href": f"/shelf/{pr.id}",
+                "tc": tc_label, "isa": pr.default_isa, "mw": stack_summary, "mw_pairs": mw_pairs,
+                "oracles": oracles, "flags": flags_def, "syms": syms_txt,
+                "claims": inh, "pct": pct, "href": f"/shelf/{pr.id}",
             })
             proj_rows.append(
                 f'<a class="term-item" href="/shelf/{ui.esc(pr.id)}" role="option" aria-selected="{sel_attr}" '
                 f'data-proj-item data-plat="{ui.esc(plat)}" data-name="{ui.esc(name)}" data-ver="{ui.esc(ver)}" data-access="{ui.esc(access)}" '
                 f'data-tc="{ui.esc(tc_label)}" data-isa="{ui.esc(pr.default_isa)}" data-mw="{ui.esc(stack_summary)}" '
-                f'data-oracles="{ui.esc(oracles)}" data-claims="{inh:,}" data-pct="{pct}" data-pid="{ui.esc(pr.id)}" '
+                f'data-mw-links="{ui.esc(mw_links_attr)}" data-oracles="{ui.esc(oracles)}" data-flags="{ui.esc(flags_def)}" '
+                f'data-syms="{ui.esc(syms_txt)}" data-claims="{inh:,}" data-pct="{pct}" data-pid="{ui.esc(pr.id)}" '
                 f'data-filter="{ui.esc(flt_txt)}">'
-                '<span class="ti-ptr" aria-hidden="true">&gt;</span>'
+                '<span class="ti-ptr" aria-hidden="true">&rsaquo;</span>'
                 f'<span class="ti-name">{ui.esc(name)}</span>'
                 f'<span class="ti-meta">{ui.esc(ver or pr.default_isa)}</span>'
-                f'<span class="ti-ct">{inh:02d}</span>'
+                f'<span class="ti-ct">{inh:,}</span>'
                 '</a>'
             )
 
         fp = proj_meta_list[0] if proj_meta_list else {
             "id": "commons", "name": "Commons", "ver": "", "access": "OPEN",
-            "tc": "multi-compiler", "isa": "x64-msvc", "mw": "—", "oracles": "—",
+            "tc": "multi-compiler", "isa": "x64-msvc", "mw": "—", "mw_pairs": [],
+            "oracles": "—", "flags": "—", "syms": "",
             "claims": len(claims), "pct": 100, "href": "/catalog",
         }
         fp_acc_cls = "accent" if fp["access"] in ("SOURCE REF", "STATIC RECOMP") else ("ok" if fp["access"] == "OPEN" else "warn")
+        fp_mw_html = (
+            "".join(f'<a class="pill" href="/catalog?section={ui.esc(slug)}">{ui.esc(lbl)}</a>' for lbl, slug in fp["mw_pairs"])
+            if fp["mw_pairs"] else ui.esc(fp["mw"])
+        )
+        fp_syms_hidden = "" if fp["syms"] else " hidden"
         plat_btns = [f'<button type="button" data-proj-plat="all" aria-pressed="true">All ({len(proj_rows)})</button>']
         for pkey, plbl in (
             ("pc", "PC"),
@@ -1510,10 +1542,11 @@ class LibraryApp:
             if pct_n > 0:
                 plat_btns.append(f'<button type="button" data-proj-plat="{pkey}" aria-pressed="false">{plbl} ({pct_n})</button>')
         pip_archives_html = (
+            '<section class="pip-workspace hero-zone">'
             '<div class="term-section-bar">'
             '<div class="term-section-title">'
-            f'<h2>&gt; DECOMPILATION PROJECTS [<span id="odl-proj-count">{len(proj_rows):02d}</span>]</h2>'
-            '<span class="sub">HOVER OR &uarr;/&darr; TO INSPECT · CLICK TO OPEN</span>'
+            f'<span class="eyebrow">Project Profiles · <span id="odl-proj-count">{len(proj_rows):02d}</span> Indexed</span>'
+            '<h2>Decompilation projects</h2>'
             '</div>'
             '<div class="holorack-filters" id="odl-proj-filters" role="group" aria-label="Filter projects by platform">'
             f'{"".join(plat_btns)}'
@@ -1529,36 +1562,45 @@ class LibraryApp:
             '</div>'
             '<section class="pip-dossier" id="odl-proj-dossier" aria-live="polite">'
             '<div class="pip-dos-head">'
+            '<div>'
+            f'<span class="eyebrow">Profile Dossier · <span id="odl-dos-pid">{ui.esc(fp["id"])}</span></span>'
             f'<h3 class="pip-dos-title" id="odl-dos-title">{ui.esc(fp["name"])}</h3>'
+            '</div>'
             '<div class="pip-dos-tags">'
             f'<span class="pill" id="odl-dos-ver">{ui.esc(fp["ver"] or "PC")}</span>'
             f'<span class="pill {fp_acc_cls}" id="odl-dos-access">{ui.esc(fp["access"])}</span>'
             '</div></div>'
             '<div class="pip-dos-body">'
             '<dl class="pip-kv">'
-            f'<dt>TOOLCHAIN</dt><dd id="odl-dos-tc">{ui.esc(fp["tc"])}</dd>'
-            f'<dt>ISA PACK</dt><dd id="odl-dos-isa">{ui.esc(fp["isa"])}</dd>'
-            f'<dt>MIDDLEWARE</dt><dd id="odl-dos-mw">{ui.esc(fp["mw"])}</dd>'
-            f'<dt>ORACLES</dt><dd id="odl-dos-oracles">{ui.esc(fp["oracles"])}</dd>'
-            f'<dt>PROFILE ID</dt><dd id="odl-dos-pid">{ui.esc(fp["id"])}</dd>'
+            f'<dt>Toolchain</dt><dd id="odl-dos-tc">{ui.esc(fp["tc"])}</dd>'
+            f'<dt>ISA pack</dt><dd id="odl-dos-isa">{ui.esc(fp["isa"])}</dd>'
+            f'<dt>Middleware</dt><dd class="mw-chips" id="odl-dos-mw">{fp_mw_html}</dd>'
+            f'<dt>Oracles</dt><dd id="odl-dos-oracles">{ui.esc(fp["oracles"])}</dd>'
+            f'<dt>Default flags</dt><dd id="odl-dos-flags">{ui.esc(fp["flags"])}</dd>'
             '</dl>'
             '<div class="pip-dos-gauge">'
-            '<div class="pip-dos-gauge-row"><span>SHARE OF THE LIBRARY THAT APPLIES</span>'
+            '<div class="pip-dos-gauge-row"><span>Inherited library coverage</span>'
             f'<span id="odl-dos-claims">{fp["claims"]:,} OF {len(claims):,} CLAIMS ({fp["pct"]}%)</span></div>'
             f'<div id="odl-dos-bar">{ui.hbar(fp["claims"], max(1, len(claims)), label="Share of the library that applies", hatched=True, tone="good" if fp["access"] == "OPEN" else "accent")}</div>'
             '</div></div>'
             '<div class="pip-dos-foot">'
-            '<span class="small muted mono">CLEAN-ROOM INHERITED QUIRKS &amp; RUBRIC</span>'
-            f'<a class="btn primary sm" id="odl-dos-open" href="{ui.esc(fp["href"])}">&gt; Open Project</a>'
-            '</div></section></div>'
+            '<div class="dos-links">'
+            f'<a id="odl-dos-rules-link" href="/catalog?isa={ui.esc(fp["isa"])}">{fp["claims"]:,} rules</a>'
+            f'<span id="odl-dos-syms-dot"{fp_syms_hidden}>·</span>'
+            f'<a id="odl-dos-syms-link" href="/facts?project={ui.esc(fp["id"])}"{fp_syms_hidden}>{ui.esc(fp["syms"])} symbols</a>'
+            '<span>·</span>'
+            f'<a id="odl-dos-rubric-link" href="{ui.esc(fp["href"])}">Rubric</a>'
+            '</div>'
+            f'<a class="btn tinted sm" id="odl-dos-open" href="{ui.esc(fp["href"])}">Open project &rarr;</a>'
+            '</div></section></div></section>'
         )
 
         # 2. Claim wall: every claim as one square, grouped by compiler (odl/wall.py)
         bookcase_html = wallm.render_wall(claims, secs, short_kit=_short_kit)
 
-        # 3. Two-Column RobCo Terminal Indexes for Compilers & Middleware (Zero SaaS cards!)
+        # 3. Compact Tabbed "Browse by stack" Supporting Card (Compilers | Middleware)
         tc_rows = []
-        for s in tc_secs:
+        for s in sorted(tc_secs, key=lambda x: (-x["claim_count"], x["slug"])):
             if not s["version"] and any(other["parent_slug"] == s["slug"] for other in tc_secs):
                 continue
             ct = s["claim_count"]
@@ -1568,11 +1610,10 @@ class LibraryApp:
             cov_title = cov_title.replace("Metrowerks CodeWarrior", "CodeWarrior").replace("Visual C++ .NET", "VC .NET")
             flt_txt = f"{s['title']} {s['slug']} {s['isa_pack']} {sh_text}"
             tc_rows.append(
-                f'<a class="term-link-row" href="/catalog?section={ui.esc(s["slug"])}" data-filter="{ui.esc(flt_txt)}">'
-                '<span class="tl-ptr" aria-hidden="true">&gt;</span>'
-                f'<span class="tl-main"><span class="tl-title">{ui.esc(cov_title)} <span class="tl-slug">[{ui.esc(s["slug"])}]</span></span>'
-                f'<span class="tl-sub">{ui.esc(sh_text)}</span></span>'
-                f'<span class="tl-right"><strong>{ct:02d}</strong> CLAIMS</span>'
+                f'<a class="stack-cell" href="/catalog?section={ui.esc(s["slug"])}" data-filter="{ui.esc(flt_txt)}">'
+                f'<span class="stack-main"><span class="stack-name">{ui.esc(cov_title)} <span class="stack-slug">{ui.esc(s["slug"])}</span></span>'
+                f'<span class="stack-sub">{ui.esc(sh_text)}</span></span>'
+                f'<span class="stack-ct">{ct:,}</span>'
                 '</a>'
             )
 
@@ -1585,13 +1626,8 @@ class LibraryApp:
             "mw/eastl": "EA STL containers & allocators",
             "mw/idtech3": "Quake III / Raven Ghoul2 & CGame engine",
         }
-        mw_names = {
-            "mw/havok": "Havok", "mw/gamebryo": "Gamebryo", "mw/scaleform": "Scaleform",
-            "mw/umbra": "Umbra", "mw/renderware": "RenderWare 4", "mw/eastl": "EASTL",
-            "mw/idtech3": "id Tech 3 / Raven",
-        }
         mw_rows = []
-        for s in mw_secs:
+        for s in sorted(mw_secs, key=lambda x: (-x["claim_count"], x["slug"])):
             ct = s["claim_count"]
             sh_projs = sec_proj_map.get(s["slug"]) or []
             sh_label = (f"{len(sh_projs)} projects" if len(sh_projs) > 1
@@ -1600,35 +1636,39 @@ class LibraryApp:
             role_txt = mw_roles.get(s["slug"], s["title"])
             flt_txt = f"{s['title']} {s['slug']} {role_txt} {' '.join(sh_projs)}"
             mw_rows.append(
-                f'<a class="term-link-row" href="/catalog?section={ui.esc(s["slug"])}" data-filter="{ui.esc(flt_txt)}">'
-                '<span class="tl-ptr" aria-hidden="true">&gt;</span>'
-                f'<span class="tl-main"><span class="tl-title">{ui.esc(short_mw)} <span class="tl-slug">[{ui.esc(s["slug"])}]</span></span>'
-                f'<span class="tl-sub">{ui.esc(role_txt)} · {ui.esc(sh_label)}</span></span>'
-                f'<span class="tl-right"><strong>{ct:02d}</strong> CLAIMS</span>'
+                f'<a class="stack-cell" href="/catalog?section={ui.esc(s["slug"])}" data-filter="{ui.esc(flt_txt)}">'
+                f'<span class="stack-main"><span class="stack-name">{ui.esc(short_mw)} <span class="stack-slug">{ui.esc(s["slug"])}</span></span>'
+                f'<span class="stack-sub">{ui.esc(role_txt)} · {ui.esc(sh_label)}</span></span>'
+                f'<span class="stack-ct">{ct:,}</span>'
                 '</a>'
             )
 
         dir_grid = (
-            '<div class="term-dir-grid">'
-            '<section class="term-menu">'
-            f'<div class="term-menu-head"><span>// COMPILERS &amp; ABIS [{len(tc_rows):02d}]</span><span>CLAIMS</span></div>'
-            f'<div class="term-menu-scroll">{"".join(tc_rows)}</div>'
+            '<section class="card stack-card">'
+            '<header>'
+            '<div class="stack-head-left">'
+            '<h2>Browse by stack</h2>'
+            '<div class="seg" role="group" aria-label="Stack category">'
+            f'<button type="button" data-stack-tab="tc" aria-pressed="true">Compilers ({len(tc_rows)})</button>'
+            f'<button type="button" data-stack-tab="mw" aria-pressed="false">Middleware ({len(mw_rows)})</button>'
+            '</div></div>'
+            f'<a class="btn ghost sm" href="/sections">All {len(secs)} sections &rarr;</a>'
+            '</header>'
+            f'<div class="stack-grid" data-stack-panel="tc">{"".join(tc_rows)}</div>'
+            f'<div class="stack-grid" data-stack-panel="mw" hidden>{"".join(mw_rows)}</div>'
             '</section>'
-            '<section class="term-menu">'
-            f'<div class="term-menu-head"><span>// MIDDLEWARE [{len(mw_rows):02d}]</span><span>CLAIMS</span></div>'
-            f'<div class="term-menu-scroll">{"".join(mw_rows)}</div>'
-            '</section>'
-            '</div>'
         )
 
+        meta_bits = [f"{len(proj_rows)} profiles", f"{len(secs)} sections"]
+        if fn_cnt:
+            meta_bits.append(f"{fn_cnt:,} symbols")
         prompt_bar = (
+            '<div class="overview-strip">'
             '<div class="term-prompt">'
-            '<span class="term-prompt-sig">&gt; FILTER:</span>'
-            '<input id="odl-shelf-filter" type="search" aria-label="Filter projects, claims and sections" placeholder="Filter projects, claims & sections live (or press Enter for full-text search)..." autocomplete="off">'
-            '<a class="btn sm" href="/search">Diff Analyzer</a>'
-            + (f'<a class="btn sm" href="/facts">Symbols ({fn_cnt:,})</a>' if fn_cnt else "")
-            + '<a class="btn sm" href="/roadmaps">Roadmaps</a>'
-            '</div>'
+            '<span class="term-prompt-sig">Filter</span>'
+            '<input id="odl-shelf-filter" type="search" aria-label="Filter projects, claims and sections" placeholder="Filter projects, compilers, or middleware — press Enter for full-text search..." autocomplete="off">'
+            f'<span class="prompt-meta">{" · ".join(meta_bits)}</span>'
+            '</div></div>'
         )
 
         body = prompt_bar + pip_archives_html + bookcase_html + dir_grid
@@ -1718,44 +1758,76 @@ class LibraryApp:
             )
 
         is_mine = bool(user and author_f and author_f.lower() == str(user["login"]).lower())
-        chips_html = ['<a class="chip" href="/catalog"' + (' aria-current="true"' if not sec_f and not isa_f and not author_f else "") + '>All</a>']
-        for s in secs:
+        sec_opts = ['<option value="">All sections</option>']
+        for s in sorted(secs, key=lambda x: (-x["claim_count"], x["slug"])):
             if s["claim_count"] > 0 or s["slug"] == sec_f:
-                cur = ' aria-current="true"' if sec_f == s["slug"] else ""
-                chips_html.append(f'<a class="chip" href="/catalog?section={ui.esc(s["slug"])}"{cur}>{ui.esc(s["slug"])} <span class="num">{s["claim_count"]}</span></a>')
+                sel = " selected" if sec_f == s["slug"] else ""
+                sec_opts.append(f'<option value="{ui.esc(s["slug"])}"{sel}>{ui.esc(s["slug"])} ({s["claim_count"]:,})</option>')
+        isa_packs = sorted({s["isa_pack"] for s in secs if s.get("isa_pack")} | ({isa_f} if isa_f else set()))
+        isa_opts = ['<option value="">All ISAs</option>'] + [
+            f'<option value="{ui.esc(ip)}"{" selected" if ip == isa_f else ""}>{ui.esc(ip)}</option>'
+            for ip in isa_packs
+        ]
+        hidden_keep = (
+            (f'<input type="hidden" name="author" value="{ui.esc(author_f)}">' if author_f else "")
+            + ('<input type="hidden" name="sort" value="impact">' if sort_f == "impact" else "")
+        )
+        clear_flt = '<a class="btn ghost sm" href="/catalog">Clear filters</a>' if (sec_f or isa_f or author_f) else ""
+        filter_bar = (
+            '<form class="cat-filters" method="get" action="/catalog">'
+            f'{hidden_keep}'
+            f'<label class="cf-field{" is-set" if sec_f else ""}"><span>Section</span>'
+            f'<select name="section" aria-label="Filter by section" data-autosubmit>{"".join(sec_opts)}</select></label>'
+            f'<label class="cf-field{" is-set" if isa_f else ""}"><span>ISA</span>'
+            f'<select name="isa" aria-label="Filter by ISA" data-autosubmit>{"".join(isa_opts)}</select></label>'
+            '<button type="submit" class="btn ghost sm">Filter</button>'
+            f'{clear_flt}'
+            '</form>'
+        )
 
         rows_html = []
         for c in claims:
-            st_cls = "ok" if c["status"] == "confirmed" else ("bad" if c["status"] in ("disputed", "retired") else "warn")
-            sec_pills = "".join(f'<a class="pill sec" href="/catalog?section={ui.esc(s)}">{ui.esc(s)}</a>' for s in c["sections"])
-            sym_pills = "".join(f'<span class="pill">{ui.esc(s)}</span>' for s in c["symptoms"])
+            sec_links = " · ".join(f'<a href="/catalog?section={ui.esc(s)}">{ui.esc(s)}</a>' for s in c["sections"][:3])
+            sym_txt = " · ".join(ui.esc(s) for s in c["symptoms"][:4])
+            meta_parts = [p for p in (sec_links, sym_txt) if p]
+            meta_html = f'<div class="cat-meta-line">{" <span>/</span> ".join(meta_parts)}</div>' if meta_parts else ""
             mc = c.get("latest_machine_check")
-            mc_pill = ""
-            if mc:
-                if mc["agrees"]:
-                    mc_pill = f' <span class="pill cert">Verified · {ui.esc(_short_kit(mc["kit_version"]))}</span>'
-                elif store.not_measured(mc.get("verdicts")):
-                    mc_pill = ' <span class="pill">Not measured</span>'
-                else:
-                    mc_pill = ' <span class="pill bad">Check failed</span>'
+            if c["status"] == "disputed":
+                ver_html = '<span class="status-dot bad">Disputed</span>'
+                ver_sub = c["probe_mode"] or c["kind"]
+            elif c["status"] in ("retired", "superseded"):
+                ver_html = f'<span class="status-dot muted">{ui.esc(c["status"].title())}</span>'
+                ver_sub = c["probe_mode"] or c["kind"]
+            elif mc and mc["agrees"]:
+                kit_s = _short_kit(mc["kit_version"])
+                ver_html = f'<span class="status-dot cert">Verified{(" · " + ui.esc(kit_s)) if kit_s else ""}</span>'
+                ver_sub = c["probe_mode"] or c["kind"]
+            elif mc and store.not_measured(mc.get("verdicts")):
+                ver_html = '<span class="status-dot muted">Not measured</span>'
+                ver_sub = c["probe_mode"] or c["kind"]
+            elif mc:
+                ver_html = '<span class="status-dot bad">Check failed</span>'
+                ver_sub = _short_kit(mc["kit_version"]) or (c["probe_mode"] or c["kind"])
+            else:
+                ver_html = f'<span class="status-dot muted">{ui.esc(c["status"].title())}</span>'
+                ver_sub = c["probe_mode"] or c["kind"]
             rows_html.append(
                 f"<tr>"
                 f"<td class='mono' data-v='{ui.esc(c['id'])}'><a href='/claim/{ui.esc(c['id'])}'><strong>{ui.esc(c['id'])}</strong></a></td>"
-                f"<td><a href='/claim/{ui.esc(c['id'])}'>{ui.esc(c['title'])}</a>"
-                f"<div class='small muted'>{sec_pills}{sym_pills}</div></td>"
+                f"<td><a class='cat-title' href='/claim/{ui.esc(c['id'])}'>{ui.esc(c['title'])}</a>{meta_html}</td>"
                 f"<td class='mono'>{ui.esc(c['isa_pack'])}</td>"
-                f"<td><span class='pill {st_cls}'>{ui.esc(c['status'])}</span> <span class='pill'>{ui.esc(c['probe_mode'] or c['kind'])}</span>{mc_pill}</td>"
+                f"<td>{ver_html}<div class='cat-ver-sub'>{ui.esc(ver_sub)}</div></td>"
                 f"<td class='r num' data-v='{c['results']['matched']}'>{ui.esc(c['results_text'])}</td>"
                 f"<td class='r muted small'>{ui.uk_date(c['updated_at'])}</td></tr>"
             )
 
-        new_btn = '<a class="btn primary sm" href="/new">+ New claim</a>' if user else ""
-        sec_feed_btn = f'<a class="btn sm" href="/section/{ui.esc(urllib.parse.quote(sec_f, safe="/"))}/feed.xml">Atom feed</a>' if sec_f else ""
+        new_btn = '<a class="btn tinted sm" href="/new">+ New claim</a>' if user else ""
+        sec_feed_btn = f'<a class="btn ghost sm" href="/section/{ui.esc(urllib.parse.quote(sec_f, safe="/"))}/feed.xml">Atom feed</a>' if sec_f else ""
         extra_hd = (
             f'\n<link rel="alternate" type="application/atom+xml" title="Section {ui.esc(sec_f)} Feed" '
             f'href="/section/{ui.esc(urllib.parse.quote(sec_f, safe="/"))}/feed.xml">'
         ) if sec_f else ""
-        h1_txt = "Your Claims" if is_mine else "Claims Catalog"
+        h1_txt = "Your Claims" if is_mine else "Claims catalog"
         sub_bits = []
         if author_f:
             sub_bits.append(f"Author {author_f}")
@@ -1768,20 +1840,18 @@ class LibraryApp:
         head = (
             '<div class="head">'
             f'<div><h1>{ui.esc(h1_txt)}</h1><div class="sub">{ui.esc(sub_txt)} ({shown_txt})</div></div>'
-            f'<div class="side">{impact_btn}{sec_feed_btn}{new_btn}<div class="seg" role="group" aria-label="View">'
-            '<a href="/">Projects</a><a href="/catalog" aria-current="page">Catalog</a>'
-            '</div></div></div>'
+            f'<div class="side">{impact_btn}{sec_feed_btn}{new_btn}</div></div>'
         )
         body = (
             head
             + impact_banner
             + cross_html
-            + f'<div class="chips">{"".join(chips_html)}</div>'
+            + filter_bar
             + pager_html
-            + '<div class="card"><div class="body"><div class="tablewrap">'
+            + '<div class="card hero-zone"><div class="body flush"><div class="tablewrap">'
             + '<table class="grid catalog" data-sort><thead><tr>'
             + '<th data-kind="text">ID</th><th data-kind="text">Claim</th><th data-kind="text">ISA</th>'
-            + '<th data-kind="text">State</th><th class="r" data-kind="num">Results</th><th class="r" data-kind="text">Updated</th>'
+            + '<th data-kind="text">Verification</th><th class="r" data-kind="num">Results</th><th class="r" data-kind="text">Updated</th>'
             + '</tr></thead><tbody>'
             + ("".join(rows_html) or '<tr><td colspan="6" class="muted">No claims match this filter yet.</td></tr>')
             + '</tbody></table></div></div></div>'
@@ -1857,7 +1927,7 @@ class LibraryApp:
         )
         body = (
             f'<div class="head"><div><h1>{ui.esc(page_h1)}</h1><div class="sub">{ui.esc(pr.subtitle)}</div></div>'
-            f'<div class="side">{c2_pill}{sym_pill}<a class="pill" href="/">&larr; Projects</a></div></div>'
+            f'<div class="side">{c2_pill}{sym_pill}<a class="btn ghost sm" href="/">&larr; Projects</a></div></div>'
             + ui.stat_cards([
                 {"label": "Default ISA", "value": pr.default_isa, "sub": "Local zero-leak diff pack", "tone": "accent"},
                 {"label": "Inherited sections", "value": len(pr.inherits_sections), "sub": "Toolchains & middleware", "tone": "good"},
@@ -2085,7 +2155,7 @@ class LibraryApp:
                 '<span class="c2-hit-tags">'
                 f'<span class="pill sec">{ui.esc(pr.get("toolchain", ""))}</span>'
                 + ("" if matchm.stays_local(str(pr.get("toolchain") or "")) else
-                   f'<a class="btn sm" href="/playground?claim={ui.esc(c["id"])}">Open in Playground &rarr;</a>')
+                   f'<a class="btn tinted sm" href="/playground?claim={ui.esc(c["id"])}">Open in Playground &rarr;</a>')
                 + '</span></header><div class="body">'
                 f'<p class="small muted">Symbol: <code class="mono">{ui.esc(pr.get("symbol",""))}</code> · {ui.esc(summary)}</p>'
                 '<div class="probe-grid">'
@@ -2306,17 +2376,22 @@ class LibraryApp:
                 '<a class="btn primary sm" href="/login">Sign in</a></div></div>'
             )
 
-        edit_btn = f'<a class="btn sm" href="/claim/{ui.esc(c["id"])}/edit">Edit claim</a>' if can_edit else ""
+        edit_btn = f'<a class="btn ghost sm" href="/claim/{ui.esc(c["id"])}/edit">Edit claim</a>' if can_edit else ""
         body = (
-            f'<div class="head"><div><h1>{ui.esc(c["id"])}</h1><div class="sub">{ui.esc(c["title"])}</div></div>'
-            f'<div class="side">{edit_btn}<span class="pill {st_cls}">{ui.esc(c["status"])}</span><span class="pill">{ui.esc(c["kind"])}</span><span class="pill">{ui.esc(c["isa_pack"])}</span></div></div>'
+            '<div class="head"><div>'
+            f'<div class="head-eyebrow"><span class="pill sec">{ui.esc(c["id"])}</span>'
+            f'<span class="pill {st_cls}">{ui.esc(c["status"])}</span>'
+            f'<span class="pill">{ui.esc(c["kind"])}</span>'
+            f'<span class="pill">{ui.esc(c["isa_pack"])}</span></div>'
+            f'<h1>{ui.esc(c["title"])}</h1></div>'
+            f'<div class="side">{edit_btn}</div></div>'
             + dup_banner
             + dispute_banner
             + mc_banner
             + '<div class="split"><div class="stack">'
-            + f'<div class="card"><header><h2>Finding &amp; Fix</h2></header><div class="body">'
+            + f'<div class="card hero-zone"><header><h2>Finding &amp; Fix</h2></header><div class="body">'
             + f'<div class="chips">{sec_pills}{sym_pills}</div>'
-            + f'<p><strong>Fix:</strong> {ui.esc(c["fix"] or "—")}</p>'
+            + f'<div class="fix-box"><strong>Fix:</strong> {_code_spans(c["fix"]) if c["fix"] else "—"}</div>'
             + f'<p>{ui.esc(c["body"])}</p>'
             + also_html
             + '</div></div>'

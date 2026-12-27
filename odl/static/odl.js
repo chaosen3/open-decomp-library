@@ -11,11 +11,9 @@
     doc.cookie = name + "=" + encodeURIComponent(val) + "; path=/; max-age=31536000; SameSite=Lax";
   }
 
-  // ------------------------------------------------------------------ Terminal theme switcher (Enclave / Amber / Green)
+  // ------------------------------------------------------------------ Palette switcher (Glacier / Steel / Copper)
   function normTheme(t) {
-    if (t === "dark" || t === "paper" || t === "light") return "enclave";
-    if (t === "robco") return "green";
-    return (t === "enclave" || t === "amber" || t === "green") ? t : "enclave";
+    return (t === "glacier" || t === "steel" || t === "copper") ? t : "glacier";
   }
   function applyTheme(t) {
     var nt = normTheme(t);
@@ -278,13 +276,13 @@
       if (rdEye) {
         rdEye.textContent = "";
         var idSpan = doc.createElement("strong");
-        idSpan.textContent = "CLAIM " + cid;
+        idSpan.textContent = cid;
         rdEye.appendChild(idSpan);
-        if (d && d[2]) rdEye.appendChild(pill(d[2]));
         if (a.classList.contains("d")) rdEye.appendChild(pill("DISPUTED", "bad"));
-        else if (a.classList.contains("v")) rdEye.appendChild(pill(d && d[3] ? "CERTIFIED // " + d[3] : "CERTIFIED", "cert"));
-        else rdEye.appendChild(pill("AWAITING A CHECK"));
-        ((d && d[4]) || [a._g.slug]).slice(0, 3).forEach(function (sc) { rdEye.appendChild(pill(sc)); });
+        else if (a.classList.contains("v")) rdEye.appendChild(pill(d && d[3] ? "VERIFIED · " + d[3] : "VERIFIED", "cert"));
+        else rdEye.appendChild(pill("PENDING"));
+        var secList = (d && d[4] && d[4].length) ? d[4] : [a._g.slug];
+        if (secList[0]) rdEye.appendChild(pill(secList[0]));
       }
       if (rdTitle) rdTitle.textContent = d ? d[0] : "Claim " + cid;
       if (rdFix) rdFix.textContent = d ? (d[1] || "Open the claim to inspect the clean-room A/B compiler probe and its checks.") : "";
@@ -460,10 +458,15 @@
     var dIsa = doc.getElementById("odl-dos-isa");
     var dMw = doc.getElementById("odl-dos-mw");
     var dOr = doc.getElementById("odl-dos-oracles");
+    var dFlags = doc.getElementById("odl-dos-flags");
     var dPid = doc.getElementById("odl-dos-pid");
     var dCl = doc.getElementById("odl-dos-claims");
     var dBar = doc.getElementById("odl-dos-bar");
     var dOpen = doc.getElementById("odl-dos-open");
+    var dRulesLink = doc.getElementById("odl-dos-rules-link");
+    var dSymsLink = doc.getElementById("odl-dos-syms-link");
+    var dSymsDot = doc.getElementById("odl-dos-syms-dot");
+    var dRubricLink = doc.getElementById("odl-dos-rubric-link");
     var activeProjPlat = "all";
     var activeProjEl = projItems[0] || null;
     // One tab stop, moved with the arrow keys. Set here and not by the server: without this script every row stays reachable.
@@ -479,6 +482,10 @@
       var acc = el.getAttribute("data-access") || "OPEN";
       var pct = el.getAttribute("data-pct") || "0";
       var claimsN = el.getAttribute("data-claims") || "0";
+      var href = el.getAttribute("href") || "/catalog";
+      var isa = el.getAttribute("data-isa") || "";
+      var syms = el.getAttribute("data-syms") || "";
+      var pid = el.getAttribute("data-pid") || "";
       if (dTitle) dTitle.textContent = el.getAttribute("data-name") || "";
       if (dVer) dVer.textContent = el.getAttribute("data-ver") || "PC";
       if (dAcc) {
@@ -486,12 +493,45 @@
         dAcc.className = "pill " + ((acc === "SOURCE REF" || acc === "STATIC RECOMP") ? "accent" : (acc === "OPEN" ? "ok" : "warn"));
       }
       if (dTc) dTc.textContent = el.getAttribute("data-tc") || "";
-      if (dIsa) dIsa.textContent = el.getAttribute("data-isa") || "";
-      if (dMw) dMw.textContent = el.getAttribute("data-mw") || "";
+      if (dIsa) dIsa.textContent = isa;
+      if (dMw) {
+        dMw.textContent = "";
+        var mwRaw = el.getAttribute("data-mw-links") || "";
+        if (mwRaw) {
+          mwRaw.split("|").forEach(function (pair) {
+            var parts = pair.split("=");
+            if (parts.length === 2 && parts[0] && parts[1]) {
+              var a = doc.createElement("a");
+              a.className = "pill";
+              a.href = "/catalog?section=" + encodeURIComponent(parts[1]);
+              a.textContent = parts[0];
+              dMw.appendChild(a);
+            }
+          });
+        }
+        if (!dMw.childNodes.length) dMw.textContent = el.getAttribute("data-mw") || "—";
+      }
       if (dOr) dOr.textContent = el.getAttribute("data-oracles") || "";
-      if (dPid) dPid.textContent = el.getAttribute("data-pid") || "";
+      if (dFlags) dFlags.textContent = el.getAttribute("data-flags") || "—";
+      if (dPid) dPid.textContent = pid;
       if (dCl) dCl.textContent = claimsN + " OF " + (projList.getAttribute("data-total") || "?") + " CLAIMS (" + pct + "%)";
-      if (dOpen) dOpen.setAttribute("href", el.getAttribute("href") || "/catalog");
+      if (dOpen) dOpen.setAttribute("href", href);
+      if (dRulesLink) {
+        dRulesLink.textContent = claimsN + " rules";
+        dRulesLink.setAttribute("href", isa ? ("/catalog?isa=" + encodeURIComponent(isa)) : href);
+      }
+      if (dSymsLink && dSymsDot) {
+        if (syms) {
+          dSymsLink.textContent = syms + " symbols";
+          dSymsLink.setAttribute("href", "/facts?project=" + encodeURIComponent(pid));
+          dSymsLink.hidden = false;
+          dSymsDot.hidden = false;
+        } else {
+          dSymsLink.hidden = true;
+          dSymsDot.hidden = true;
+        }
+      }
+      if (dRubricLink) dRubricLink.setAttribute("href", href);
       if (dBar) {
         dBar.querySelectorAll("rect.fill, rect.stripes").forEach(function (r) {
           r.setAttribute("width", pct + "%");
@@ -550,10 +590,30 @@
     });
   }
 
-  // ------------------------------------------------------------------ Live RobCo Terminal Archive Filter
+  // ------------------------------------------------------------------ Browse by stack tab switcher (Compilers / Middleware)
+  var stackTabs = Array.prototype.slice.call(doc.querySelectorAll("[data-stack-tab]"));
+  var stackPanels = Array.prototype.slice.call(doc.querySelectorAll("[data-stack-panel]"));
+  if (stackTabs.length && stackPanels.length) {
+    stackTabs.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var key = btn.getAttribute("data-stack-tab");
+        stackTabs.forEach(function (b) { b.setAttribute("aria-pressed", String(b === btn)); });
+        stackPanels.forEach(function (p) { p.hidden = p.getAttribute("data-stack-panel") !== key; });
+      });
+    });
+  }
+
+  // Auto-submit compact catalog filter dropdowns on change
+  doc.querySelectorAll("select[data-autosubmit]").forEach(function (sel) {
+    sel.addEventListener("change", function () {
+      if (sel.form) sel.form.submit();
+    });
+  });
+
+  // ------------------------------------------------------------------ Live Home Filter
   var shelfFilter = doc.getElementById("odl-shelf-filter");
   if (shelfFilter) {
-    var linkFilterRows = Array.prototype.slice.call(doc.querySelectorAll(".term-link-row[data-filter]"));
+    var linkFilterRows = Array.prototype.slice.call(doc.querySelectorAll(".stack-cell[data-filter], .term-link-row[data-filter]"));
     shelfFilter.addEventListener("input", function () {
       var q = shelfFilter.value.trim().toLowerCase();
       if (applyProjFilter) applyProjFilter(q, false);

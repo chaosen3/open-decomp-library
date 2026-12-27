@@ -2,6 +2,16 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.24] — 2026-12-27
+
+A calmer, de-cluttered web UI redesign with three new original dark colour palettes and a GitHub-style contribution-graph Claim Wall. This changes web pages, stylesheets and browser scripts only; CLI tools and compiler workers need no behaviour changes.
+
+### Web UI
+- **Three new colour palettes (`Glacier` default → `Steel` → `Copper`)** replace the former Fallout `Blue / Amber / Green` terminal themes: **Graphite & Glacier** (neutral dark graphite, glacier teal accent, warm tungsten verification), **Steel & Brass** (cool gunmetal slate, steel blue accent, satin brass), and **Obsidian & Copper** (warm charcoal, burnished copper accent, oxidized verdigris). Legacy `odl_theme` cookies fall back cleanly to `glacier`.
+- **Calmer precision-instrument layout** — Removes the CRT scanline overlay, phosphor glow shadows, `//` prefixes, thick 4px left-stripe alert bars, and solid-accent row inversions in favour of flat hairline surfaces (`6px`/`4px` radii), focal accent top hairlines strictly on hero workspaces, and Pi Hub-style flat underline navigation with a native `<details>` account menu.
+- **Contribution-graph Claim Wall** — Rebuilds the home Claim Wall as a borderless recessed canvas with 7-row vertical column flow (10-row for mega-groups), crisp `10×10px` rounded squares, a `Less … More` scale, and 4-step intensity shading powered strictly by ODL's own verification & field-proof depth (pending → compiler-verified → cross-checked / 2+ checks → confirmed / field-tried / 3+ compilers → real-world `MATCH` / 5+ compilers).
+- **De-busied Home, Catalog & Claim Detail** — Adds clickable middleware chips and project quick-links to the split-pane Project Dossier, consolidates the bottom directory into one compact tabbed **Browse by stack** card (`Compilers` / `Middleware`), replaces Catalog's 61-chip wall with compact Section/ISA dropdowns and single status-dot verification indicators, promotes the claim headline to `<h1>` on Claim Detail with inline code formatting in `Fix:`, and streamlines the footer while keeping strict CSP (zero inline styles or scripts).
+
 ## [0.5.23] — 2026-12-27
 
 Rules for older and 32-bit versions of Visual C++ name more functions of their own compiler. This changes pages and answers of the server only; clients and compiler workers need no update.

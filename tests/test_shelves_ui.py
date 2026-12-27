@@ -42,16 +42,18 @@ class PipBoyTerminalUITests(unittest.TestCase):
                 base = app.base_url
                 st, _, html = _get(f"{base}/")
                 self.assertEqual(st, 200)
-                # Default Enclave theme (labeled Blue) + no density switcher + no redundant ONLINE banner + bottom status HUD bar
-                self.assertIn('data-theme="enclave"', html)
-                self.assertIn('>Blue<', html)
+                # Default Graphite & Glacier theme (labeled Glacier) + Steel + Copper switcher + clean footer bar
+                self.assertIn('data-theme="glacier"', html)
+                self.assertIn('>Glacier<', html)
+                self.assertIn('>Steel<', html)
+                self.assertIn('>Copper<', html)
                 self.assertNotIn("data-set-density", html)
                 self.assertNotIn('data-set-theme="paper"', html)
                 self.assertNotIn("dot-live", html)
                 self.assertNotIn("sys-banner", html)
                 self.assertNotIn("ROBCO ARCHIVE TERMLINK", html)
                 self.assertIn('class="pip-status"', html)
-                # Split-pane archive directory + live dossier (ZERO SaaS KPI statcards on /!)
+                # Split-pane project browser + live dossier (ZERO SaaS KPI statcards on /!)
                 self.assertIn('id="odl-proj-list"', html)
                 self.assertIn('id="odl-proj-scroll"', html)
                 self.assertIn('id="odl-proj-filters"', html)
@@ -73,15 +75,16 @@ class PipBoyTerminalUITests(unittest.TestCase):
                 self.assertNotIn(" style=", html)
                 self.assertNotRegex(html, re.compile(r"<script(?![^>]*\bsrc=)", re.I))
 
-                # Themes + legacy cookie mapping (Enclave default -> Amber -> Green)
+                # Themes + legacy cookie fallback (Glacier default -> Steel -> Copper)
                 for ck, want in (
-                    ("odl_theme=enclave", 'data-theme="enclave"'),
-                    ("odl_theme=amber", 'data-theme="amber"'),
-                    ("odl_theme=green", 'data-theme="green"'),
-                    ("odl_theme=paper", 'data-theme="enclave"'),
-                    ("odl_theme=light", 'data-theme="enclave"'),
-                    ("odl_theme=dark", 'data-theme="enclave"'),
-                    ("odl_theme=robco", 'data-theme="green"'),
+                    ("odl_theme=glacier", 'data-theme="glacier"'),
+                    ("odl_theme=steel", 'data-theme="steel"'),
+                    ("odl_theme=copper", 'data-theme="copper"'),
+                    ("odl_theme=enclave", 'data-theme="glacier"'),
+                    ("odl_theme=amber", 'data-theme="glacier"'),
+                    ("odl_theme=green", 'data-theme="glacier"'),
+                    ("odl_theme=paper", 'data-theme="glacier"'),
+                    ("odl_theme=robco", 'data-theme="glacier"'),
                 ):
                     _, _, thtml = _get(f"{base}/", {"Cookie": ck})
                     self.assertIn(want, thtml, ck)
