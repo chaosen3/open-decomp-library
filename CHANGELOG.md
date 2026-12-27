@@ -2,6 +2,14 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.30] — 2026-12-27
+
+Clearer results for rules that say an edit changes nothing. Changes web pages and tool replies; clients, compiler workers and stored results stay as they are.
+
+### Cross-checks
+- **"No effect here either"** — For a rule whose probe says that A and B compile to the same code (`expect.asm_same`), the outcome `no_difference` on another compiler means that the rule's statement is true there too, only with other instructions than the rule names. Pages showed it as "No difference", as if the rule had failed. It now has its own label, its own column on `/cross-checks` and its own filter (`outcome=no_effect` in the page address). When the edit does change the code there, the label is "Has an effect here" instead of "Differs in another way".
+- `list_cross_checks` and the `cross_checks` of `get_claim` say `null_result` for each result. `list_cross_checks` can filter by it and adds `null_result_counts`. `outcome` and `counts` are unchanged.
+
 ## [0.5.29] — 2026-12-27
 
 Rebuilds the `Ctrl+K` Quick-Jump command palette and adds hover/focus dropdown menus to the top navigation bar so tools previously buried in the footer are one hover away. Web UI changes only; CLI tools and compiler workers require no changes.

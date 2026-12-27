@@ -38,9 +38,10 @@ WRITE_TOOLS = {
     "worker_heartbeat",
 }
 
-# Cross-check outcomes as shown on pages: (label, pill class)
+# Cross-check results as shown on pages, by group (store.CROSS_GROUPS): (label, pill class)
 CROSS_LABELS = {
     "holds": ("Holds", "ok"),
+    "no_effect": ("No effect here either", "ok"),
     "differs_otherwise": ("Differs in another way", "warn"),
     "no_difference": ("No difference", ""),
     "compile_error": ("Does not compile", "bad"),
@@ -205,8 +206,15 @@ def _fraw(form: dict[str, list[str]], key: str, default: str = "") -> str:
 
 def _cross_pills(x: dict[str, Any]) -> str:
     label, cls = CROSS_LABELS[x["outcome"]]
+    tip = ""
+    if x["null_result"] and x["outcome"] == "no_difference":
+        label, cls = CROSS_LABELS["no_effect"]
+        tip = "The rule says that this edit changes nothing, and it changes nothing here. The exact instructions are not the ones the rule names."
+    elif x["null_result"] and x["outcome"] == "differs_otherwise":
+        label, tip = "Has an effect here", "The rule says that this edit changes nothing. With this compiler it changes the code."
+    title = f' title="{ui.esc(tip)}"' if tip else ""
     stale = ' <span class="pill warn" title="Measured on an older revision of this claim">stale</span>' if x["stale"] else ""
-    return f'<span class="pill {cls}">{ui.esc(label)}</span>{stale}'
+    return f'<span class="pill {cls}"{title}>{ui.esc(label)}</span>{stale}'
 
 
 def _split_csv(raw: str) -> list[str]:
@@ -2050,8 +2058,10 @@ class LibraryApp:
             if not tc:
                 index = store.cross_check_toolchains(conn)
             else:
+                # `outcome` is a group here: the two kinds of no_difference are told apart by the kind of rule
+                kind = {"no_effect": {"outcome": "no_difference", "null_result": True}, "no_difference": {"outcome": outcome, "null_result": False}}
                 res = store.list_cross_checks(conn, {
-                    "toolchain": tc, "outcome": outcome, "limit": CROSS_PAGE_ROWS, "offset": (page - 1) * CROSS_PAGE_ROWS})
+                    "toolchain": tc, **kind.get(outcome, {"outcome": outcome}), "limit": CROSS_PAGE_ROWS, "offset": (page - 1) * CROSS_PAGE_ROWS})
         except store.StoreError as e:
             return e.status, self._page("Rules on other compilers", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "sections", theme, density, user=user)
         finally:
@@ -2070,10 +2080,12 @@ class LibraryApp:
             heads = "".join(f'<th class="r" data-kind="num">{ui.esc(label)}</th>' for label, _cls in CROSS_LABELS.values())
             sub, chips, pager = "Probes of one compiler, run on another.", "", ""
             table = f'<thead><tr><th data-kind="text">Compiler</th>{heads}</tr></thead><tbody>' + (
-                rows or '<tr><td colspan="5" class="muted">No cross-checks have been posted yet.</td></tr>') + '</tbody>'
+                rows or '<tr><td colspan="6" class="muted">No cross-checks have been posted yet.</td></tr>') + '</tbody>'
         else:
-            counts = res["counts"]
-            sub = f"Probes written for other compilers, run on {tc}. Newest result for each rule. A rule that says an edit changes nothing differs here when the edit has an effect."
+            same = res["null_result_counts"]["no_difference"]
+            counts = {**res["counts"], "no_effect": same, "no_difference": res["counts"]["no_difference"] - same}
+            sub = (f"Probes written for other compilers, run on {tc}. Newest result for each rule. "
+                   "\u201cNo effect here either\u201d: the rule says that an edit changes nothing, and that is true here too, with other instructions.")
             links = [("", "All", sum(counts.values())), *((o, CROSS_LABELS[o][0], counts[o]) for o in CROSS_LABELS)]
             chips = '<div class="chips">' + "".join(
                 f'<a class="chip" href="{href(o)}"' + (' aria-current="true"' if o == outcome else "")

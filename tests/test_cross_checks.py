@@ -101,7 +101,7 @@ class StoreTests(Base):
         every = store.list_cross_checks(self.conn, {"id": cid, "history": True})
         self.assertEqual([x["outcome"] for x in every["cross_checks"]], ["holds", "no_difference"])
         self.assertEqual(store.get_claim(self.conn, cid)["cross_checks"], [
-            {"toolchain": DST, "outcome": "holds", "compiler_version": VERSION, "created_at": r["created_at"], "stale": False}])
+            {"toolchain": DST, "outcome": "holds", "null_result": False, "compiler_version": VERSION, "created_at": r["created_at"], "stale": False}])
 
     def test_claim_is_never_changed(self):
         cid = self.claim()
@@ -336,7 +336,7 @@ class StoreTests(Base):
         store.amend_claim(self.conn, self.admin, {"id": moved, "probe": probe("neg eax", "nop", toolchain=DST), "reason": "other compiler"})
         self.assertEqual([x["claim_id"] for x in store.list_cross_checks(self.conn, {"toolchain": DST})["cross_checks"]], [keep])
         self.assertEqual(store.cross_check_toolchains(self.conn), [
-            {"toolchain": DST, "holds": 1, "differs_otherwise": 0, "no_difference": 0, "compile_error": 0}])
+            {"toolchain": DST, "holds": 1, "no_effect": 0, "differs_otherwise": 0, "no_difference": 0, "compile_error": 0}])
 
     def test_one_page_has_at_most_500_rows(self):
         cid = self.claim()
@@ -371,6 +371,42 @@ class StoreTests(Base):
                     {"toolchain": DST, "limit": float("inf")},
                     {"toolchain": DST, "history": True}):
             self.refused(400, store.list_cross_checks, self.conn, bad)
+
+    def test_rules_that_say_an_edit_changes_nothing_are_told_apart(self):
+        nothing = {"asm_same": True, "asm_differs": False, "a_contains": ["neg"]}
+        same, effect, plain = (self.claim(f"Invented rule number {n}", probe(f"neg eax|add eax, {n}", b, expect))
+                               for n, (b, expect) in enumerate((("neg eax|add eax, 0", nothing), ("neg eax|add eax, 1", nothing), ("nop", None))))
+        self.check(same, "no_difference")
+        self.check(effect, "differs_otherwise")
+        self.check(plain, "no_difference")
+        r = store.list_cross_checks(self.conn, {"toolchain": DST})
+        self.assertEqual({x["claim_id"]: x["null_result"] for x in r["cross_checks"]}, {same: True, effect: True, plain: False})
+        self.assertEqual(r["counts"], {"holds": 0, "differs_otherwise": 1, "no_difference": 2, "compile_error": 0})
+        self.assertEqual(r["null_result_counts"], {"holds": 0, "differs_otherwise": 1, "no_difference": 1, "compile_error": 0})
+        for want, ids in ((True, [same]), (False, [plain]), (None, [same, plain])):
+            got = store.list_cross_checks(self.conn, {"toolchain": DST, "outcome": "no_difference", "null_result": want})
+            self.assertEqual(([x["claim_id"] for x in got["cross_checks"]], got["total"], got["counts"]), (ids, len(ids), r["counts"]))
+        for bad in ("true", 1, 0, []):
+            self.refused(400, store.list_cross_checks, self.conn, {"toolchain": DST, "null_result": bad})
+        self.assertEqual(store.cross_check_toolchains(self.conn), [
+            {"toolchain": DST, "holds": 0, "no_effect": 1, "differs_otherwise": 1, "no_difference": 1, "compile_error": 0}])
+        full = mcp_compact.compact("list_cross_checks", {}, r)
+        self.assertEqual([x.get("null_result") for x in full["cross_checks"]], [True, True, None])
+        self.assertEqual(full["null_result_counts"], r["null_result_counts"])
+        only = mcp_compact.compact("list_cross_checks", {}, store.list_cross_checks(self.conn, {"id": plain}))
+        self.assertNotIn("null_result_counts", only)
+
+    def test_the_kind_of_rule_follows_the_probe_of_today(self):
+        cid = self.claim()
+        self.check(cid, "no_difference")
+        kind = lambda: store.list_cross_checks(self.conn, {"id": cid})["cross_checks"][0]["null_result"]
+        self.assertFalse(kind())
+        store.amend_claim(self.conn, self.admin, {"id": cid, "reason": "it changes nothing", "probe": probe(
+            "neg eax|ret 0", "neg eax|ret 0", {"asm_same": True, "asm_differs": False})})
+        self.assertTrue(kind())
+        for empty in ("", None):
+            self.conn.execute("UPDATE claims SET probe = ? WHERE id = ?", (empty, cid))
+            self.assertFalse(kind())
 
     def test_table_is_append_only_and_events_stay_out_of_feeds(self):
         cid = self.claim()
@@ -707,6 +743,28 @@ class ApiAndPageTests(ServerBase):
         html = self.page(f"/claim/{cid}")[1]
         self.assertIn("Differs in another way", html)
         self.assertIn(">stale</span>", html)
+
+    def test_pages_say_when_no_effect_is_what_the_rule_says(self):
+        nothing = {"asm_same": True, "asm_differs": False, "a_contains": ["neg"]}
+        same, effect, plain = (self.claim(f"Invented rule number {n}", probe(f"neg eax|add eax, {n}", b, expect))
+                               for n, (b, expect) in enumerate((("neg eax|add eax, 0", nothing), ("neg eax|add eax, 1", nothing), ("nop", None))))
+        self.check(same, "no_difference")
+        self.check(effect, "differs_otherwise")
+        self.check(plain, "no_difference")
+        for cid, label in ((same, "No effect here either"), (effect, "Has an effect here"), (plain, "No difference")):
+            html = self.page(f"/claim/{cid}")[1]
+            pills = [x for x in ("No effect here either", "Has an effect here", "No difference", "Differs in another way") if f">{x}</span>" in html]
+            self.assertEqual(pills, [label])
+        every = self.page(f"/cross-checks?toolchain={DST}")[1]
+        chips = {label: (href.replace("&amp;", "&"), int(n)) for href, label, n in re.findall(
+            r'<a class="chip" href="([^"]+)"[^>]*>([^<]+) <span class="num">([0-9,]+)</span>', every)}
+        self.assertEqual({k: n for k, (_, n) in chips.items()}, {
+            "All": 3, "Holds": 0, "No effect here either": 1, "Differs in another way": 1, "No difference": 1, "Does not compile": 0})
+        for label, cid in (("No effect here either", same), ("Differs in another way", effect), ("No difference", plain)):
+            html = self.page(chips[label][0])[1]
+            self.assertEqual([c for c in (same, effect, plain) if f"/claim/{c}" in html], [cid])
+            self.assertEqual(re.findall(r'aria-current="true">([^<]+) <', html), [label])
+        self.assertRegex(self.page("/cross-checks")[1], r"data-v='0'>0</td><td class='r num' data-v='1'>1</td><td class='r num' data-v='1'>1</td><td class='r num' data-v='1'>1</td>")
 
 
 class RunnerTests(ServerBase):

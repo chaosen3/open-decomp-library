@@ -43,6 +43,8 @@ def _cross(x: dict[str, Any]) -> dict[str, Any]:
     """One cross-check result: which compiler the rule was written for, where it was run, and when."""
     out = {k: x[k] for k in ("written_for", "toolchain", "outcome", "compiler_version") if x.get(k)}
     out["date"] = str(x.get("created_at") or "")[:10]
+    if x.get("null_result"):
+        out["null_result"] = True
     if x.get("stale"):
         out["stale"] = True
     return out
@@ -82,7 +84,10 @@ def _search(o: dict[str, Any]) -> dict[str, Any]:
 
 def _cross_list(o: dict[str, Any]) -> dict[str, Any]:
     rows = [{"id": x["claim_id"], "title": x["title"], **_cross(x)} for x in o["cross_checks"]]
-    return {"cross_checks": rows, **{k: o[k] for k in ("total", "counts", "next_offset") if k in o}}
+    out = {"cross_checks": rows, **{k: o[k] for k in ("total", "counts", "next_offset") if k in o}}
+    if any((o.get("null_result_counts") or {}).values()):
+        out["null_result_counts"] = o["null_result_counts"]
+    return out
 
 
 def _claim(o: dict[str, Any]) -> dict[str, Any]:

@@ -61,12 +61,14 @@ TOOL_DOCS: dict[str, tuple[str, dict[str, Any]]] = {
     "list_cross_checks": (
         "How rules behave on compilers other than the one they were written for: a claim's results (id), or every rule "
         "tried on one compiler (toolchain), newest result per pair. Outcomes: holds; differs_otherwise (the code still "
-        "differs, but not as the probe expects); no_difference; compile_error. For a null-result rule (the edit changes "
-        "nothing) differs_otherwise means that the edit has an effect there.", {
+        "differs, but not as the probe expects); no_difference; compile_error. A row with null_result is a rule that says "
+        "the edit changes nothing: no_difference means that this is true there too, only with other instructions, and "
+        "differs_otherwise that the edit has an effect there.", {
             "type": "object", "properties": {
                 "id": {"type": "string", "description": "Claim ID (L0001) or team:label"},
                 "toolchain": {"type": "string", "description": "The compiler the rules were run on, e.g. x64/msvc-19.29"},
                 "outcome": {"type": "string", "enum": ["holds", "differs_otherwise", "no_difference", "compile_error"]},
+                "null_result": {"type": "boolean", "description": "true: only rules that say an edit changes nothing; false: only the others"},
                 "history": {"type": "boolean", "description": "With id: every result ever posted, not only the newest"},
                 "limit": {"type": "integer", "description": "Default 20"},
                 "offset": {"type": "integer", "description": "Skip this many; next_offset in the reply gives the next page"},

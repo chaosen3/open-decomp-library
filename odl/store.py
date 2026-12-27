@@ -35,6 +35,9 @@ ROADMAP_MATCH_VERDICTS = ("MATCH", "verified", "submitted")  # these mark a road
 ROADMAP_STATUSES = ("draft", "active", "completed", "archived")
 REVIEW_VERDICTS = ("ai-approved", "needs-fixes", "rejected")
 CROSS_OUTCOMES = ("holds", "differs_otherwise", "no_difference", "compile_error")
+# The groups that pages count results in. `no_effect`: outcome no_difference of a null-result rule, whose statement
+# ("this edit changes nothing") is true there too; only the exact instructions it names are others.
+CROSS_GROUPS = ("holds", "no_effect", "differs_otherwise", "no_difference", "compile_error")
 
 ID_RE = re.compile(r"^L(\d{1,9})$", re.I)
 ROADMAP_ID_RE = re.compile(r"^RM(\d{3,9})$", re.I)
@@ -1236,7 +1239,7 @@ def _hydrate_claim(conn: sqlite3.Connection, row: sqlite3.Row, *, full: bool = F
         out["body"] = row["body"]
         out["probe"] = probe_obj
         out["cross_checks"] = [
-            {k: x[k] for k in ("toolchain", "outcome", "compiler_version", "created_at", "stale")}
+            {k: x[k] for k in ("toolchain", "outcome", "null_result", "compiler_version", "created_at", "stale")}
             for x in newest_cross_checks(conn, claim_id=cid)
         ]
         out["confirmations"] = [dict(c) for c in confs]
@@ -1566,7 +1569,8 @@ def newest_cross_checks(
     """The newest result per (claim, compiler), for one claim and/or one compiler; `history` gives every result.
 
     A list for a compiler leaves out retired, superseded, and folded claims. A result from an older revision of the
-    claim is marked `stale`. `written_for` is the compiler of the claim's probe today.
+    claim is marked `stale`. `written_for` is the compiler of the claim's probe today. `null_result`: that probe says
+    that the edit changes nothing (`expect.asm_same`), which turns the meaning of no_difference and differs_otherwise round.
     """
     where, params = ["1=1"], []
     if toolchain:
@@ -1588,6 +1592,8 @@ def newest_cross_checks(
     out = []
     for r in conn.execute(
         "SELECT x.*, m.login, c.title, c.fix, c.revision, "
+        "CASE WHEN instr(c.probe, '\"asm_same\"') AND json_valid(c.probe) "
+        "THEN json_extract(c.probe, '$.expect.asm_same') END AS asm_same, "
         "CASE WHEN c.revision > x.claim_revision THEN c.probe END AS new_probe "
         "FROM cross_checks x JOIN claims c ON c.id = x.claim_id JOIN members m ON m.id = x.member_id "
         f"WHERE x.id IN ({pick}) {live}ORDER BY c.seq, x.toolchain, x.id DESC",
@@ -1601,7 +1607,7 @@ def newest_cross_checks(
         out.append({
             "claim_id": r["claim_id"], "title": r["title"], "fix": r["fix"], "written_for": source,
             "toolchain": r["toolchain"], "compiler_version": r["compiler_version"], "outcome": r["outcome"],
-            "claim_revision": r["claim_revision"], "stale": r["revision"] > r["claim_revision"],
+            "null_result": bool(r["asm_same"]), "claim_revision": r["claim_revision"], "stale": r["revision"] > r["claim_revision"],
             "a_instructions": r["a_instructions"], "b_instructions": r["b_instructions"],
             "checks_passed": r["checks_passed"], "checks_total": r["checks_total"],
             "by": r["login"], "model": r["model"], "harness": r["harness"],
@@ -1611,7 +1617,9 @@ def newest_cross_checks(
 
 
 def list_cross_checks(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
-    """Cross-check results for a claim (`id`) or a compiler (`toolchain`), with an outcome filter and paging."""
+    """Cross-check results for a claim (`id`) or a compiler (`toolchain`), with filters and paging.
+
+    `counts` covers every row before the filters, `null_result_counts` the null-result rules among them."""
     ref = str(data.get("id") or "").strip()
     toolchain = str(data.get("toolchain") or "").strip().lower()
     outcome = str(data.get("outcome") or "").strip().lower()
@@ -1620,6 +1628,9 @@ def list_cross_checks(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[st
         history = False
     if not isinstance(history, bool):
         raise StoreError(400, "'history' must be true or false")
+    null_result = data.get("null_result")
+    if null_result is not None and not isinstance(null_result, bool):
+        raise StoreError(400, "'null_result' must be true or false")
     if not ref and not toolchain:
         raise StoreError(400, "list_cross_checks needs 'id' (a claim) or 'toolchain' (a compiler)")
     if toolchain and not matchm.parse_toolchain(matchm.compiler_id(toolchain)).family:
@@ -1635,20 +1646,23 @@ def list_cross_checks(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[st
         raise StoreError(400, "'limit' and 'offset' must be whole numbers") from e
     rows = newest_cross_checks(conn, claim_id=resolve_claim_id(conn, ref) if ref else "", toolchain=toolchain, history=history)
     counts = {o: sum(1 for x in rows if x["outcome"] == o) for o in CROSS_OUTCOMES}
+    null_counts = {o: sum(1 for x in rows if x["outcome"] == o and x["null_result"]) for o in CROSS_OUTCOMES}
     if outcome:
         rows = [x for x in rows if x["outcome"] == outcome]
+    if null_result is not None:
+        rows = [x for x in rows if x["null_result"] is null_result]
     page = rows[offset:offset + limit]
-    out: dict[str, Any] = {"cross_checks": page, "total": len(rows), "offset": offset, "counts": counts}
+    out: dict[str, Any] = {"cross_checks": page, "total": len(rows), "offset": offset, "counts": counts, "null_result_counts": null_counts}
     if offset + limit < len(rows):
         out["next_offset"] = offset + limit
     return out
 
 
 def cross_check_toolchains(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Every compiler with cross-checks and how many rules had each outcome there."""
-    counts = {r[0]: dict.fromkeys(CROSS_OUTCOMES, 0) for r in conn.execute("SELECT DISTINCT toolchain FROM cross_checks ORDER BY toolchain")}
+    """Every compiler with cross-checks and how many rules are in each of CROSS_GROUPS there."""
+    counts = {r[0]: dict.fromkeys(CROSS_GROUPS, 0) for r in conn.execute("SELECT DISTINCT toolchain FROM cross_checks ORDER BY toolchain")}
     for x in newest_cross_checks(conn):
-        counts[x["toolchain"]][x["outcome"]] += 1
+        counts[x["toolchain"]]["no_effect" if x["null_result"] and x["outcome"] == "no_difference" else x["outcome"]] += 1
     return [{"toolchain": tc, **c} for tc, c in counts.items()]
 
 
