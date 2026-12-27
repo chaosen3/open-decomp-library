@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 from typing import Any
 
-from . import backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
+from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
@@ -1119,12 +1119,16 @@ class LibraryApp:
   <div class="pip-inner">
     <div class="pip-bar">
       <div class="pip-stats">
+        <span class="tmux-badge">ODL v{ui.esc(__version__)}</span>
         <a class="pip-cell" href="/catalog"><span>CLAIMS</span><strong>{c_cnt:,}</strong></a>
         <a class="pip-cell cert" href="/catalog"><span>VERIFIED</span><strong>{mc_cnt}/{c_cnt}</strong></a>
         <a class="pip-cell" href="/roadmaps"><span>ROADMAPS</span><strong>{r_cnt}</strong></a>
         {f'<a class="pip-cell good" href="/facts"><span>SYMBOLS</span><strong>{facts_cnt:,}</strong></a>' if facts_cnt is not None else f'<a class="pip-cell" href="/sections"><span>SECTIONS</span><strong>{s_cnt}</strong></a>'}
       </div>
-      <div class="pip-cell grow"><a href="/playground">Playground</a><a href="/workers">Compilers</a><a href="/passes">Pass Atlas</a><a href="/c2-passes">c2 Passes</a><a href="/docs">API</a><a href="/skill.md">skill.md</a><a href="/feed.xml">Atom</a><a href="/export/bundle.json">Bundle</a><a href="/start.md">MCP</a></div>
+      <div class="pip-cell grow">
+        <span class="tmux-keys" aria-hidden="true"><span><kbd>/</kbd>search</span><span><kbd>Ctrl K</kbd>jump</span><span><kbd>&uarr;&darr;</kbd>inspect</span><span><kbd>Enter</kbd>open</span><span class="tmux-sep">&middot;</span></span>
+        <a href="/playground">Playground</a><a href="/workers">Compilers</a><a href="/passes">Pass Atlas</a><a href="/c2-passes">c2 Passes</a><a href="/docs">API</a><a href="/skill.md">skill.md</a><a href="/feed.xml">Atom</a><a href="/export/bundle.json">Bundle</a><a href="/start.md">MCP</a>
+      </div>
     </div>
     <div class="pip-subfoot">
       <span>The Open Decompilation Library · {ui.esc(p.id)} · zero-leak clean room</span>
@@ -1529,7 +1533,7 @@ class LibraryApp:
             if fp["mw_pairs"] else ui.esc(fp["mw"])
         )
         fp_syms_hidden = "" if fp["syms"] else " hidden"
-        plat_btns = [f'<button type="button" data-proj-plat="all" aria-pressed="true">All ({len(proj_rows)})</button>']
+        plat_btns = [f'<button type="button" data-proj-plat="all" aria-pressed="true">All <b>{len(proj_rows)}</b></button>']
         for pkey, plbl in (
             ("pc", "PC"),
             ("ppc", "GC/Wii/360"),
@@ -1540,13 +1544,13 @@ class LibraryApp:
         ):
             pct_n = plat_counts.get(pkey, 0)
             if pct_n > 0:
-                plat_btns.append(f'<button type="button" data-proj-plat="{pkey}" aria-pressed="false">{plbl} ({pct_n})</button>')
+                plat_btns.append(f'<button type="button" data-proj-plat="{pkey}" aria-pressed="false">{plbl} <b>{pct_n}</b></button>')
         pip_archives_html = (
             '<section class="pip-workspace hero-zone">'
             '<div class="term-section-bar">'
             '<div class="term-section-title">'
-            f'<span class="eyebrow">Project Profiles · <span id="odl-proj-count">{len(proj_rows):02d}</span> Indexed</span>'
             '<h2>Decompilation projects</h2>'
+            f'<span class="tui-count">[<span id="odl-proj-count">{len(proj_rows):02d}</span>]</span>'
             '</div>'
             '<div class="holorack-filters" id="odl-proj-filters" role="group" aria-label="Filter projects by platform">'
             f'{"".join(plat_btns)}'
@@ -1591,7 +1595,7 @@ class LibraryApp:
             '<span>·</span>'
             f'<a id="odl-dos-rubric-link" href="{ui.esc(fp["href"])}">Rubric</a>'
             '</div>'
-            f'<a class="btn tinted sm" id="odl-dos-open" href="{ui.esc(fp["href"])}">Open project &rarr;</a>'
+            f'<a class="btn tinted sm" id="odl-dos-open" href="{ui.esc(fp["href"])}">&#9656; Open project</a>'
             '</div></section></div></section>'
         )
 
@@ -1665,8 +1669,8 @@ class LibraryApp:
         prompt_bar = (
             '<div class="overview-strip">'
             '<div class="term-prompt">'
-            '<span class="term-prompt-sig">Filter</span>'
-            '<input id="odl-shelf-filter" type="search" aria-label="Filter projects, claims and sections" placeholder="Filter projects, compilers, or middleware — press Enter for full-text search..." autocomplete="off">'
+            '<span class="term-prompt-sig">&gt;_</span>'
+            '<input id="odl-shelf-filter" type="search" aria-label="Filter projects, claims and sections" placeholder="filter projects, compilers, or middleware — Enter for full-text search..." autocomplete="off">'
             f'<span class="prompt-meta">{" · ".join(meta_bits)}</span>'
             '</div></div>'
         )

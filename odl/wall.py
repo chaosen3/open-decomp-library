@@ -246,15 +246,15 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
         '<div class="rd-actions">'
         '<button type="button" class="btn ghost sm" id="odl-rd-prev" aria-label="Previous claim">&laquo;</button>'
         '<button type="button" class="btn ghost sm" id="odl-rd-next" aria-label="Next claim">&raquo;</button>'
-        f'<a class="btn tinted sm" id="odl-rd-open" href="{esc(f_href)}">Open claim &rarr;</a>'
+        f'<a class="btn tinted sm" id="odl-rd-open" href="{esc(f_href)}">&#9656; Open claim</a>'
         '</div></div>'
     )
 
     return (
         f'<section class="wall hero-zone" id="odl-claim-wall" aria-label="Every claim in the library" data-first="{esc(f_id)}">'
         '<div class="wall-head"><div class="wall-title">'
-        '<span class="eyebrow">The Stacks · Compiler Verification Matrix</span>'
-        '<h2>Claim wall</h2></div>'
+        '<h2>Claim wall</h2>'
+        f'<span class="tui-count">[{total:,}]</span></div>'
         f'{kpis}</div>'
         '<div class="wall-bar">'
         f'<div class="wall-chips" role="group" aria-label="Light up claims by symptom">{"".join(chips)}'

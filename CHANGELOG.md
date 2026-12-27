@@ -2,6 +2,14 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.28] — 2026-12-27
+
+Re-introduces tactile terminal character via a **TUI / OLED Hybrid** layout and upgrades the default **Glacier** colourway from gold/yellow verification accents to a cohesive **Cobalt & Frost** palette. Changes web templates and stylesheet only; CLI tools and compiler workers need no behaviour changes.
+
+### Web UI
+- **TUI / OLED Hybrid chrome** — Rebuilds the Home workspace panels (`> DECOMPILATION PROJECTS`, `> CLAIM WALL`, `> BROWSE BY STACK`) with `btop`-style border-embedded titles and counts, adds refined `1px` stepped folder tabs and uppercase monospace branding with restrained active phosphor glow, introduces a dashed `>_` command prompt bar and monospace project/compiler lists, and adds a `tmux`-style bottom statusline (`ODL v0.5.28` badge + keyboard hints). Subtle OLED scanline texture is scoped strictly to the header, footer, and outer page backdrop so Claim Wall squares, code blocks, and diffs stay razor-sharp.
+- **Glacier default palette: Graphite, Arctic Cobalt & Frost** — Replaces the warm gold/yellow verified & Claim Wall colour on the default `glacier` theme with crisp **Arctic Cobalt** UI chrome (`#6aa4fc`), luminous **Frost** verified/coverage accents (`#7aece5`), and a multi-hue **Cobalt → Polar Blue → Cerulean → Frost** (`#182b52 → #244d8f → #3087bf → #72ece6`) Claim Wall gradient with a snow-white active tile cursor (`#f0f8ff`). **Steel & Brass** and **Obsidian & Copper** also inherit the TUI/OLED chrome cleanly.
+
 ## [0.5.27] — 2026-12-27
 
 Calibrates the desktop page container width to `1620px` (midpoint between `1360px` and `1920px`) for comfortable wide-monitor framing while keeping all Claim Wall filter chips on a single row. Stylesheet change only.
