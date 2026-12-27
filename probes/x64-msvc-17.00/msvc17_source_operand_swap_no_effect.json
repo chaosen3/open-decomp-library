@@ -24,7 +24,7 @@
     "null-result"
   ],
   "fix": "Do not spend tries on swapping the operands of + in the source when both are plain register locals. Change which local is initialised first instead.",
-  "body": "Measured null result: both spellings compile to the same instructions, `lea ecx, [rbx+rdi]` included, because the compiler re-sorts the operands of a commutative operation. Measured for + on two int locals; operands that are calls, conversions or memory reads can behave differently. Background on the mechanism: the MIT-licensed c2scope notes (vs2005-cpp contributors); the behaviour stated here is what this probe measures.",
+  "body": "Measured null result: both spellings compile to the same instructions, `lea ecx, [rbx+rdi]` included, because the compiler re-sorts the operands of a commutative operation. Measured for + on two int locals; operands that are calls or conversions can behave differently. One operand read from memory makes no difference: p[i] op v and v op p[i] gave the same code for +, |, ^, * and &, except for * in a loop that the compiler vectorises. Added on 23 Dec 2026: the same holds for an int sum of members read through one pointer. p->a + p->b + p->c, any other order, separate += statements and named temporaries all load the highest offset first and offset 0 last. A call between the statements keeps their order. Prompted by xwcg's compiler notes (github.com/xwcg/ReverseCompiler). Background on the mechanism: the MIT-licensed c2scope notes (vs2005-cpp contributors); the behaviour stated here is what this probe measures. Corrected on 27 Dec 2026, prompted by the notes of c2scope (github.com/NoahBPeterson/c2scope).",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "symbol": "probe_fn",
