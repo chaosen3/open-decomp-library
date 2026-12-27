@@ -2,7 +2,9 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.23] — 2026-12-27
+
+Rules for older and 32-bit versions of Visual C++ name more functions of their own compiler. This changes pages and answers of the server only; clients and compiler workers need no update.
 
 ### Compiler steps
 - **Rules for older and 32-bit versions of Visual C++ now also name the functions that do the same job there under another name.** 0.5.22 left out a listed function that does not exist in the rule's compiler. For 17 of the 50 listed functions something takes its place in some or all x86 versions: the same function under another name, a larger function that includes it, or another way to do the job. Rule pages, the playground, the API and the MCP tools name it with its own address and say which of these it is. Found by comparing code, callers and callees, not by similar names. Where nothing takes a function's place, nothing is shown.
