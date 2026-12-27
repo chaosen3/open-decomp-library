@@ -305,7 +305,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 }
 .top-inner {
   width: 100%;
-  max-width: 1920px;
+  max-width: 1620px;
   min-width: 0;
   margin: 0 auto;
   padding: 0 1.75rem;
@@ -532,7 +532,7 @@ nav.views li.sep { width: 1px; height: 0.9rem; margin: 0 0.25rem; background: va
    ========================================================================== */
 main {
   width: 100%;
-  max-width: 1920px;
+  max-width: 1620px;
   min-width: 0;
   margin: 0 auto;
   padding: 1.25rem 1.75rem 2.2rem;
@@ -1620,7 +1620,7 @@ footer.pip-status {
 }
 .pip-inner {
   width: 100%;
-  max-width: 1920px;
+  max-width: 1620px;
   min-width: 0;
   margin: 0 auto;
   padding: 0.82rem 1.75rem;

@@ -2,6 +2,10 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.27] — 2026-12-27
+
+Calibrates the desktop page container width to `1620px` (midpoint between `1360px` and `1920px`) for comfortable wide-monitor framing while keeping all Claim Wall filter chips on a single row. Stylesheet change only.
+
 ## [0.5.26] — 2026-12-27
 
 Wide-screen layout and chip alignment polish following `0.5.25`. Changes stylesheet only; clients and compiler workers need no behaviour changes.
