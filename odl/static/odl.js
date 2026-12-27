@@ -86,10 +86,23 @@
   var dlg = doc.getElementById("odl-palette");
   var pinput = doc.getElementById("odl-pinput");
   var plist = doc.getElementById("odl-plist");
+  var pcount = doc.getElementById("odl-pcount");
   var itemsCache = null;
   var fuseInst = null;
   var selIdx = 0;
   var curHits = [];
+
+  var KIND_LABELS = {
+    page: "tool",
+    project: "project",
+    claim: "claim",
+    toolchain: "compiler",
+    middleware: "sdk",
+    roadmap: "roadmap",
+    "c2-pass": "c2 pass",
+    pass: "pass",
+    search: "search"
+  };
 
   function setSelected(n) {
     if (!plist || !curHits.length) return;
@@ -143,6 +156,10 @@
     curHits = matchItems(q);
     selIdx = 0;
     plist.textContent = "";
+    if (pcount) {
+      if (!(q || "").trim()) pcount.textContent = curHits.length + " quick tools";
+      else pcount.textContent = curHits.length + " result" + (curHits.length === 1 ? "" : "s");
+    }
     if (!curHits.length) {
       var li = doc.createElement("li");
       li.className = "empty";
@@ -155,12 +172,23 @@
       var a = doc.createElement("a");
       a.href = it.href;
       if (i === 0) a.className = "sel";
-      var left = doc.createElement("span");
-      left.textContent = it.title;
+      var main = doc.createElement("span");
+      main.className = "pal-main";
+      var title = doc.createElement("span");
+      title.className = "pal-title";
+      title.textContent = it.title;
+      main.appendChild(title);
+      if (it.sub) {
+        var sub = doc.createElement("span");
+        sub.className = "pal-sub";
+        sub.textContent = it.sub;
+        main.appendChild(sub);
+      }
       var right = doc.createElement("span");
-      right.className = "pill";
-      right.textContent = it.sub || it.kind;
-      a.appendChild(left);
+      var k = String(it.kind || "item");
+      right.className = "pal-kind k-" + k.replace(/[^a-z0-9-]/g, "");
+      right.textContent = KIND_LABELS[k] || k;
+      a.appendChild(main);
       a.appendChild(right);
       a.addEventListener("mousemove", function () { setSelected(i); });
       li.appendChild(a);

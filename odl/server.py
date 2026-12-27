@@ -1019,25 +1019,74 @@ class LibraryApp:
         facts_meta = factsm.get_meta(self.facts_path) if self.facts_path else None
         facts_cnt = int(facts_meta.get("function_count", 0)) if facts_meta and str(facts_meta.get("function_count", "")).isdigit() else None
 
-        def nav_a(href: str, label: str, key: str, count: int | None = None) -> str:
+        def nav_a(href: str, label: str, key: str, count: int | None = None, items: list[tuple[str, str, str]] | None = None) -> str:
             cur = ' aria-current="page"' if active == key else ""
             ct = f' <span class="badge-ct">{count:,}</span>' if count is not None else ""
-            return f'<li><a href="{href}"{cur}>{ui.esc(label)}{ct}</a></li>'
+            if not items:
+                return f'<li><a href="{href}"{cur}>{ui.esc(label)}{ct}</a></li>'
+            drop_links = "".join(
+                f'<a class="nd-item" href="{ui.esc(ih)}">'
+                f'<span class="nd-t">{ui.esc(it)}</span>'
+                f'<span class="nd-s">{ui.esc(isub)}</span>'
+                '</a>'
+                for ih, it, isub in items
+            )
+            return (
+                '<li class="has-drop">'
+                f'<a href="{href}"{cur}>{ui.esc(label)}{ct}<span class="nav-caret" aria-hidden="true">&#9662;</span></a>'
+                f'<div class="nav-drop"><div class="nav-drop-box">{drop_links}</div></div>'
+                '</li>'
+            )
+
+        proj_drop = [
+            ("/", "All Projects", "Split-pane project dossiers & Claim Wall"),
+            ("/roadmaps", "Roadmaps", f"{r_cnt} active decompilation milestones"),
+            ("/sections", "Sections & Middleware", f"{s_cnt} compiler & SDK shelves"),
+            ("/rubric", "Quality Rubric", "Clean-room verification standards"),
+        ]
+        cat_drop = [
+            ("/catalog", "All Claims", f"{c_cnt:,} rules ({mc_cnt:,} compiler-verified)"),
+            ("/catalog?sort=impact", "Sorted by Impact", "Most field-proven matches first"),
+            ("/sections", "Browse by Section", "Filter by compiler or middleware"),
+            ("/new", "+ Submit New Claim", "Contribute a clean-room A/B probe"),
+        ]
+        pg_drop = [
+            ("/playground", "A/B Compiler Playground", "Compile two C/C++ snippets side-by-side"),
+            ("/playground?mode=matrix", "Compiler Matrix", "One snippet across compilers & flags"),
+            ("/playground?mode=bisect", "Zero-Leak Flag Bisector", "Search matching flags locally in browser"),
+        ]
+        sym_drop = [
+            ("/facts", "Symbol & Function Atlas", f"{facts_cnt:,} indexed symbols & PDB types" if facts_cnt else "Search indexed symbols & types"),
+            ("/facts/types/diff", "Cross-Game Struct Diff", "Compare field offsets across games"),
+            ("/facts/twins", "Middleware Twin Matcher", "Align identical methods across games"),
+        ]
+        comp_drop = [
+            ("/workers", "Live Compiler Farm", f"{live_compiler_cnt} air-gapped compilers online" if live_compiler_cnt else "Air-gapped compiler worker nodes"),
+            ("/passes", "Multi-Compiler Pass Atlas", "6 backends, 37 documented passes"),
+            ("/c2-passes", "MSVC c2.dll Passes", "12 Visual C++ backend passes & entry points"),
+        ]
+        docs_drop = [
+            ("/start.md", "Agent Onboarding (start.md)", "MCP setup & clean-room workflow"),
+            ("/skill.md", "Agent Skill (skill.md)", "Drop-in SKILL.md for coding agents"),
+            ("/docs", "REST & OpenAPI Reference", "/openapi.json & endpoint index"),
+            ("/feed.xml", "Atom Feed", "Subscribe to verified claims"),
+            ("/export/bundle.json", "Export Bundle (JSON)", "Full clean-room library snapshot"),
+        ]
 
         nav_main = (
-            nav_a("/", "Projects", "shelves")
-            + nav_a("/catalog", "Catalog", "catalog", c_cnt)
+            nav_a("/", "Projects", "shelves", items=proj_drop)
+            + nav_a("/catalog", "Catalog", "catalog", c_cnt, items=cat_drop)
             + nav_a("/search", "Search & Diff", "search")
-            + nav_a("/playground", "Playground", "playground")
-            + (nav_a("/facts", "Symbols", "facts") if facts_meta else "")
-            + nav_a("/workers", "Compilers", "workers", live_compiler_cnt if live_compiler_cnt > 0 else None)
+            + nav_a("/playground", "Playground", "playground", items=pg_drop)
+            + (nav_a("/facts", "Symbols", "facts", items=sym_drop) if facts_meta else "")
+            + nav_a("/workers", "Compilers", "workers", live_compiler_cnt if live_compiler_cnt > 0 else None, items=comp_drop)
         )
         nav_aux = (
             nav_a("/sections", "Sections", "sections")
             + nav_a("/roadmaps", "Roadmaps", "roadmaps")
             + '<li class="sep" aria-hidden="true"></li>'
             + nav_a("/rubric", "Rubric", "rubric")
-            + nav_a("/start.md", "start.md", "start")
+            + nav_a("/start.md", "Docs & API", "start", items=docs_drop)
         )
 
         t_glacier = "true" if theme not in ("steel", "copper") else "false"
@@ -1137,8 +1186,18 @@ class LibraryApp:
   </div>
 </footer>
 <dialog id="odl-palette" class="palette" aria-label="Quick jump">
-  <div class="phead"><input id="odl-pinput" type="search" aria-label="Jump to a project, section, claim or roadmap" placeholder="Jump to project, compiler section, claim L0001, roadmap..." autocomplete="off"></div>
+  <div class="phead">
+    <span class="phead-sig" aria-hidden="true">&gt;_</span>
+    <input id="odl-pinput" type="search" aria-label="Jump to a project, section, claim or roadmap" placeholder="Jump to project, tool, compiler pass, claim L0001, or roadmap..." autocomplete="off">
+    <kbd class="phead-esc">Esc</kbd>
+  </div>
   <ul id="odl-plist"></ul>
+  <div class="pfoot" aria-hidden="true">
+    <span><kbd>&uarr;&darr;</kbd> navigate</span>
+    <span><kbd>Enter</kbd> open</span>
+    <span><kbd>L42</kbd> claim shortcut</span>
+    <span class="pfoot-ct" id="odl-pcount"></span>
+  </div>
 </dialog>
 <script src="{ui.esc(self.asset_url('odl.js'))}" defer></script>{hl_scripts}{"".join(f'<script src="{ui.esc(self.asset_url(sc))}" defer></script>' for sc in extra_scripts)}
 </body></html>"""
@@ -1289,6 +1348,7 @@ class LibraryApp:
             conn.close()
         items = [
             {"kind": "page", "title": "Interactive Clean-Room A/B Compiler Playground", "sub": "/playground · compile live on air-gapped compilers", "href": "/playground"},
+            {"kind": "page", "title": "Multi-Compiler Matrix", "sub": "/playground?mode=matrix · compare one snippet across compilers & flags", "href": "/playground?mode=matrix"},
             {"kind": "page", "title": "Zero-Leak Browser Flag Bisector", "sub": "/playground?mode=bisect · find matching flags in browser (0 target ASM bytes uploaded)", "href": "/playground?mode=bisect"},
             {"kind": "page", "title": "Live Compiler Verification Farm (Workers)", "sub": "/workers · air-gapped compiler nodes", "href": "/workers"},
             {"kind": "page", "title": "Multi-Compiler Pass Atlas (6 Backends, 37 Passes)", "sub": "/passes · MSVC, Xenon, CodeWarrior, IDO, agbcc, GCC/LLVM", "href": "/passes"},

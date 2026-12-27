@@ -2,6 +2,14 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.29] — 2026-12-27
+
+Rebuilds the `Ctrl+K` Quick-Jump command palette and adds hover/focus dropdown menus to the top navigation bar so tools previously buried in the footer are one hover away. Web UI changes only; CLI tools and compiler workers require no changes.
+
+### Web UI
+- **Rebuilt `Ctrl+K` Quick-Jump palette** — Widens the command palette to `680px` with a `>_` TUI prompt header, `Esc` hint, stacked two-line title + mono subtitle rows (fixing narrow vertical title wrapping caused by long `nowrap` route pills), compact colour-coded category badges (`TOOL`, `PROJECT`, `CLAIM`, `COMPILER`, `SDK`, `PASS`, `C2 PASS`, `ROADMAP`), and a keyboard navigation footer. Also adds `Multi-Compiler Matrix` to `/jump.json`.
+- **Hover & focus top-nav dropdown menus** — Adds TUI-framed hover/focus dropdowns under `PROJECTS` (All Projects, Roadmaps, Sections, Rubric), `CATALOG` (All Claims, Impact sort, Sections, Submit New Claim), `PLAYGROUND` (A/B Playground, Compiler Matrix, Flag Bisector), `SYMBOLS` (Symbol Atlas, Struct Diff, Twin Matcher), `COMPILERS` (Live Farm, Multi-Compiler Pass Atlas, MSVC `c2.dll` Passes), and right-aligned `DOCS & API` (`start.md`, `skill.md`, REST/OpenAPI `/docs`, Atom feed, Export Bundle), keeping the single-row top nav uncluttered while clicking any top tab still navigates directly.
+
 ## [0.5.28] — 2026-12-27
 
 Re-introduces tactile terminal character via a **TUI / OLED Hybrid** layout and upgrades the default **Glacier** colourway from gold/yellow verification accents to a cohesive **Cobalt & Frost** palette. Changes web templates and stylesheet only; CLI tools and compiler workers need no behaviour changes.

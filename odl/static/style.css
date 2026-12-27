@@ -525,7 +525,7 @@ nav.views ul {
   align-items: center;
   gap: 0.2rem;
 }
-nav.views a {
+nav.views > ul > li > a {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
@@ -543,8 +543,9 @@ nav.views a {
   margin-bottom: -1px;
   transition: color 120ms, border-color 120ms, background-color 120ms;
 }
-nav.views a:hover { color: var(--ink); text-decoration: none; }
-nav.views a[aria-current="page"] {
+nav.views > ul > li > a:hover,
+nav.views > ul > li.has-drop:hover > a { color: var(--ink); text-decoration: none; }
+nav.views > ul > li > a[aria-current="page"] {
   background: var(--page);
   border-color: var(--accent-line);
   border-bottom: 1px solid var(--page);
@@ -557,10 +558,88 @@ nav.views .badge-ct {
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
 }
-nav.views a[aria-current="page"] .badge-ct { color: var(--accent-ink); }
+nav.views > ul > li > a[aria-current="page"] .badge-ct { color: var(--accent-ink); }
 nav.views ul.views-aux { margin-left: auto; gap: 0.15rem; }
-nav.views ul.views-aux a { font-size: 0.72rem; padding: 0.42rem 0.56rem 0.42rem; }
+nav.views ul.views-aux > li > a { font-size: 0.72rem; padding: 0.42rem 0.56rem 0.42rem; }
 nav.views li.sep { width: 1px; height: 0.9rem; margin: 0 0.25rem; background: var(--line); flex: none; }
+
+/* Hover & Focus Dropdown Menus on Top Nav Tabs */
+nav.views li.has-drop { position: relative; }
+nav.views .nav-caret {
+  font-size: 0.62rem;
+  opacity: 0.65;
+  margin-left: 0.1rem;
+  transition: transform 120ms, opacity 120ms;
+}
+nav.views li.has-drop:hover .nav-caret,
+nav.views li.has-drop:focus-within .nav-caret {
+  opacity: 1;
+  color: var(--accent-ink);
+  transform: translateY(1px);
+}
+nav.views .nav-drop {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: 100%;
+  padding-top: 5px;
+  min-width: 18.5rem;
+  z-index: 55;
+}
+nav.views ul.views-aux li.has-drop .nav-drop {
+  left: auto;
+  right: 0;
+}
+nav.views li.has-drop:hover > .nav-drop,
+nav.views li.has-drop:focus-within > .nav-drop {
+  display: block;
+}
+nav.views .nav-drop-box {
+  background: var(--panel);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-card);
+  box-shadow: 0 16px 40px rgb(0 0 0 / 0.68);
+  padding: 0.32rem;
+  display: grid;
+  gap: 2px;
+}
+nav.views .nav-drop-box a.nd-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid transparent;
+  border-radius: var(--r-ctrl);
+  background: transparent;
+  text-decoration: none;
+}
+nav.views .nav-drop-box a.nd-item:hover,
+nav.views .nav-drop-box a.nd-item:focus-visible {
+  background: var(--accent-wash);
+  border-color: var(--accent-line);
+  text-decoration: none;
+  outline: none;
+}
+nav.views .nd-t {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.25;
+}
+nav.views .nav-drop-box a.nd-item:hover .nd-t,
+nav.views .nav-drop-box a.nd-item:focus-visible .nd-t {
+  color: var(--accent-ink);
+}
+nav.views .nd-s {
+  font-family: var(--font-sans);
+  font-size: 0.73rem;
+  font-weight: 400;
+  color: var(--ink-3);
+  line-height: 1.3;
+}
 
 /* ==========================================================================
    Main Container & Page Headers
@@ -1700,49 +1779,153 @@ pre {
   color: var(--accent-ink);
 }
 
-/* Quick-Jump Palette (<dialog>) */
+/* Quick-Jump Command Palette (<dialog>) */
 dialog.palette {
-  width: min(580px, calc(100vw - 2rem));
+  width: min(680px, calc(100vw - 2rem));
   padding: 0;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--accent-line);
   border-radius: var(--r-card);
   background: var(--panel);
   color: var(--ink);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.75);
+  overflow: hidden;
 }
-dialog.palette::backdrop { background: rgb(0 0 0 / 0.62); }
+dialog.palette::backdrop {
+  background: rgb(5 7 11 / 0.72);
+  backdrop-filter: blur(2px);
+}
 dialog.palette .phead {
-  padding: 0.72rem 0.95rem;
+  padding: 0.78rem 1rem;
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  gap: 0.55rem;
-  background: var(--panel-2);
+  gap: 0.65rem;
+  background: var(--wall-well);
+}
+dialog.palette .phead-sig {
+  font-family: var(--font-mono);
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--accent);
+  flex: none;
 }
 dialog.palette input {
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: 0;
   outline: none;
-  font-size: 0.9rem;
+  font-family: var(--font-mono);
+  font-size: 0.88rem;
   color: var(--ink);
 }
-dialog.palette ul { list-style: none; margin: 0; padding: 0.35rem; max-height: 360px; overflow-y: auto; }
+dialog.palette input::placeholder { color: var(--ink-3); }
+dialog.palette .phead-esc {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+}
+dialog.palette ul {
+  list-style: none;
+  margin: 0;
+  padding: 0.4rem;
+  max-height: 410px;
+  overflow-y: auto;
+  display: grid;
+  gap: 2px;
+}
 dialog.palette li a {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.5rem 0.68rem;
+  gap: 0.9rem;
+  padding: 0.52rem 0.72rem;
+  border: 1px solid transparent;
   border-radius: var(--r-ctrl);
-  font-size: 0.84rem;
   color: var(--ink-2);
 }
 dialog.palette li a:hover, dialog.palette li a.sel {
   background: var(--accent-wash-strong);
+  border-color: var(--accent-line);
   color: var(--ink);
   text-decoration: none;
 }
-dialog.palette .empty { padding: 1rem; color: var(--ink-3); text-align: center; }
+dialog.palette .pal-main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+dialog.palette .pal-title {
+  font-family: var(--font-display);
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+dialog.palette li a.sel .pal-title { color: var(--accent-ink); }
+dialog.palette .pal-sub {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+dialog.palette .pal-kind {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 0.14rem 0.48rem;
+  border-radius: var(--r-chip);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+}
+dialog.palette .pal-kind.k-page,
+dialog.palette .pal-kind.k-project {
+  color: var(--accent-ink);
+  border-color: var(--accent-line);
+  background: var(--accent-wash);
+}
+dialog.palette .pal-kind.k-claim {
+  color: var(--cert-ink);
+  border-color: var(--cert-border);
+  background: var(--cert-bg);
+}
+dialog.palette .pfoot {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.5rem 0.9rem;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  color: var(--ink-3);
+}
+dialog.palette .pfoot kbd {
+  color: var(--ink-2);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 0 4px;
+  margin-right: 3px;
+  font-size: 0.65rem;
+}
+dialog.palette .pfoot-ct { margin-left: auto; color: var(--ink-3); }
+dialog.palette .empty { padding: 1.25rem; color: var(--ink-3); text-align: center; font-family: var(--font-mono); font-size: 0.8rem; }
 
 /* ==========================================================================
    tmux-Style Bottom Statusline (keeps footer.pip-status contract cleanly)
@@ -2445,10 +2628,11 @@ main:focus { outline: none; }
 }
 
 @media (min-width: 641px) {
-  nav.views { overflow-x: visible; }
+  nav.views { overflow: visible; }
   nav.views ul { flex-wrap: wrap; row-gap: 0; }
 }
 @media (max-width: 640px) {
+  nav.views .nav-drop, nav.views .nav-caret { display: none !important; }
   nav.views {
     max-width: 100%;
     -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 2.4rem), transparent);
