@@ -1013,7 +1013,7 @@ class LibraryApp:
             s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
             r_cnt = conn.execute("SELECT COUNT(*) FROM roadmaps").fetchone()[0]
             w_info = store.list_workers(conn)
-            live_worker_cnt = int(w_info.get("online_workers") or 0)
+            live_compiler_cnt = int(w_info.get("online_compilers") or 0)
         finally:
             conn.close()
         facts_meta = factsm.get_meta(self.facts_path) if self.facts_path else None
@@ -1030,7 +1030,7 @@ class LibraryApp:
             + nav_a("/search", "Search & Diff", "search")
             + nav_a("/playground", "Playground", "playground")
             + (nav_a("/facts", "Symbols", "facts") if facts_meta else "")
-            + nav_a("/workers", "Compilers", "workers", live_worker_cnt if live_worker_cnt > 0 else None)
+            + nav_a("/workers", "Compilers", "workers", live_compiler_cnt if live_compiler_cnt > 0 else None)
         )
         nav_aux = (
             nav_a("/sections", "Sections", "sections")

@@ -20,9 +20,7 @@ _NOT_DUP = "NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.
 #: How many symptom chips the wall offers (the most common ones).
 TOP_SYMPTOMS = 12
 #: A compiler group with more claims than this takes a full row of the wall.
-BIG_GROUP = 400
-#: A compiler group with more claims than this uses 10 vertical rows instead of 7 to stay inside one viewport.
-MEGA_GROUP = 500
+BIG_GROUP = 200
 #: Longest fix text sent to the wall's detail readout.
 FIX_CHARS = 240
 
@@ -221,12 +219,12 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
             if is_section
             else f'<a class="wg-name" href="/catalog?isa={esc(slug)}" title="{esc(title)}">{esc(short_title)}</a>'
         )
-        g_cls = "wg" + (" mega" if len(cs) > MEGA_GROUP else (" big" if len(cs) > BIG_GROUP else ""))
+        g_cls = "wg" + (" big" if len(cs) > BIG_GROUP else "")
         blocks.append(
             f'<div class="{g_cls}" data-wall-group="{esc(slug)}">'
             f'<div class="wg-head">{name}<span class="wg-slug">{esc(slug)}</span>'
             f'<span class="wg-ct"><b>{len(cs):,}</b></span></div>'
-            f'<div class="wg-scroll"><div class="wg-cells">{"".join(links)}</div></div></div>'
+            f'<div class="wg-cells">{"".join(links)}</div></div>'
         )
 
     first = cells[-1] if cells else None

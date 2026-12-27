@@ -453,6 +453,7 @@ details.user-menu[open] > summary, details.user-menu > summary:hover {
   background: var(--panel);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-card);
+  box-shadow: 0 12px 30px rgb(0 0 0 / 0.5);
   padding: 0.3rem;
   display: grid;
   gap: 2px;
@@ -1133,19 +1134,18 @@ a.kpi:hover { background: var(--panel-2); text-decoration: none; }
   padding: 0.95rem 1.15rem 0.75rem;
 }
 .wall-body {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 1.05rem 1.65rem;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
+  gap: 0.95rem 1.4rem;
+  align-items: start;
 }
 .wg {
   min-width: 0;
-  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 0.42rem;
 }
-.wg.big, .wg.mega { flex: 1 0 100%; }
+.wg.big { grid-column: 1 / -1; }
 .wg-head {
   display: flex;
   align-items: baseline;
@@ -1163,30 +1163,19 @@ a.kpi:hover { background: var(--panel-2); text-decoration: none; }
 }
 a.wg-name:hover { color: var(--ink); text-decoration: none; }
 .wg-slug { font-family: var(--font-mono); font-size: 0.67rem; color: var(--ink-3); white-space: nowrap; }
-.wg:not(.big):not(.mega) .wg-slug { display: none; }
+.wg:not(.big) .wg-slug { display: none; }
 .wg-ct {
+  margin-left: auto;
   font-family: var(--font-mono);
   font-size: 0.68rem;
   color: var(--ink-3);
   white-space: nowrap;
 }
 .wg-ct b { color: var(--ink-3); font-weight: 500; }
-.wg-scroll {
-  overflow-x: auto;
-  max-width: 100%;
-  padding: 2px;
-  scrollbar-width: thin;
-}
 .wg-cells {
-  display: grid;
-  grid-auto-flow: column;
-  grid-template-rows: repeat(7, 10px);
-  grid-auto-columns: 10px;
+  display: flex;
+  flex-wrap: wrap;
   gap: 3px;
-  width: max-content;
-}
-.wg.mega .wg-cells {
-  grid-template-rows: repeat(10, 10px);
 }
 
 .wg-cells a, .wsw {
@@ -1253,16 +1242,15 @@ a.wg-name:hover { color: var(--ink); text-decoration: none; }
 .wall-scale i:last-child { margin-right: 4px; }
 
 @media (hover: none) {
-  .wg-cells { grid-template-rows: repeat(7, 11px); grid-auto-columns: 11px; gap: 3px; }
-  .wg.mega .wg-cells { grid-template-rows: repeat(10, 11px); }
+  .wg-cells { gap: 3px; }
   .wg-cells a { width: 11px; height: 11px; }
   .wall .tape-deck { position: sticky; bottom: 0; z-index: 3; }
 }
 @media (max-width: 640px) {
   .wall-canvas { padding: 0.75rem 0.8rem 0.65rem; }
   .wall-head, .wall-bar { padding-left: 0.8rem; padding-right: 0.8rem; }
-  .wg-cells { grid-template-rows: repeat(7, 9px); grid-auto-columns: 9px; gap: 2.5px; }
-  .wg.mega .wg-cells { grid-template-rows: repeat(10, 9px); }
+  .wall-body { grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 0.85rem 1rem; }
+  .wg-cells { gap: 2.5px; }
   .wg-cells a { width: 9px; height: 9px; }
 }
 

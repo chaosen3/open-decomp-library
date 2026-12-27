@@ -2,6 +2,15 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.25] — 2026-12-27
+
+UI polish following `0.5.24`. Changes web pages, styles and browser script only; clients and compiler workers need no behaviour changes.
+
+### Web UI
+- **Horizontal width-filling Claim Wall** — Squares now flow horizontally inside a responsive multi-column grid (with large compiler groups spanning full width) so small compilers sit as compact horizontal strips rather than skinny vertical sticks and big MSVC groups use the full desktop width cleanly.
+- **Account menu closes on outside click or `Escape`** — Clicking anywhere outside the signed-in username dropdown or pressing `Escape` dismisses it immediately, with clean popover elevation.
+- **Compilers nav badge** — The `Compilers` tab now displays the online compiler count (`37`) rather than the worker container count (`2`).
+
 ## [0.5.24] — 2026-12-27
 
 A calmer, de-cluttered web UI redesign with three new original dark colour palettes and a GitHub-style contribution-graph Claim Wall. This changes web pages, stylesheets and browser scripts only; CLI tools and compiler workers need no behaviour changes.

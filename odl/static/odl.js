@@ -610,6 +610,19 @@
     });
   });
 
+  // Close account dropdown (<details class="user-menu">) on outside click or Escape
+  var userMenus = doc.querySelectorAll("details.user-menu");
+  if (userMenus.length) {
+    doc.addEventListener("click", function (e) {
+      userMenus.forEach(function (m) {
+        if (m.open && !m.contains(e.target)) m.open = false;
+      });
+    });
+    doc.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") userMenus.forEach(function (m) { m.open = false; });
+    });
+  }
+
   // ------------------------------------------------------------------ Live Home Filter
   var shelfFilter = doc.getElementById("odl-shelf-filter");
   if (shelfFilter) {
