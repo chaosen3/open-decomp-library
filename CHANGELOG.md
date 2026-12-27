@@ -2,7 +2,9 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.22] — 2026-12-27
+
+Rules for Visual C++ no longer name functions of another version of the compiler. This changes pages and answers of the server only; clients and compiler workers need no update.
 
 ### Compiler steps
 - **A Visual C++ rule now shows only functions that exist in its own compiler.** The functions listed for each compiler step came from the 2012 x64 back end and were shown for every version. That was wrong for about a third of the linked rules, among them nearly all for 2005 and 2008. Rule pages, the playground, the API and the MCP tools now give the names, addresses and object files of the rule's compiler, and say which one that is.
@@ -10,6 +12,9 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 - The descriptions of the steps no longer name functions. Two of them now say from which version a feature is there: merging of adjacent stores and auto-vectorization, both in 2012 and later (tested: not in 2005 or 2008; 2010 was not tested).
 - API: a matched MSVC step has the new fields `functions_from`, `functions_known` and `functions_note`. `href` is empty for a function that has no page. For one rule, `target` is the build of its own compiler (empty for a rule about another compiler family), and the new field `compiler` names it.
 - `python -m odl.c2_functions FOLDER` rebuilds the list from `c2.dll` and `c2.pdb` files.
+
+### Rules
+- Three rule files in `probes/` have the corrected text of the live rules, for anyone who starts a new library from this repository: `movaps` against `movups` (L0027: Visual C++ 2012 and 2015 only), copying a struct of floats (L0048: the user-written `operator=` makes the difference), and `a + b` against `b + a` (L0258: operands read from memory make no difference either).
 
 ## [0.5.21] — 2026-12-26
 
