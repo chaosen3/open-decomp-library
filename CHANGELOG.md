@@ -2,6 +2,15 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.26] — 2026-12-27
+
+Wide-screen layout and chip alignment polish following `0.5.25`. Changes stylesheet only; clients and compiler workers need no behaviour changes.
+
+### Web UI
+- **Fluid wide-monitor width (`max-width: 1920px`)** — Expands the header, main workspace, and footer to match the Pi Hub's full-width canvas on wide desktops (with 4-column **Browse by stack** above `1560px`).
+- **Balanced Decompilation Projects split (`~45% / 55%`)** — Widens the left project list from fixed `23.5rem` to proportional `minmax(24rem, 0.9fr) minmax(0, 1.1fr)` so long project names never truncate awkwardly while the dossier stays balanced.
+- **Centered filter chips** — Fixes vertical alignment and spacing inside Claim Wall symptom chips (`.wchip`) and project platform filter buttons (`align-items: center` + `line-height: 1` instead of `baseline` inside a fixed height).
+
 ## [0.5.25] — 2026-12-27
 
 UI polish following `0.5.24`. Changes web pages, styles and browser script only; clients and compiler workers need no behaviour changes.
