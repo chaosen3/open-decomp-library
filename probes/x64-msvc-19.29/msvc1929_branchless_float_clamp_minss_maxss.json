@@ -25,7 +25,7 @@
     "branchless"
   ],
   "fix": "On MSVC 19.29, keep a two-sided float clamp free of side effects inside the if-blocks to get branchless maxss + minss; any conditional store forces comiss + jbe branches.",
-  "body": "Unlike MSVC 17.00 (which lowered `if (v < lo) v = lo; if (v > hi) v = hi;` with `comiss` and conditional branches), MSVC 19.29 `/O2` turns a pure two-sided float clamp into branchless `maxss xmm1, xmm0; minss xmm2, xmm1; movaps xmm0, xmm2; ret 0`. Recording a clamp flag to memory inside the `if` bodies disables if-conversion and emits two `comiss` + `jbe` branches with zero `minss`/`maxss`.",
+  "body": "Unlike MSVC 17.00 (which lowered `if (v < lo) v = lo; if (v > hi) v = hi;` with `comiss` and conditional branches), MSVC 19.29 `/O2` turns a pure two-sided float clamp into branchless `maxss xmm1, xmm0; minss xmm2, xmm1; movaps xmm0, xmm2; ret 0`. Recording a clamp flag to memory inside the `if` bodies disables if-conversion and emits two `comiss` + `jbe` branches with zero `minss`/`maxss`.\n\nIn the compiler: `GoptFindFloatMinMax`, which runs after the first `SsaOptimize` call in `GlobalOptimize`, replaces both compares and branches with a maximum and a minimum. It leaves the version with the stores unchanged. The public symbols of the 2012 compiler (cl 17.00) have no function of that name. Seen with c2scope on the 32-bit-hosted x64 compiler, which gives the same code; names are from Microsoft's public symbols, pointed out by fo4sf (pull request 3).",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",

@@ -24,7 +24,7 @@
     "sret"
   ],
   "fix": "To get direct rcx sret forwarding with no stack struct buffers or movups copies on MSVC 19.29, return a single named local on all paths; returning two distinct locals on branches blocks NRVO.",
-  "body": "When a function returns a 32-byte struct by value on Win64 (`sret` pointer in `rcx`), MSVC 19.29 applies NRVO if a single named local `r` is returned, passing `rcx` straight to `fill(&r, k)` with a 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. Returning two distinct local structs across a branch (`if (k > 0) return a; return b;`) whose addresses escape to `fill` prevents it, growing the frame to `sub rsp, 96` and copying via `movups`.",
+  "body": "When a function returns a 32-byte struct by value on Win64 (`sret` pointer in `rcx`), MSVC 19.29 applies NRVO if a single named local `r` is returned, passing `rcx` straight to `fill(&r, k)` with a 32-byte shadow frame (`sub rsp, 32`) and zero copy instructions. Returning two distinct local structs across a branch (`if (k > 0) return a; return b;`) whose addresses escape to `fill` prevents it, growing the frame to `sub rsp, 96` and copying via `movups`.\n\nIn the compiler: the pass is `RVO`, called `MscRVOProcessFunc` in 19.16. It rewrites the version with one local and leaves the version with two locals unchanged. Seen with c2scope on the 32-bit-hosted x64 compiler, which gives the same code; names are from Microsoft's public symbols, pointed out by fo4sf (pull request 3).",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",

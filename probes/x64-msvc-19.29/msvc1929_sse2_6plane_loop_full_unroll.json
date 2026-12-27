@@ -24,7 +24,7 @@
     "loop-unroll"
   ],
   "fix": "If an MSVC 19.29 target has 6 unrolled SSE2 plane iterations with no loop backedge, ensure the trip count is a compile-time constant (p < 6u) and compiled with /O2 rather than /O1 or MSVC 19.16.",
-  "body": "MSVC 19.29 (VS 2019 16.11) unrolls more than MSVC 19.16 does: under `/O2`, a 6-plane SSE2 AABB-frustum cull loop (`for (uint32_t p = 0; p < 6u; ++p)`) is completely unrolled into 6 inline `cmpleps` blocks with zero loop backedge (`jne`) and a `mov r11, rsp` prologue anchor (whereas MSVC 19.16 `/O2` kept the loop rolled). Compiling the same source with `/O1` keeps the loop rolled with a single `cmpleps` and a `jne` backedge.",
+  "body": "MSVC 19.29 (VS 2019 16.11) unrolls more than MSVC 19.16 does: under `/O2`, a 6-plane SSE2 AABB-frustum cull loop (`for (uint32_t p = 0; p < 6u; ++p)`) is completely unrolled into 6 inline `cmpleps` blocks with zero loop backedge (`jne`) and a `mov r11, rsp` prologue anchor (whereas MSVC 19.16 `/O2` kept the loop rolled). Compiling the same source with `/O1` keeps the loop rolled with a single `cmpleps` and a `jne` backedge.\n\nIn the compiler: `LurUnroll`, called from `GlobalOptimize`, unrolls the loop, which grows the function from 123 to 512 internal instructions. With `/O1`, or with 19.16 at `/O2`, it leaves the loop rolled. Seen with c2scope on the 32-bit-hosted x64 compiler, which gives the same code; names are from Microsoft's public symbols, pointed out by fo4sf (pull request 3).",
   "probe": {
     "toolchain": "x64/msvc-19.29",
     "symbol": "probe_fn",
