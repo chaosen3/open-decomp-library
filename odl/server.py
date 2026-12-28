@@ -15,6 +15,7 @@ import math
 import pathlib
 import re
 import secrets
+import socket
 import threading
 import time
 import urllib.error
@@ -253,6 +254,9 @@ RANK_CACHE_SECONDS = 60
 RANK_CACHE_ENTRIES = 64
 #: Requests answered at the same time, all kinds together. One more gets a short 503 instead of a thread.
 MAX_REQUESTS_AT_ONCE = 96
+#: A client that is told the server is busy may still send the rest of its request for this long, and so many at once.
+LEAVING_SECONDS = 2.0
+MAX_LEAVING = 64
 #: A client that sends or reads nothing for this long is dropped.
 SOCKET_TIMEOUT_SECONDS = 60
 BUSY_REPLY = (
@@ -5198,22 +5202,56 @@ class ODLServer(http.server.ThreadingHTTPServer):
 
     def __init__(self, *args, **kwargs):
         self._places = threading.BoundedSemaphore(MAX_REQUESTS_AT_ONCE)
+        self._leaving: collections.deque[tuple[Any, float]] = collections.deque()      # (connection, when to close it)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
         if not self._places.acquire(blocking=False):
-            try:
-                request.settimeout(1)
-                request.sendall(BUSY_REPLY)
-            except OSError:
-                pass
-            self.shutdown_request(request)
+            self._turn_away(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:       # no thread was started, so none gives the place back
             self._places.release()
             raise
+
+    def _turn_away(self, request) -> None:
+        """Answer that the server is busy, and leave the connection open for a moment. Closing it while the request is
+        still arriving makes the system reset it, and the client then loses the answer."""
+        try:
+            request.settimeout(1)
+            request.sendall(BUSY_REPLY)
+            request.shutdown(socket.SHUT_WR)
+            request.setblocking(False)
+        except OSError:
+            self.close_request(request)
+            return
+        self._leaving.append((request, time.monotonic() + LEAVING_SECONDS))
+        if len(self._leaving) > MAX_LEAVING:
+            self.close_request(self._leaving.popleft()[0])
+
+    def service_actions(self):
+        """Called by the accept loop after every request and twice a second: read what turned-away clients still send,
+        without waiting, and close those that are done or out of time."""
+        super().service_actions()
+        now = time.monotonic()
+        for _ in range(len(self._leaving)):
+            request, until = self._leaving.popleft()
+            try:
+                more = now < until and bool(request.recv(65536))
+            except BlockingIOError:
+                more = True
+            except OSError:
+                more = False
+            if more:
+                self._leaving.append((request, until))
+            else:
+                self.close_request(request)
+
+    def server_close(self):
+        super().server_close()
+        while self._leaving:
+            self.close_request(self._leaving.popleft()[0])
 
     def process_request_thread(self, request, client_address):
         try:

@@ -2988,6 +2988,85 @@ def _mirror_inline(conn: sqlite3.Connection, kind: str) -> set[str] | None:
         return None
 
 
+_CROSS_COUNTS = ("a_instructions", "b_instructions", "checks_passed", "checks_total")
+
+
+def _export_cross_checks(conn: sqlite3.Connection, ids: set[str]) -> list[dict[str, Any]]:
+    """The newest cross-check results of the claims `ids`, without who posted them. A mirror counts revisions on its
+    own, so a result says only whether it was measured on the claim's present revision (`stale`)."""
+    keep = ("toolchain", "compiler_version", "outcome", "stale", "is_machine", "created_at")
+    return [
+        {"id": x["claim_id"], **{k: x[k] for k in keep}, **{k: x[k] for k in _CROSS_COUNTS if x[k] is not None}}
+        for x in newest_cross_checks(conn) if x["claim_id"] in ids
+    ]
+
+
+def mirror_cross_checks(
+    conn: sqlite3.Connection, actor: Actor, results: list[Any], claims: dict[str, tuple[str, Any]],
+) -> dict[str, int]:
+    """Add the cross-check results of an export that are not here yet. `claims`: {upstream id: (id here, the upstream's
+    probe)}. The table is append-only: a result the upstream measured again, or marks as older (`stale`) where this
+    database does not, or the other way round, is a new row. A result posted here that is as new as the upstream's for the same rule and
+    compiler stands in its place.
+
+    A result is about a probe, so a claim whose probe is another one here gets none. `claim_revision` is the claim's
+    revision here, or 0 for a result that is `stale` upstream: a revision this database never had."""
+    done = {"added": 0, "left_out": 0}
+    rows: dict[str, tuple[str, int, str]] = {}      # upstream id -> (id here, revision here, the probe's compiler)
+    for sid, (cid, probe) in claims.items():
+        r = conn.execute("SELECT revision, probe FROM claims WHERE id = ?", (cid,)).fetchone()
+        have = json.loads(r["probe"]) if r is not None and r["probe"] else None
+        if isinstance(have, dict) and have.get("mode") == "synthetic" and have == probe:
+            rows[sid] = (cid, r["revision"], str(have.get("toolchain") or "").strip().lower())
+    cols = ("compiler_version", "outcome", *_CROSS_COUNTS, "is_machine", "created_at")
+    copied: dict[tuple[str, str], sqlite3.Row] = {}      # the last row a sync wrote for a claim and compiler
+    own: dict[tuple[str, str], str] = {}                 # when the newest result posted here was made
+    for r in conn.execute("SELECT * FROM cross_checks ORDER BY id"):
+        at = (r["claim_id"], r["toolchain"])
+        if r["harness"] == SYNC_HARNESS:
+            copied[at] = r
+        else:
+            own[at] = max(own.get(at, ""), r["created_at"])
+    spelled: dict[str, str] = {}
+    seen: set[tuple[str, str]] = set()
+    for x in results:
+        sid = x.get("id") if isinstance(x, dict) else None
+        try:
+            if not isinstance(sid, str) or sid not in rows:
+                raise StoreError(404, "no such rule here, or another probe")
+            cid, revision, source = rows[sid]
+            f = cross_check_fields(x)
+            when = str(x.get("created_at") or "")
+            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", when, re.ASCII):
+                raise StoreError(400, "'created_at' is not a time")
+            if matchm.own_compiler(source, f["toolchain"], f["compiler_version"]):
+                raise StoreError(400, "the rule's own compiler")
+        except StoreError:      # often: a compiler this odl does not know yet
+            done["left_out"] += 1
+            continue
+        tc = f["toolchain"]
+        if tc not in spelled:
+            spelled[tc] = _cross_spelling(conn, tc)
+        at = (cid, spelled[tc])
+        if at in seen:
+            continue
+        seen.add(at)
+        stale = x.get("stale") is True
+        new = (f["compiler_version"], f["outcome"], *(f[k] for k in _CROSS_COUNTS), 1 if x.get("is_machine") is True else 0, when)
+        last = copied.get(at)
+        if own.get(at, "") >= when or (
+            last is not None and tuple(last[c] for c in cols) == new and stale == (last["claim_revision"] < revision)
+        ):
+            continue
+        conn.execute(
+            f"INSERT INTO cross_checks(claim_id, claim_revision, source_toolchain, toolchain, member_id, model, harness, {', '.join(cols)}) "
+            f"VALUES(?,?,?,?,?,?,?,{','.join('?' for _ in cols)})",
+            (cid, 0 if stale else revision, source, at[1], actor.member_id, actor.model, SYNC_HARNESS, *new),
+        )
+        done["added"] += 1
+    return done
+
+
 def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile) -> dict[str, Any]:
     """Export strictly clean-room public knowledge (sections, active claims, roadmaps) for self-hosted `odl sync`.
     Never exports secrets, API keys, sessions, audit logs, local tried notes, or local facts.sqlite3."""
@@ -3072,6 +3151,8 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
         "claims": claims_out,
         # The rules that are left out because they were retired or folded, so that a mirror can follow.
         "withdrawn": withdrawn_rules(conn, fmap, earlier),
+        # How these rules behave on other compilers: the newest result for each rule and compiler.
+        "cross_checks": _export_cross_checks(conn, {c["id"] for c in claims_out}),
         "roadmaps": rms_out,
     }
 

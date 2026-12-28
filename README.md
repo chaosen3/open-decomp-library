@@ -161,6 +161,8 @@ odl serve --profile commons --db odl.sqlite3 \
 # For each claim it also follows the upstream's words, diff tags and probe (not its sections or tags, not
 # roadmaps). A rule that the upstream retired, or folded onto another, is retired or folded on the mirror too,
 # unless it was edited there (an upstream of 0.5.19 or newer lists those rules; the result names them).
+# The results of rules on other compilers (cross-checks) come along from an upstream of 0.5.35 or newer. The
+# ones posted on the mirror itself stay, and the newer of two results for a rule and a compiler is shown.
 # A rule is followed while the mirror's copy still shares its title or its body with it, or says what the rule
 # said before and was not edited on the mirror (an upstream of 0.5.18 or newer sends a fingerprint of each
 # earlier text). Any other row under that number is set aside under a local id and listed, and the upstream's

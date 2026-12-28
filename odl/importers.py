@@ -637,6 +637,25 @@ def _withdraw(
     return f"{cid} (= {onto})"
 
 
+_NO_CROSS = {"added": 0, "left_out": 0}
+
+
+def _follow_cross_checks(
+    conn: sqlite3.Connection, actor: store.Actor, bundle: dict[str, Any], claims: dict[str, tuple[str, Any]], warnings: list[str],
+) -> dict[str, int]:
+    """Copy the export's cross-check results that are new here (an export of odl 0.5.34 or older lists none)."""
+    results = bundle.get("cross_checks")
+    if not isinstance(results, list) or not claims:
+        return dict(_NO_CROSS)
+    out = store.mirror_cross_checks(conn, actor, results, claims)
+    if out["left_out"]:
+        warnings.append(
+            f"{out['left_out']} cross-check result(s) of the export were not copied: for a rule that is not here or has "
+            "another probe here, or for a compiler this odl does not know (a newer odl may)"
+        )
+    return out
+
+
 def _follow_withdrawals(
     conn: sqlite3.Connection,
     actor: store.Actor,
@@ -735,6 +754,7 @@ def sync_from_upstream(
     itself is converted on the spot, and a mirror whose upstream has renumbered since follows it
     (`store.renumber_ids`). A mirror also follows the upstream's words, diff tags and probe for each claim,
     and retires or folds what the upstream has retired or folded, but for rules edited here (`_follow_withdrawals`).
+    Both kinds of database take the upstream's cross-check results along (`store.mirror_cross_checks`).
     `mode="import"` copies the bundle into a library that keeps its own numbering; the upstream's id of a claim is
     then only its label `upstream:up-<id>`, and a roadmap's is not kept.
     With no mode the choice remembered in the database is used; a new or purely upstream database becomes a
@@ -812,7 +832,7 @@ def sync_from_upstream(
         return {
             "upstream": source_label, "exported_at": bundle.get("exported_at", ""), "mode": "mirror", "sections_added": 0,
             "claims_imported": 0, "claims_updated": 0, "claims_skipped": 0, "claims_withdrawn": 0,
-            "roadmaps_imported": 0, "roadmaps_skipped": 0,
+            "roadmaps_imported": 0, "roadmaps_skipped": 0, "cross_checks": dict(_NO_CROSS),
             "renumbered": {"claims": {}, "roadmaps": {}},
             "warnings": [
                 f"this bundle holds no claim or roadmap with an id a mirror can keep ({len(b_claims)} claim(s) and "
@@ -957,6 +977,7 @@ def sync_from_upstream(
     renumbered: dict[str, Any] = {"claims": {}, "roadmaps": {}}
     warnings: list[str] = []
     lists: dict[str, list[str]] = {}
+    cross = dict(_NO_CROSS)
 
     if eff == "mirror":
         assert plan is not None
@@ -1299,6 +1320,7 @@ def sync_from_upstream(
                 "under an upstream id: the upstream's rule was copied in, active, and the row here was left as it is. "
                 f"Retire or fold the upstream's rule here as well if this mirror should not show it: {_some(back)}"
             )
+        cross = _follow_cross_checks(conn, actor, bundle, {sid: (sid, c.get("probe")) for sid, c in u_claims}, warnings)
         # A warning names the first 20; these are the full lists.
         lists = {
             "set_aside": orphans, "updated": updated, "retitled": retitled, "retagged": retagged,
@@ -1378,6 +1400,14 @@ def sync_from_upstream(
                 f"imported): {_some(unlabelled)}"
             )
             lists = {"imported_without_label": unlabelled}
+        here = {
+            r["label"]: r["claim_id"]
+            for r in conn.execute("SELECT label, claim_id FROM claim_labels WHERE team = ?", (store.UPSTREAM_TEAM,)).fetchall()
+        }
+        cross = _follow_cross_checks(
+            conn, actor, bundle,
+            {sid: (here[lb], c.get("probe")) for sid, c in u_claims if (lb := f"up-{sid.lower()}") in here}, warnings,
+        )
         for rm in b_rms:
             title = str(rm["title"]).strip()
             if conn.execute("SELECT 1 FROM roadmaps WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1", (title,)).fetchone():
@@ -1408,6 +1438,7 @@ def sync_from_upstream(
         "claims_withdrawn": c_gone,
         "roadmaps_imported": rm_imp,
         "roadmaps_skipped": rm_skip,
+        "cross_checks": cross,
         "renumbered": renumbered,
         "warnings": warnings,
         "lists": lists,

@@ -1,9 +1,11 @@
 """A flood of requests must slow the server down at most, never stop it (26 Dec 2026: it did)."""
 import pathlib
 import shutil
+import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -50,7 +52,7 @@ class _Library(unittest.TestCase):
         self.actor = self._seed(self.conn)
 
     def serve(self) -> str:
-        srv = server.create_server(self.app, "127.0.0.1", 0)
+        self.httpd = srv = server.create_server(self.app, "127.0.0.1", 0)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -184,6 +186,38 @@ class FloodTests(_Library):
         self.assertEqual(out, [200, 200])
         for _ in range(6):
             self.assertEqual(_get(base + "/healthz")[0], 200)
+
+    def test_a_turned_away_client_can_send_its_request_after_the_answer(self):
+        with mock.patch.object(server, "MAX_REQUESTS_AT_ONCE", 1), mock.patch.object(server, "MAX_LEAVING", 3):
+            base = self.serve()
+            port = int(base.rsplit(":", 1)[1])
+            all_in, go = self._hold("render_claim", 1)
+            ts, _ = self._start(base + "/claim/L0001", 1)
+            self.assertTrue(all_in())
+            late = [socket.create_connection(("127.0.0.1", port), 10) for _ in range(3)]
+            time.sleep(0.3)      # the server has answered all of them; none has sent anything yet
+            for s in late:
+                for _ in range(3):
+                    s.sendall(b"POST /api/v1/find_fix HTTP/1.1\r\nHost: x\r\n" + b"X-Long: " + b"a" * 5000 + b"\r\n")
+                    time.sleep(0.02)
+                got = b""
+                while part := s.recv(4096):
+                    got += part
+                self.assertEqual(got, server.BUSY_REPLY)
+                s.close()
+            idle = [socket.create_connection(("127.0.0.1", port), 10) for _ in range(5)]      # two more than may wait
+            t0 = time.monotonic()
+            while len(self.httpd._leaving) != 3 and time.monotonic() - t0 < 5:
+                time.sleep(0.02)
+            self.assertEqual(len(self.httpd._leaving), 3)
+            while self.httpd._leaving and time.monotonic() - t0 < 10:
+                time.sleep(0.05)
+            self.assertFalse(self.httpd._leaving)                                             # closed when their time is up
+            for s in idle:
+                s.close()
+            go.set()
+            ts[0].join(10)
+        self.assertEqual(_get(base + "/healthz")[0], 200)
 
     def test_robots_keeps_crawlers_off_function_pages(self):
         st, _, body = _get(self.serve() + "/robots.txt")
