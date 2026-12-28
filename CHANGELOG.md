@@ -2,6 +2,18 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [Unreleased]
+
+### Installing
+- **ISA packs and project profiles are found after `pip install --user`** (issue 7, mauselol). On Windows `odl isa list` and `odl profile list` came back empty, and `odl diff` stopped with an error: the data was looked for in the environment's folder only. The record of the installed distribution is asked now, so `pip install --target` works too.
+
+### Compilers and rules
+- Visual C++ 2010 is on the public Playground: `x86/msvc-16.00` and `x64/msvc-16.00`.
+- Four rules for Visual C++ 2017 and 2019 by fo4sf (pull request 6): `/fp:fast` and one divisor for several divisions, `__declspec(safebuffers)`, the order of loads in a 4x4 transpose, nested scope guards with FH4.
+
+### Repository
+- The check that previews changed probes no longer fails for pull requests from forks. The preview is in the summary of the run; as a comment only where GitHub allows it.
+
 ## [0.5.33] — 2026-12-28
 
 Constant tables count for Visual C++ too. Update clients and compiler workers: the comparison changed. Rules and stored results stay as they are; of the published Visual C++ rules, none changes its answer.

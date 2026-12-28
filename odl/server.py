@@ -15,14 +15,13 @@ import math
 import pathlib
 import re
 import secrets
-import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 from typing import Any
 
-from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
+from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, datadir, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
@@ -49,9 +48,7 @@ CROSS_LABELS = {
 CROSS_PAGE_ROWS = 100
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
-_REPO_SKILL_MD = pathlib.Path(__file__).resolve().parent.parent / "skills" / "odl-decomp" / "SKILL.md"
-_SHARE_SKILL_MD = pathlib.Path(sys.prefix) / "share" / "open-decomp-library" / "skills" / "odl-decomp" / "SKILL.md"
-SKILL_MD_PATH = _REPO_SKILL_MD if _REPO_SKILL_MD.is_file() else _SHARE_SKILL_MD
+SKILL_MD_PATH = datadir.data_path("skills", "odl-decomp", "SKILL.md")
 
 # Fixed static allowlist (never arbitrary directory traversal)
 STATIC_FILES: dict[str, tuple[str, str]] = {

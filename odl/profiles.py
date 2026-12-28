@@ -8,14 +8,11 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
-import sys
 from typing import Any
 
-from . import isa as isam
+from . import datadir, isa as isam
 
-_REPO_PROJECTS_DIR = pathlib.Path(__file__).resolve().parent.parent / "profiles" / "projects"
-_SHARE_PROJECTS_DIR = pathlib.Path(sys.prefix) / "share" / "open-decomp-library" / "profiles" / "projects"
-DEFAULT_PROJECTS_DIR = _REPO_PROJECTS_DIR if _REPO_PROJECTS_DIR.is_dir() else _SHARE_PROJECTS_DIR
+DEFAULT_PROJECTS_DIR = datadir.data_path("profiles", "projects")
 
 
 @dataclasses.dataclass(frozen=True)

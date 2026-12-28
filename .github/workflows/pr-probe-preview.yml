@@ -99,8 +99,13 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Post or update sticky PR comment
+      - name: Show the preview in the run summary
         if: always() && hashFiles('preview.md') != ''
+        run: cat preview.md >> "$GITHUB_STEP_SUMMARY"
+
+      # A pull request from a fork gets a read-only token: there the preview is in the run summary only.
+      - name: Post or update sticky PR comment
+        if: always() && hashFiles('preview.md') != '' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v7
         with:
           script: |
