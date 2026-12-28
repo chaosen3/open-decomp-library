@@ -68,7 +68,7 @@ _KNOWS_IMPORT = re.compile(r"[-/]+std[=:](?:c|gnu)\+\+(?!(?:98|03|0x|11|1y|14|1z
 _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|root|home)\b", re.I)
 _MSVC_SAFE_FLAG = re.compile(
     r"^/(?:O[12abdgipstwxy0-9-]+|G[RrFASLYXyw34567BdefhzZ]-?|Gs\d{0,7}|Zp(?:1|2|4|8|16)?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
-    r"|arch:(?:IA32|SSE|SSE2|AVX|AVX2)|Zc:[a-zA-Z0-9_-]+|J|W[0-4]|Za|Ze|TP|TC|favor:(?:blend|AMD64|INTEL64)"
+    r"|arch:(?:IA32|SSE|SSE2|AVX|AVX2)|Zc:[a-zA-Z0-9_-]+|J|W[0-4]|Za|Ze|TP|TC|std:c\+\+1[47]|utf-8|favor:(?:blend|AMD64|INTEL64)"
     r"|Q(?:VMX128|fast_transcendentals|presched|nopresched|Ifist|Ifdiv-?))$"
 )
 _GNU_SAFE_FLAG = re.compile(

@@ -165,6 +165,19 @@ class FilterTests(unittest.TestCase):
                                     self.assertIn("assembler directive", done)
 
 
+class LanguageFlagTests(unittest.TestCase):
+    def test_the_standards_a_probe_may_ask_visual_c_for(self):
+        def check(flags):
+            probe.validate_probe_sandbox({"toolchain": "x64/msvc-19.29", "flags": flags, "symbol": "probe_fn", "source_a": TAIL, "source_b": TAIL + "\n"})
+
+        for flags in ("/O2 /std:c++14", "/O2 /std:c++17 /utf-8", "/O2 /fp:fast /GS /Gy /GR- /W3 /std:c++14 /Zc:inline- /utf-8"):
+            check(flags)
+        # C++20 has `import "x.h";`
+        for flags in ("/std:c++20", "/std:c++latest", "/std:c++14x", "/std:c++14;c++20", "/utf-8:x", "/source-charset:utf-8", "/ifcOutput", "/headerUnit"):
+            with self.subTest(flags), self.assertRaises(probe.ProbeError):
+                check("/O2 " + flags)
+
+
 class SlowThingsTests(unittest.TestCase):
     SLOW = r"^(\w+|\s|[^\w\s])+$(?!\n)\Z\w"
 

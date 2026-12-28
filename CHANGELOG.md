@@ -2,20 +2,24 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.32] — 2026-12-28
 
-Clang for 64-bit Windows as a compiler of its own, and the faults found on the way there.
+Clang for 64-bit Windows as a compiler of its own, and the faults found on the way there. Update clients and compiler workers: the comparison and the checks of probes changed. Rules and stored results stay as they are.
 
 ### Compilers
 - **`x64/clang-msvc-<version>`** — Clang with the Microsoft x64 ABI (`--target=x86_64-pc-windows-msvc`). Found wherever `clang` and `llvm-objdump` are, also where LLVM's Windows installer leaves it off `PATH`. The id says the version that was found, so `x64/clang-msvc-19.1.7` is only ever 19.1.7. Every machine gives it the same options and no headers of its own; `intrin.h` needs those of Visual C++, so it is refused with a reason. Also understood: `x64/clang-19.1.7-msvc`, `x64/clang-19.1.7-win64`, `clang-cl 19.1.7`. It is related neither to `x64/clang` (Linux) nor to Visual C++.
 - Ten probes in `probes/x64-clang-msvc-19.1.7/`, measured with LLVM 19.1.7. Sections `x64/clang-msvc`, `x64/clang-msvc-19.1.7` and `mw/rage9`.
 - New flags for GCC and Clang: `-ffunction-sections`, `-fno-math-errno`, `-fno-trapping-math`, `-funsafe-math-optimizations`, `-fapprox-func`, `-fms-extensions`, `-fms-compatibility`, `-fno-jump-tables`, `-fmerge-all-constants`, `-mno-omit-leaf-frame-pointer`.
+- New flags for Visual C++: `/std:c++14`, `/std:c++17` and `/utf-8`. A compiler that is too old for one says so, and the result names the flag that was ignored.
 - Clang under the name of `gcc` (macOS) is no longer listed as GCC.
 - `x64/clang` and `aarch64/clang` now make Linux code on Windows and macOS too. Without a target, Clang makes code for the system it runs on.
 
 ### Safety
 - `__asm` blocks are refused with `-fms-extensions` and for Clang for Windows too.
 - The word `import` is refused with C++20 or newer: `import "x.h";` told whether there is such a file.
+
+### Projects
+- **Drug Dealer Simulator** (`dds1`, PC Win64) has a page, and Visual C++ 2022 (cl 19.38, toolset 14.38) a section: `x64/msvc-19.38`. By mauselol, pull request 5. The checker farm has no compiler of that version yet.
 
 ### Comparing code
 - **Constants in Windows objects were not compared.** With `x86/mingw-gcc`, `x * 1.5f` and `x * 2.5f` counted as the same code. Constants, tables, strings, exception tables, catch blocks, filters and `__finally` blocks of Windows objects are compared now. No published rule depended on it.

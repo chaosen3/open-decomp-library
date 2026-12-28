@@ -248,7 +248,7 @@ class LostFlagTests(unittest.TestCase):
         for flags, said, arch in (
             ("/fp:fast", ("/fp:fast",), "x86"), ("/fp:strict", ("/fp:strict",), "x86"), ("/arch:SSE", ("/arch:SSE",), "x86"), ("/arch:SSE2", ("/arch:SSE2",), "x86"),
             ("/arch:IA32", ("/arch:IA32",), "x64"), ("/Ob3", ("/Ob3",), "x64"), ("/Op", ("/Op",), "x86"), ("/arch:AVX2", ("/arch:A", "/arch:V", "/arch:X", "/arch:2"), "x86"),
-            ("/Zc:threadSafeInit", ("/Zc:threadSafeInit",), "x64"), ("/GS", ("/GS",), "x86"),
+            ("/Zc:threadSafeInit", ("/Zc:threadSafeInit",), "x64"), ("/GS", ("/GS",), "x86"), ("/std:c++14", ("/std:c++14",), "x64"), ("/utf-8", ("/utf-8",), "x64"),
         ):
             with self.subTest(flags):
                 self.assertEqual(self.lost(f"/O2 {flags}", warned(*said), arch), (flags,))
