@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from odl import brief, matching, playground, probe, toolchains
+from odl import bisect, brief, companion, matching, playground, probe, toolchains
 
 ID = "x64/clang-msvc-19.1.7"
 CLANG = shutil.which("clang") or shutil.which("clang", path=r"C:\Program Files\LLVM\bin") or ""
@@ -17,7 +17,7 @@ OBJDUMP = (shutil.which("llvm-objdump", path=str(pathlib.Path(CLANG).parent)) or
 
 
 def coff(sections, symbols, machine=0x8664, time=0):
-    """A COFF object. sections: (name, flags, contents, [(offset, symbol number, type)]); symbols: (name, value, section, storage class)."""
+    """A COFF object. sections: (name, flags, contents, [(offset, symbol number, type)]); symbols: (name, value, section, storage class[, type])."""
     strings, heads, bodies = b"", b"", b""
     base = 20 + 40 * len(sections)
 
@@ -37,7 +37,7 @@ def coff(sections, symbols, machine=0x8664, time=0):
         bodies += body + b"".join(struct.pack("<2IH", *r) for r in rows)
         heads += struct.pack("<8s6I2HI", text(name, True), 0, 0, len(body), at if body else 0, at + len(body) if rows else 0, 0,
                              0xFFFF if many else len(rows), 0, flags | (0x01000000 if many else 0))
-    table = b"".join(struct.pack("<8sIhHBB", text(n), value, home, 0, kind, 0) for n, value, home, kind in symbols)
+    table = b"".join(struct.pack("<8sIhHBB", text(n), value, home, (*of, 0)[0], kind, 0) for n, value, home, kind, *of in symbols)
     return struct.pack("<2H3I2H", machine, len(sections), time, base + len(bodies), len(symbols), 0, 0) + heads + bodies + table + struct.pack("<I", 4 + len(strings)) + strings
 
 
@@ -46,8 +46,10 @@ RDATA, DATA, CODE, BSS = 0x40000040, 0xC0000040, 0x60000020, 0xC0000080
 
 class NameTests(unittest.TestCase):
     def test_every_way_to_name_it(self):
-        for text in ("x64/clang-19.1.7-msvc", "x64/clang-19.1.7-win64", "x64/clang-cl-19.1.7", "clang-cl 19.1.7", "clang 19.1.7 msvc x64"):
+        for text in ("x64/clang-19.1.7-msvc", "x64/clang-19.1.7-win64", "x64/clang-cl-19.1.7", "clang-cl 19.1.7", "clang 19.1.7 msvc x64", "win64/clang-19.1.7", "win64/clang-msvc-19.1.7"):
             self.assertEqual(matching.compiler_id(text), ID, text)
+        self.assertEqual(matching.compiler_id("win64/clang"), "x64/clang-msvc")
+        self.assertEqual(matching.compiler_id("win32/clang-cl-19.1.7"), "x86/clang-msvc-19.1.7")
         self.assertEqual(matching.compiler_id("x64/clang-msvc"), "x64/clang-msvc")
         self.assertEqual(matching.compiler_id(ID), ID)
         for text in ("x64/clang", "x64/clang-17", "aarch64/clang", "x64/msvc-19.29"):
@@ -59,7 +61,22 @@ class NameTests(unittest.TestCase):
         for other in ("x64/clang", "clang", "x64/msvc-19.29"):
             self.assertFalse(matching.same_toolchain(other, ID), other)
 
+    def test_results_are_stored_under_the_version_that_made_them(self):
+        self.assertEqual(matching.recorded_id(ID, "19.1.7"), ID)
+        self.assertEqual(matching.recorded_id("x64/clang-msvc", "clang version 19.1.7"), ID)
+        with self.assertRaises(ValueError):
+            matching.recorded_id(ID, "18.1.8")
+        self.assertEqual(matching.recorded_id("x64/clang", "19.1.7"), "x64/clang")
+
+    def test_its_name_on_decomp_me(self):
+        for platform, compiler in (("win64", "clang-19.1.7"), ("win64", "clang-cl-19.1.7"), ("x64", "clang-19.1.7-msvc")):
+            self.assertEqual(companion.map_decompme_target(platform, compiler), ("x64-msvc", ID))
+        self.assertEqual(companion.map_decompme_target("linux", "clang"), ("x64-gcc", "x64/clang"))
+
     def test_its_instruction_set_everywhere(self):
+        self.assertEqual(matching.isa_for(matching.parse_toolchain("x86/clang-msvc-19.1.7")), "x86-msvc")
+        self.assertEqual(bisect.resolve_bisect_profile(ID)["isa"], "x64-msvc")
+        self.assertEqual(bisect.resolve_bisect_profile("x64/clang")["isa"], "x64-gcc")
         for text in (ID, "x64/clang-msvc", "x64/clang-19.1.7-win64"):
             self.assertEqual(matching.isa_for(matching.parse_toolchain(text)), "x64-msvc")
             self.assertEqual(brief._isa_from_toolchain(text, "base"), "x64-msvc")
@@ -82,13 +99,18 @@ class NameTests(unittest.TestCase):
         self.assertEqual(probe._name_of("f", ["g", "f@@16"]), "f@@16")
         self.assertEqual(probe._name_of("f", ["?half@@YAMM@Z", "?f@@YAMM@Z"]), "?f@@YAMM@Z")
         self.assertEqual(probe._name_of("c", ["__real@3fc00000", "??_C@_05abc@"]), "")
+        self.assertEqual(probe._name_of("run", ["rerun@@8", "run@@16"]), "run@@16")
+        self.assertEqual(probe._name_of("f", ["?filt$0@0@?$f@H@@", "??$f@H@@YAHH@Z"]), "??$f@H@@YAHH@Z")       # a filter is no function
+        self.assertEqual(probe._name_of("f", ["?filt$0@0@f@@"]), "")
+        self.assertEqual(probe._name_of("?filt$0@0@f@@", ["f", "?filt$0@0@f@@"]), "?filt$0@0@f@@")
 
 
 class DiscoveryTests(unittest.TestCase):
-    def find(self, version="19.1.7", system="linux", machine="x86_64", which=lambda exe, path=None: exe):
+    def find(self, version="19.1.7", system="linux", machine="x86_64", which=lambda exe, path=None: exe, says=lambda *command: "a compiler"):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(pathlib.Path, "cwd", return_value=pathlib.Path(td)), \
                 mock.patch.object(toolchains, "_discover_msvc_root"), mock.patch.object(toolchains.shutil, "which", side_effect=which), \
-                mock.patch.object(toolchains, "_probe_gnu_version", return_value=version), mock.patch.object(toolchains.sys, "platform", system), \
+                mock.patch.object(toolchains, "_probe_gnu_version", return_value=version), mock.patch.object(toolchains, "_version_line", side_effect=says), \
+                mock.patch.object(toolchains.sys, "platform", system), \
                 mock.patch.object(toolchains.platform, "machine", return_value=machine), \
                 mock.patch.dict(os.environ, {"ODL_TOOLCHAINS": "", "ODL_MSVC_ROOTS": "", "BORLAND_ROOT": ""}):
             return toolchains.discover_toolchains()
@@ -96,7 +118,33 @@ class DiscoveryTests(unittest.TestCase):
     def test_the_id_says_the_version_that_was_found(self):
         self.assertEqual(self.find()[ID].version, "19.1.7")
         self.assertIn("x64/clang-msvc-21.1.0", self.find("21.1.0"))
-        self.assertFalse([k for k in self.find("") if "clang-msvc" in k])
+        for version in ("", "19", "clang of my own"):
+            self.assertFalse([k for k in self.find(version) if "clang-msvc" in k], version)
+        for name in ("x64/clang-19.1.7-msvc", "x64/clang-19.1.7-win64", "x64/clang-cl-19.1.7"):
+            self.assertEqual(toolchains.resolve_toolchain(name, self.find()).id, ID)
+
+    def test_only_with_the_disassembler_its_rules_are_written_for(self):
+        found = self.find(which=lambda exe, path=None: None if exe == "llvm-objdump" else exe)
+        self.assertNotIn(ID, found)
+        self.assertIn("x64/clang", found)
+
+    def test_clang_under_the_name_of_gcc(self):
+        """macOS and llvm-mingw have a `gcc` that is Clang."""
+        found = self.find(system="darwin", says=lambda *command: "Apple clang version 19.1.7 (clang-1900)")
+        self.assertFalse([k for k, tc in found.items() if tc.driver == "gcc"])
+        self.assertNotIn(ID, found)         # Apple has version numbers of its own
+        tc = toolchains.Toolchain(id="x64/mine", driver="gcc", arch="x64", isa_pack="x64-gcc", compiler="gcc")
+        for said, wanted in (("clang version 19.1.7", True), ("gcc (GCC) 14.2.0", False)):
+            with mock.patch.object(toolchains, "_version_line", return_value=said):
+                self.assertEqual(toolchains.is_clang(tc), wanted)
+
+    def test_an_installation_of_llvm_that_is_not_on_the_path(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(toolchains.os, "name", "nt"), mock.patch.dict(os.environ, {"ProgramFiles": td}):
+            with mock.patch.object(toolchains.shutil, "which", side_effect=lambda exe, path=None: f"{path}|{exe}" if path else None):
+                self.assertTrue(toolchains._find_llvm("clang").startswith(td))
+
+    def test_the_options_that_leave_visual_c_out(self):
+        self.assertEqual(toolchains.CLANG_WIN64_FLAGS, ("--target=x86_64-pc-windows-msvc", "-fms-compatibility-version=19.33", "-nostdlibinc", "-D__MM_MALLOC_H"))
 
     def test_every_machine_gives_the_same_options(self):
         for system, machine in (("linux", "x86_64"), ("linux", "aarch64"), ("win32", "AMD64"), ("darwin", "arm64")):
@@ -144,7 +192,8 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(a.instructions, b.instructions)
         self.assertFalse(probe.same_code(a, b))         # the catch block differs
         self.assertTrue(probe.same_code(a, probe.extract_objdump_proc(self.DUMP % ("07", "07"), "f")))
-        self.assertNotIn("0x63", " ".join(a.compare))
+        # The other handler may be of a function that was inlined here, so it counts too
+        self.assertFalse(probe.same_code(a, probe.extract_objdump_proc((self.DUMP % ("07", "07")).replace("0x63", "0x64"), "f")))
 
     def test_filters_and_finally_blocks(self):
         for name in ("?filt$0@0@f@@", "?fin$0@0@f@@", "?catch$2@?0?f@4HA", "?dtor$4@?0?f@4HA"):
@@ -156,8 +205,38 @@ class ReadingTests(unittest.TestCase):
                '\tcallq\t*(%rax)\n\tretq\n\t.seh_endproc\n"?g@@YAHXZ":\n\tnop\n'
         asm = probe.extract_gnu_proc(text, "f")
         self.assertEqual((asm.symbol, asm.instructions), ("?f@@YAHPEAUB@@H@Z", ["callq *(%rax)", "retq"]))
-        with self.assertRaises(probe.ProbeError):
-            probe.extract_gnu_proc(text, "real")        # a constant is not a function
+        self.assertEqual(probe.extract_gnu_proc(text.replace("f@@YAHPEAUB", "real@@YAHPEAUB"), "real").symbol, "?real@@YAHPEAUB@@H@Z")      # not the constant
+
+    def test_the_sections_of_a_listing(self):
+        """What stands in a section without code is taken for a function only if there is nothing else."""
+        code = "\t.long\t1\n%s\nf_two:\n\tnop\n\tretq\n"
+        for before in ("\t.data\nf_one:\n" + code % "\t.text", '\t.section\t.rdata,"dr"\nf_one:\n' + code % '\t.section\t.mine,"xr"', "\t.text\n\t.section\t.rodata\nf_one:\n" + code % "\t.previous",
+                       "\t.text\n\t.pushsection\t.data\nf_one:\n" + code % "\t.popsection", "\t.section\t__DATA,__const\nf_one:\n" + code % "\t.section\t__TEXT,__text,regular,pure_instructions"):
+            with self.subTest(before):
+                self.assertEqual(probe.extract_gnu_proc(before, "f_").symbol, "f_two")
+        self.assertEqual(probe.extract_gnu_proc("\t#APP\n\t.data\n\t#NO_APP\nf:\n\tretq\n", "f").symbol, "f")     # inline assembly left .data on
+
+    def test_the_end_of_a_function(self):
+        for end in ("\t.seh_endproc\n\t.p2align 4", '\t.seh_endproc\n"g":', "g:"):
+            asm = probe.extract_gnu_proc(f"\t.text\nf:\n\tnop\n$ehgcr_0_1:\n\tretq\n{end}\n\tint3\n", "f")
+            self.assertEqual(asm.instructions, ["nop", "retq"], end)
+            self.assertNotIn("int3", asm.compare)
+
+    def test_a_label_in_inline_assembly(self):
+        dump = "0000000000000000 <f>:\n       0: 90\tnop\n\n0000000000000001 <lab>:\n       1: b8 0%s 00 00 00\tmov\teax, 0x%s\n       6: c3\tret\n\n0000000000000010 <g>:\n      10: c3\tret\n"
+        text = "\t.text\nf:\n\t#APP\nlab:\n\tnop\n\t#NO_APP\n\tmovl\t$%s, %%eax\n\tretq\n"
+        for a, b in ([probe.extract_objdump_proc(dump % (n, n), "f", {"lab"}) for n in "34"], [probe.extract_gnu_proc(text % n, "f") for n in "34"]):
+            self.assertEqual(len(a.instructions), 3)
+            self.assertFalse(probe.same_code(a, b))
+
+    def test_the_labels_in_the_code_of_an_object(self):
+        symbols = [(".text", 0, 1, 3), ("f", 0, 1, 2, 0x20), ("lab", 1, 1, 3), ("a_label_with_a_long_name", 2, 1, 3), ("table", 0, 2, 2)]
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "a.o"
+            path.write_bytes(coff([(".text", CODE, b"\x90\x90\xc3", []), (".rdata", RDATA, bytes(8), [])], symbols))
+            self.assertEqual(probe._inline_labels(path) - {".text"}, {"lab", "a_label_with_a_long_name"})
+            path.write_bytes(b"\x7fELF")
+            self.assertEqual(probe._inline_labels(path), set())
 
     def test_a_constant_behind_a_relocation(self):
         for kind in ("IMAGE_REL_AMD64_REL32", "dir32", "DISP32", "R_X86_64_PC32"):
@@ -172,28 +251,50 @@ class ReadingTests(unittest.TestCase):
             return probe.extract_objdump_proc(f"00000000 <?f@@YAHXZ>:\n   0:\te8 00 00 00 00\tcall 0x5\n\t\t1: IMAGE_REL_AMD64_REL32\t?k@?A0x{number}@@YAHH@Z\n", "f")
 
         self.assertTrue(probe.same_code(dump("1234ABCD"), dump("5CD")))
+        a, b = (probe.extract_gnu_proc(f'\t.text\nf:\n\tcallq\t"?k@?A0x{n}@@YAHH@Z"\n\tretq\n', "f") for n in ("1234ABCD", "5CD"))
+        self.assertTrue(probe.same_code(a, b))
+        a, b = (probe._coff_data_rows(coff([(".data", DATA, f".?AUE@?A0x{n}@@".encode().ljust(24, b"\0"), [(8, 0, 1)])], [(f"??_R0?AUE@?A0x{n}@@@8", 0, 1, 2)]))[0]
+                for n in ("1234ABCD", "87654321"))
+        self.assertEqual(a, b)
+
+    def test_the_name_of_the_file(self):
+        """It stands in the name of the function that sets up global variables."""
+        a, b = (probe._neutral([f".CRT$XCU+0 1 _GLOBAL__sub_I_side_{s}.cpp"], "f") for s in "ab")
+        self.assertEqual(a, b)
 
     def test_the_own_name_of_a_function(self):
-        """`long` for `int` changes the name of the function, and with it only the names of its handlers."""
-        a, b = (probe.extract_objdump_proc((self.DUMP % ("07", "07")).replace("?f@@YAHH@Z", name), "f") for name in ("?f@@YAHH@Z", "?f@@YAHJ@Z"))
+        """`long` for `int` changes the name of the function, and with it only the names of its handlers and tables."""
+        a, b = (probe.extract_objdump_proc((self.DUMP % ("07", "07")).replace("?work@@YAXH@Z", "$cppxdata$?f@@YAHH@Z").replace("?f@@YAHH@Z", name), "f") for name in ("?f@@YAHH@Z", "?f@@YAHJ@Z"))
         self.assertNotEqual(a.symbol, b.symbol)
         self.assertTrue(probe.same_code(a, b))
 
     def test_numbers_that_have_a_name(self):
-        def listing(value):
-            text = f'\t.text\nf:\n.set .Lf$parent, {value}\n\tcallq\t"?k@@YAXXZ" # comment {value}\n\tmovl\t.Lf$parent(%rdx), %eax\n\tretq\n\t.seh_endproc\n'
+        def listing(value, form=".set .Lf$parent, %s"):
+            text = f'\t.text\nf:\n{form % value}\n\tcallq\t"?k@@YAXXZ" # comment {value}\n\tmovl\t.Lf$parent(%rdx), %eax\n\tretq\n\t.seh_endproc\n'
             return probe.extract_gnu_proc(text, "f")
 
         self.assertEqual(listing(32).uncompared, "")
         self.assertIn("movl 32(%rdx), %eax", listing(32).compare)
         self.assertFalse(probe.same_code(listing(32), listing(48)))
+        for form in (".Lf$parent = %s", '.set ".Lf$parent", %s'):       # LLVM 21 writes the first
+            self.assertTrue(probe.same_code(listing(32), listing(32, form)), form)
+
+    def test_data_of_its_own_under_a_name_in_quotes(self):
+        def listing(value, name='".L__const.?f@@YAXXZ.t"'):
+            return probe.extract_gnu_proc(f'\t.text\n"?f@@YAXXZ":\n\tleaq\t{name}(%rip), %rdx\n\tretq\n\t.seh_endproc\n\t.section\t.rdata,"dr"\n{name}:\n\t.long\t{value}\n', "f")
+
+        self.assertFalse(probe.same_code(listing(5), listing(6)))
+        self.assertTrue(probe.same_code(listing(5), listing(5, '".L__const.?f@@YAXXZ.u"')))
+        a, b = (probe.extract_gnu_proc(f'\t.text\nf:\n\tleaq\t.L.str(%rip), %rcx\n\tretq\n.L.str:\n\t.asciz\t"a\\".L.str\\"{c}"\n', "f") for c in "xy")
+        self.assertFalse(probe.same_code(a, b))
+        self.assertIn(".L.str", " ".join(a.compare))        # the text of a string stays as it is
 
     def test_the_data_of_a_windows_object(self):
         symbols = [(".rdata", 0, 1, 3), ("table", 0, 1, 2), ("f", 0, 2, 2), ("a_name_of_more_than_eight", 4, 1, 3)]
 
         def rows(value=17, target=2, time=0, code=b"\xc3", machine=0x8664, **more):
             return probe._coff_data_rows(coff([(".rdata", RDATA, struct.pack("<2I", value, 0), [(4, target, 3)]), (".text", CODE, code, []),
-                                               (".drectve", 0x100A00, b" /DEFAULTLIB:x", []), (".bss", BSS, b"", [])], symbols, machine, time, **more))
+                                               (".drectve", 0x100A00, b" /DEFAULTLIB:x", []), (".bss", BSS, b"", []), (".debug$S", 0x42000040, code, [])], symbols, machine, time, **more))
         same, handlers = rows()
         self.assertFalse(handlers)
         self.assertEqual(rows(time=99, code=b"\x90\xc3")[0], same)      # neither the time nor the code is data
@@ -214,10 +315,18 @@ class ReadingTests(unittest.TestCase):
         whole = coff([(".rdata", RDATA, bytes(64), [(4, 0, 3)])], [("f", 0, 0, 2)])
         with tempfile.TemporaryDirectory() as td:
             path = pathlib.Path(td) / "a.o"
-            for data in (b"", b"\xcf\xfa\xed\xfe" + bytes(60), whole[:70], whole[:40]):
+            for data in (b"", b"\xcf\xfa\xed\xfe" + bytes(60) + b"__gcc_except_tab", b"what is this", whole[:70], whole[:100], whole[:40]):
                 path.write_bytes(data)
                 asm = probe._add_object_data(probe.CompiledAsm("f", ["lea rax, [rip] .rdata", "ret"], "", "", ["lea rax, [rip] .rdata", "ret"]), path)
-                self.assertTrue(asm.uncompared, data[:8])
+                self.assertEqual(asm.uncompared, "the data of the object file", data[:8])
+            for machine in (0x8664, 0x14C):
+                path.write_bytes(coff([(".rdata", RDATA, bytes(64), [(4, 0, 3)])], [("f", 0, 0, 2)], machine))
+                asm = probe._add_object_data(probe.CompiledAsm("f", ["ret"], "", "", ["ret"], "a constant"), path)
+                self.assertEqual((asm.uncompared, asm.compare[1]), ("", "-- data"))
+            # The data of a Mach-O object is not read. Code that needs none is complete without it.
+            path.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(60))
+            for row, complete in (("call 0x5 X86_64_RELOC_BRANCH _k", True), ("mulss xmm0, [rip] X86_64_RELOC_SIGNED __literal4", False), ("lea rdi, [rip] X86_64_RELOC_SIGNED __cstring", False)):
+                self.assertEqual(not probe._add_object_data(probe.CompiledAsm("f", [row, "ret"], "", "", [row, "ret"]), path).uncompared, complete, row)
 
 
 class SafetyTests(unittest.TestCase):
@@ -227,30 +336,25 @@ class SafetyTests(unittest.TestCase):
         probe.validate_probe_sandbox({"toolchain": toolchain, "symbol": "probe_fn", "flags": flags, "source_a": source, "source_b": self.BODY % ""})
 
     def test_asm_blocks(self):
-        blocks = {
-            "a line": self.BODY % '__asm .Q "x"\n', "a block": self.BODY % "__asm { nop }", "another word": self.BODY % "_asm nop\n",
-            "a macro": "#define A __asm\n" + self.BODY % "A nop\n", "a macro with the rest": "#define A(x) __asm x\n" + self.BODY % "A(nop)\n",
-            "pasted": "#define P(a, b) a##b\n" + self.BODY % "P(__, asm) nop\n", "pasted from three": "#define P(a, b, c) a%:%:b%:%:c\n" + self.BODY % "P(_, _as, m) nop\n",
-            "joined lines": self.BODY % "__a\\\nsm nop\n", "a comment between": self.BODY % "__asm/*(*/nop\n", "a word before it": self.BODY % "__asm volatile nop\n",
-            "a condition": self.BODY % "__asm\n#if 0\n(\n#endif\nnop\n", "the bracket in a macro": "#define L (\n" + self.BODY % "__asm L nop )\n",
-            "a word that is a macro": "#define goto nop //\n" + self.BODY % '__asm goto ("nop");\n', "the same, joined": "#def\\\nine inline nop //\n" + self.BODY % '__asm inline ("nop");\n',
-        }
-        for name, source in blocks.items():
-            with self.subTest(name):
-                with self.assertRaises(probe.ProbeError):
-                    self.check(source)
-                with self.assertRaises(probe.ProbeError):
-                    self.check(source, "x64/clang", "-O2 -fms-extensions")
-        for text in ('__asm__("nop");', '__asm__ __volatile__ ("" ::: "memory");', "asm\nvolatile (\"nop\");", "int asm_count = 0;"):
-            self.check(self.BODY % text)
-        self.check(self.BODY % "__asm nop\n", "x64/clang")          # Clang for Linux does not know them
-        self.check(self.BODY % "__asm nop\n", "x86/msvc-13.10", "/O2")      # they are what Visual C++ has
+        """The check looks at the source after its macros are replaced; `CompileTests` has the macros."""
+        for text in ("__asm nop", "__asm { nop }", "_asm nop", "__asm__ nop", "asm { nop }", "__asm\n{ nop }", "__asm volatile nop", "__asm volatileinline ( nop", "__asm goto { nop }", "__asm\u00a0nop",
+                     '__asm ("nop"); __asm nop'):
+            with self.subTest(text), self.assertRaises(probe.ProbeError):
+                probe._refuse_asm_blocks(self.BODY % text)
+        for text in ('__asm__("nop");', '__asm__ __volatile__ ("" ::: "memory");', "asm\nvolatile (\"nop\");", "asm volatile goto (\"\" :::: l);", "__asm __inline(\"nop\");", "int asm_count = 0, my__asm = 1;"):
+            probe._refuse_asm_blocks(self.BODY % text)
+
+    def test_a_header_that_needs_visual_c(self):
+        with self.assertRaisesRegex(probe.ProbeError, "intrin.h needs"):
+            self.check("#include <intrin.h>\n" + self.BODY % "")
+        self.check("#include <immintrin.h>\n" + self.BODY % "")
+        self.check("#include <intrin.h>\n" + self.BODY % "", "x64/msvc-19.29", "/O2")
 
     def test_import(self):
         """`import "x.h";` of C++20 tells whether there is such a file."""
         for text in ('import "x.h";', "import <x.h>;", '#define I import\nI "x.h";', '#define H "x.h"\nimport H;', '#define P(a, b) a##b\nP(im, port) "x.h";', 'im\\\nport "x.h";'):
             source = text + "\n" + self.BODY % ""
-            for toolchain, flags in ((ID, "-std=c++20 -O2"), ("x64/clang", "-O2 -std=gnu++23"), ("x64/gcc", "-std=c++2a"), ("x64/msvc-19.29", "/O2 /std:c++latest")):
+            for toolchain, flags in ((ID, "-std=c++20 -O2"), (ID, "-O2 -std='c++20'"), (ID, '-s"td=gnu++20"'), ("x64/clang", "-O2 -std=gnu++23"), ("x64/gcc", "-std=c++2a"), ("x64/msvc-19.29", "/O2 /std:c++latest")):
                 with self.subTest(text, toolchain=toolchain), self.assertRaises(probe.ProbeError):
                     self.check(source, toolchain, flags)
         self.check("__declspec(dllimport) int import_count;\n" + self.BODY % "", flags="-std=c++20 -O2")
@@ -275,6 +379,8 @@ class CompileTests(unittest.TestCase):
     HEAD = "void g(const char*); void h(void); void work(int); int other(int);\n"
     TRY = HEAD + "int f(int n) { try { work(n); } catch (%s) { work(%d); return 3; } return n; }"
     SWITCH = "int f(int a) { switch (a) { case 0: return %d; case 1: return 3; case 2: return 44; case 3: return 9; case 4: return 71; } return 0; }"
+    INNER = HEAD + "unsigned long __cdecl _exception_code(void);\nstatic __forceinline int inner(int n) { __try { work(n); } __except (_exception_code() == %d) { return 11; } return 1; }\n" \
+        "int f(int n) { return inner(n) + 3; }"
     PAIRS = [      # (what, source A, source B, flags); each differs in one place
         ("a float", "float f(float x) { return x * 1.5f; }", "float f(float x) { return x * 2.5f; }", "-O2"),
         ("a table", SWITCH % 17, SWITCH % 18, "-O2"),
@@ -283,6 +389,9 @@ class CompileTests(unittest.TestCase):
         ("what is caught", TRY % ("int", 7), TRY % ("float", 7), "-O2 -fexceptions"),
         ("a filter", HEAD + "int f(int n) { __try { work(n); } __except (n == 5) { return 11; } return 1; }",
          HEAD + "int f(int n) { __try { work(n); } __except (n == 6) { return 11; } return 1; }", "-O2"),
+        ("a filter of an inlined function", INNER % 5, INNER % 6, "-O2"),
+        ("a local array", HEAD + "void k(int*); void f(void) { int t[40] = {1, 2, 3, 4, 5, 6, 7, 8, 9}; k(t); }", HEAD + "void k(int*); void f(void) { int t[40] = {1, 2, 3, 4, 5, 6, 7, 8, 10}; k(t); }", "-O2"),
+        ("after a label in inline assembly", HEAD + 'int f(int n) { __asm__("lab: nop"); return other(n) + 1; }', HEAD + 'int f(int n) { __asm__("lab: nop"); return other(n) + 2; }', "-O2"),
         ("a __finally block", HEAD + "int f(int n) { __try { work(n); } __finally { other(n + 9); } return 1; }",
          HEAD + "int f(int n) { __try { work(n); } __finally { other(n + 8); } return 1; }", "-O2"),
     ]
@@ -320,17 +429,25 @@ class CompileTests(unittest.TestCase):
                 return probe._compile_side(self.compiler(), source, "-O2", "probe_fn", "side_a", pathlib.Path(td), "c").full_text
 
         self.assertIn("probe_fn", result(side, SafetyTests.BODY % ""))
-        for source in ('__asm .Q "%s"\n', '__asm { .Q "%s" }', '__asm__(".inc" "lude \\"%s\\"");', '__asm__(".\\151ncbin \\"%s\\"");'):
-            for name in ("there", "missing"):
-                with tempfile.TemporaryDirectory() as td:
-                    (pathlib.Path(td) / "there").write_text("first_line of_it", encoding="utf-8")
-                    text = "#define Q include\n" + SafetyTests.BODY % (source % (pathlib.Path(td) / name).as_posix())
-                    for step in (preview, side):
-                        done = result(step, text)
-                        with self.subTest(source, name=name, step=step.__name__):
-                            self.assertRegex(done, "assembler directive|__asm block")
-                            self.assertNotIn("first_line", done)
-                            self.assertNotIn("Could not find", done)        # that it looked for the file would show in this
+        body, sources = SafetyTests.BODY, ['__asm__(".inc" "lude \\"%s\\"");', '__asm__(".\\151ncbin \\"%s\\"");']
+        sources = [body % s for s in sources] + ["#define Q include\n" + s for s in (
+            body % '__asm .Q "%s"\n', body % '__asm { .Q "%s" }', body % '__asm volatileinline ( __asm .Q "%s"\n', "#define A(x) __asm x\n" + body % 'A(.Q "%s")\n',
+            "#define P(a, b) a%%:%%:b\n" + body % 'P(__, asm) .Q "%s"\n', "#define L (\n" + body % '__asm { .Q "%s" } L 1);\n', "#define M(goto) __asm goto (\"nop\");\n" + body % 'M({.Q "%s"})',
+            "int x =\n#define A __asm\n(5);\n" + body % 'A .Q "%s"\n', '#/**/define/**/goto { .Q "%s" }\n' + body % "__asm goto (1);", '#def\\\nine inline { .Q "%s" }\n' + body % "__asm inline (1);")]
+        with tempfile.TemporaryDirectory() as td, ThreadPoolExecutor(4) as pool:
+            (pathlib.Path(td) / "there").write_text("first_line of_it", encoding="utf-8")
+            jobs = [(source, name, step) for source in sources for name in ("there", "missing") for step in (preview, side)]
+            for (source, name, step), done in zip(jobs, pool.map(lambda j: result(j[2], j[0] % (pathlib.Path(td) / j[1]).as_posix()), jobs)):
+                with self.subTest(source, name=name, step=step.__name__):
+                    self.assertRegex(done, "assembler directive|__asm block")
+                    self.assertNotIn("first_line", done)
+                    self.assertNotIn("Could not find", done)        # that it looked for the file would show in this
+        # What the compiler gets is the source, not the text that was looked at: in that, this would be a directive
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "there.h").write_text("int first_line;", encoding="utf-8")
+            done = result(side, f'#define H #\nH include "{(pathlib.Path(td) / "there.h").as_posix()}"\n' + body % "")
+            self.assertIn("compile failed", done)
+            self.assertNotIn("first_line", done)
 
 
 if __name__ == "__main__":

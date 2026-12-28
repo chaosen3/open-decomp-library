@@ -2,7 +2,7 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "x64-clang-msvc-for-vs-while-no-effect",
-  "title": "On Clang 19.1.7 for 64-bit Windows, a counted for loop and the same loop written with while and ++i compile to the same code",
+  "title": "On Clang 19.1.7 for 64-bit Windows, a counted for loop and the same loop written with while and ++i compile to the same code, if the step is the last statement of the body",
   "isa": "x64-msvc",
   "sections": [
     "x64/clang-msvc-19.1.7",
@@ -12,8 +12,8 @@
     "loop-rotation"
   ],
   "patterns": [],
-  "fix": "Do not spend tries on for against while, or i++ against ++i, for a counted loop with a call in its body.",
-  "body": "Measured null result at -Os -march=znver2: 26 equal instructions. Measured for a loop from 0 to n - 1 over an int array with a call in the body.",
+  "fix": "Do not spend tries on for against while, or i++ against ++i, for a counted loop with a call in its body. Where the step stands does count: g(p[i++]), or i++ before the call, gives other code.",
+  "body": "Measured null result at -Os -march=znver2: 26 equal instructions; also the same at -O1 and -O2, and with if (n > 0) do ... while. Measured for a loop from 0 to n - 1 over an int array with a call in the body.",
   "probe": {
     "mode": "synthetic",
     "toolchain": "x64/clang-msvc-19.1.7",

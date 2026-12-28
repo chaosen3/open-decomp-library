@@ -338,6 +338,8 @@ def compiler_id(text: str) -> str:
         arch, name = t.split("/", 1)
         if arch == "wii":  # its compiler is ppc/mwcc-wii-1.7; ppc/mwcc-1.7 would be a GameCube one
             name = re.sub(r"^mwcc(?=-|$)(?!-wii)", "mwcc-wii", name)
+        if arch in ("win64", "win32") and "msvc" not in name:
+            name = re.sub(r"^clang(?!-cl)(?=-|$)", "clang-msvc", name)
         t = f"{_ARCH_NAMES.get(arch, arch)}/{name}"
         t = _REGISTRY_ALIASES.get(t, t)
     tc = parse_toolchain(t)
@@ -448,6 +450,11 @@ def recorded_id(toolchain: str, version: str = "") -> str:
     Raises ValueError when the version of a Visual C++ or Xbox 360 compiler is missing, or is not the one the name says."""
     name = compiler_id(toolchain)
     family = parse_toolchain(name).family
+    if family == "clang-msvc" and (m := re.search(r"\d+(?:\.\d+)+", version)):
+        asked = parse_toolchain(name).version
+        if asked not in ("", m[0]):
+            raise ValueError(f"{toolchain} is not the compiler that reports version {version}; use {name.replace(asked, m[0])}")
+        return name if asked else f"{name}-{m[0]}"
     if family not in ("msvc", "xenon"):
         return name
     arch, _, rest = name.partition("/")

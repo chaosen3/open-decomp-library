@@ -762,7 +762,7 @@ class ReviewTests(unittest.TestCase):
                            ("vs2015", "x64/msvc-19.00"), ("msvc_17.00", "x64/msvc-17.00"), ("msvc", "x64/msvc-17.00")):
             with self.subTest(name=name):
                 self.assertEqual(companion.map_decompme_target("win64", name), ("x64-msvc", want))
-        self.assertNotIn("msvc", companion.map_decompme_target("win64", "clang-19.1.0")[1])
+        self.assertEqual(companion.map_decompme_target("win64", "clang-19.1.0"), ("x64-msvc", "x64/clang-msvc-19.1.0"))      # Clang, not cl 19.10
 
     def test_the_installed_windows_sdk_is_found_and_only_one_is_taken(self):
         with tempfile.TemporaryDirectory() as td:

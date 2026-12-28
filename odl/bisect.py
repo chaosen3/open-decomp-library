@@ -198,7 +198,9 @@ def resolve_bisect_profile(toolchain: str, isa_override: str = "") -> dict[str, 
         prof = dict(BISECT_PROFILES["arm-agbcc"])
     else:
         prof = dict(BISECT_PROFILES["gcc-clang"])
-        if tc.startswith("aarch64/"):
+        if matchm.parse_toolchain(tc).family == "clang-msvc":
+            prof["isa"] = "x64-msvc"
+        elif tc.startswith("aarch64/"):
             prof["isa"] = "aarch64-gcc"
         elif tc.startswith("arm/"):
             prof["isa"] = "arm-gcc"

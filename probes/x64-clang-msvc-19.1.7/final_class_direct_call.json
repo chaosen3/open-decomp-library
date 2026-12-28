@@ -13,8 +13,8 @@
     "call-target",
     "vtable-store"
   ],
-  "fix": "If the target calls a virtual function directly, the pointer has a final class (or the function is final). If it loads [rcx] and calls through it, use a pointer to the base class.",
-  "body": "Built with -std=c++20 -fno-rtti -fno-exceptions. 6 instructions against 5: only mov rax, [rcx] and the call differ.",
+  "fix": "If yours loads [rcx] and calls through it and the target calls directly, try final on the class or on the function, a call that names the class (b->Sub::cost(n)), or a function that is not virtual. The call alone does not say which. The other way round, use a pointer to the base class.",
+  "body": "Built with -std=c++20 -fno-rtti -fno-exceptions. 6 instructions against 5: only mov rax, [rcx] and the call differ. A final function in a class that is not final, and b->Sub::cost(n) without any final, give the same direct call.",
   "probe": {
     "mode": "synthetic",
     "toolchain": "x64/clang-msvc-19.1.7",

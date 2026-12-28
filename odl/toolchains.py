@@ -8,6 +8,7 @@ Supports:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import pathlib
@@ -87,18 +88,26 @@ def _find_llvm(name: str) -> str:
 CLANG_WIN64_FLAGS = ("--target=x86_64-pc-windows-msvc", "-fms-compatibility-version=19.33", "-nostdlibinc", "-D__MM_MALLOC_H")
 
 
+@functools.lru_cache(maxsize=256)
+def _version_line(*command: str) -> str:
+    """What a compiler says about itself, in its first line."""
+    try:
+        p = subprocess.run([*command, "--version"], capture_output=True, text=True, errors="replace", timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ((p.stdout or "") + (p.stderr or "")).strip().split("\n", 1)[0]
+
+
+def is_clang(tc: Toolchain) -> bool:
+    """Whether a compiler is Clang, also one that is called gcc: `gcc` on macOS, and that of llvm-mingw."""
+    return tc.driver == "clang" or (tc.driver == "gcc" and "clang version" in _version_line(*tc.wrapper, tc.compiler))
+
+
 def _probe_gnu_version(exe: str) -> str:
     """Capture a short compiler version string from `gcc --version` or `clang --version`."""
-    try:
-        p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, check=False)
-        first = ((p.stdout or "") + "\n" + (p.stderr or "")).strip().splitlines()[0] if (p.stdout or p.stderr) else ""
-        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", first)
-        if m:
-            return m.group(1)
-        m2 = re.search(r"\)\s+(\d+(?:-[a-z0-9.]+)?)", first, re.I)
-        return m2.group(1) if m2 else first[:40]
-    except (OSError, IndexError):
-        return ""
+    first = _version_line(exe)
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", first) or re.search(r"\)\s+(\d+(?:-[a-z0-9.]+)?)", first, re.I)
+    return m.group(1) if m else first[:40]
 
 
 def _probe_msvc_version(cl_path: pathlib.Path) -> tuple[str, str]:
@@ -616,7 +625,7 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
         if tid in out:
             continue
         found = _find_llvm("clang") if driver == "clang" else next((shutil.which(e) for e in exes if shutil.which(e)), None)
-        if not found:
+        if not found or (driver == "gcc" and "clang version" in _version_line(found)):      # Clang under the name of gcc
             continue
         tgt_dis = next((shutil.which(d) for d in dis_exes if shutil.which(d)), "")
         dis = (llvm_obj or tgt_dis) if prefer_llvm else (tgt_dis or llvm_obj)
@@ -637,12 +646,12 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
     clang = _find_llvm("clang")
     clang_version = _probe_gnu_version(clang) if clang else ""
     win_id = f"x64/clang-msvc-{clang_version}"
-    if re.fullmatch(r"\d+(?:\.\d+)+", clang_version) and win_id not in out:
-        dis = llvm_obj or next((shutil.which(d) for d in ("x86_64-linux-gnu-objdump", "objdump") if shutil.which(d)), "")
+    # (Apple counts its versions in another way.) The rules are written for what llvm-objdump prints.
+    if re.fullmatch(r"\d+(?:\.\d+)+", clang_version) and "Apple" not in _version_line(clang) and llvm_obj and win_id not in out:
         out[win_id] = Toolchain(
             id=win_id, driver="clang", arch="x64", isa_pack="x64-msvc", compiler=clang, version=clang_version,
-            aliases=(f"x64/clang-{clang_version}-msvc", f"x64/clang-{clang_version}-win64"),
-            disassembler=dis, parser="objdump" if dis else "gnu", extra_flags=CLANG_WIN64_FLAGS,
+            aliases=(f"x64/clang-{clang_version}-msvc", f"x64/clang-{clang_version}-win64", f"x64/clang-cl-{clang_version}"),
+            disassembler=llvm_obj, parser="objdump", extra_flags=CLANG_WIN64_FLAGS,
         )
 
     agbcc_exe = shutil.which("agbcc")
@@ -677,6 +686,8 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
 
     for driver, exe, tid in (("clang", "clang++", "host/clang"), ("gcc", "g++", "host/gcc")):
         found = shutil.which(exe)
+        if found and driver == "gcc" and "clang version" in _version_line(found):
+            continue
         if found and tid not in out and not any(tid in tc.aliases for tc in out.values()):
             out[tid] = Toolchain(
                 id=tid,

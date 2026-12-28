@@ -65,6 +65,8 @@ def map_decompme_target(platform: str, compiler: str) -> tuple[str, str]:
         return "arm-gcc", "arm/gcc"
     if "mingw" in both:
         return "x86-msvc", "x86/mingw-gcc"
+    if "clang" in c and any(k in both for k in ("win", "msvc", "clang-cl")):
+        return "x64-msvc", matchm.compiler_id(f"x64/clang-msvc-{matchm.parse_toolchain(c).version}".rstrip("-"))
     if any(k in both for k in ("win64", "x64", "amd64")) and any(k in both for k in ("msvc", "vc", "vs", "cl")) and "clang" not in c:
         words = c.replace("_", " ")
         known = matchm.parse_toolchain(f"{words} x64")

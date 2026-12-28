@@ -14,8 +14,8 @@
   "patterns": [
     "zero-idiom"
   ],
-  "fix": "If the target multiplies by a zeroed register, it was built with -ffp-contract=fast and not with -ffast-math. If yours has that and the target does not, add -ffast-math.",
-  "body": "a * 0.0f is not always 0 (NaN, infinity, -0), so it may only go when the flags say that these do not matter. -ffast-math also reorders the sum: the first addition is xmm1 + xmm0 instead of xmm0 + xmm1.",
+  "fix": "If the target multiplies by a zeroed register, it was built without -ffast-math and -funsafe-math-optimizations. If yours has that and the target does not, add -ffast-math.",
+  "body": "a * 0.0f is not always 0 (NaN, infinity, -0), so it may only go when the flags say that these do not matter. Every setting of -ffp-contract keeps the multiply (vmulss and vaddss under off); -funsafe-math-optimizations drops it as -ffast-math does. -ffast-math also reorders the sum: the first addition is xmm1 + xmm0 instead of xmm0 + xmm1.",
   "probe": {
     "mode": "synthetic",
     "toolchain": "x64/clang-msvc-19.1.7",
