@@ -1,0 +1,36 @@
+{
+  "id": "dds1",
+  "title": "Drug Dealer Simulator (PC Win64) Shelf",
+  "subtitle": "The Open Decompilation Library — MSVC 2022 (cl 19.38 x64, toolset 14.38) · Unreal Engine 4.21",
+  "mode": "project",
+  "public_read": true,
+  "default_isa": "x64-msvc",
+  "isa_packs": ["x64-msvc"],
+  "inherits_sections": ["x64/msvc", "x64/msvc-19.38", "mw/unreal"],
+  "oracles": ["byte-match", "asm-contrast"],
+  "upstream_repo": "https://github.com/mauselol/DrugDealerSim1Decomp",
+  "sections": [
+    {"slug": "x64/msvc-19.38", "kind": "toolchain", "title": "MSVC 2022 x64 (cl 19.38, toolset 14.38)", "arch": "x64", "compiler": "msvc", "version": "19.38", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc"},
+    {"slug": "mw/unreal", "kind": "middleware", "title": "Unreal Engine 4.21", "arch": "x64", "compiler": "msvc", "isa_pack": "x64-msvc"},
+    {"slug": "proj/dds1", "kind": "project", "title": "Drug Dealer Simulator (PC Win64)", "arch": "x64", "compiler": "msvc", "version": "19.38", "isa_pack": "x64-msvc", "parent_slug": "x64/msvc-19.38"}
+  ],
+  "flag_variants": {
+    "default": "/O2 /fp:fast /GS /Gy /GR- /W3 /std:c++14 /Zc:inline- /utf-8",
+    "accepted": [
+      "/O2 /fp:fast /GS /Gy /GR- /W3 /std:c++14 /Zc:inline- /utf-8"
+    ]
+  },
+  "policy": {
+    "forbidden_note": "Never post game files or bytes, game addresses or strings, disassembly listings, the project's decompiled source, local paths, personal details or API keys. Share clean-room synthetic MSVC 19.38 x64 probes and compiler-quirk findings only. Bring your own copy of the game."
+  },
+  "rubric": {
+    "version": "dds1-v1",
+    "summary": "Matching and code quality standards for Drug Dealer Simulator (Win64, MSVC 19.38), following the project's AGENTS.md.",
+    "checks": [
+      {"id": "DDS-1", "severity": "blocker", "title": "Clean-room probes only", "rule": "Zero retail binary bytes, disassembly listings, game strings, or game code in shared claims or probes."},
+      {"id": "DDS-2", "severity": "blocker", "title": "Exact match only", "rule": "A function counts as solved only when the compiled bytes match and its calls, globals and constants are the right ones, under the project's one flag set. No equivalent or almost matches."},
+      {"id": "DDS-3", "severity": "blocker", "title": "No codegen steering", "rule": "Refuse inline asm, raw bytes, compiler barriers, pragmas other than once and pack, and decompiler identifiers."},
+      {"id": "DDS-4", "severity": "warning", "title": "Readable source", "rule": "No filler code (unused locals, volatile, empty blocks, self-assignments). Prefer named fields to raw offsets; a placeholder name beats a guessed one."}
+    ]
+  }
+}
