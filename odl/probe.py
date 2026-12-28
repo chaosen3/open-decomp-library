@@ -64,8 +64,6 @@ _ASM_READS_FILE = re.compile(r"\.(?:incbin|include|macro|altmacro|irpc?|irepc?|r
 #: An inline assembly word that no `(` follows, but for the words that may stand between them.
 _ASM_BLOCK = re.compile(r"\b(?:_?asm|__asm(?:__)?)\b(?!\s*(?:(?:(?:__)?volatile(?:__)?|(?:__)?inline(?:__)?|goto)\b\s*)*\()", re.ASCII)
 _ASM_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|/\*|\S')
-#: An inline assembly word that no `(` follows, but for the words that may stand between them.
-_ASM_BLOCK = re.compile(r"\b(?:_?asm|__asm(?:__)?)\b(?!\s*(?:(?:(?:__)?volatile(?:__)?|(?:__)?inline(?:__)?|goto)\b\s*)*\()", re.ASCII)
 _KNOWS_IMPORT = re.compile(r"[-/]+std[=:](?:c|gnu)\+\+(?!(?:98|03|0x|11|1y|14|1z|17)\b)", re.I)       # C++20 or newer
 _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|root|home)\b", re.I)
 _MSVC_SAFE_FLAG = re.compile(

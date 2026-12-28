@@ -14,8 +14,7 @@ Clang for 64-bit Windows as a compiler of its own, and the faults found on the w
 - `x64/clang` and `aarch64/clang` now make Linux code on Windows and macOS too. Without a target, Clang makes code for the system it runs on.
 
 ### Safety
-- **Clang read files that inline assembly named.** It runs its built-in assembler over inline assembly even when it only writes a listing, so an `.include` or `.incbin` in two strings was carried out before the listing was checked. Clang now copies inline assembly as it is, and the check comes first. Workers that run Clang need this version.
-- `__asm` blocks are refused for Clang: with `-fms-extensions` and for Windows it carries out the directives in them while it reads the source. The check looks at the source after Clang has replaced its macros.
+- `__asm` blocks are refused with `-fms-extensions` and for Clang for Windows too.
 - The word `import` is refused with C++20 or newer: `import "x.h";` told whether there is such a file.
 
 ### Comparing code
@@ -24,6 +23,14 @@ Clang for 64-bit Windows as a compiler of its own, and the faults found on the w
 - A label in inline assembly no longer ends the function it stands in: what followed it was not compared.
 - A listing read without a disassembler compares data under names in quotes too, and understands the listings of LLVM 21.
 - An object file of an unknown kind is reported as not compared, and not as the same.
+
+## [0.5.31] — 2026-12-28
+
+Security fix for everyone who runs other people's probes with Clang: `odl verify`, `odl cross-check`, the Playground on your own server, and compiler workers. Update those. Rules and stored results stay as they are.
+
+### Safety
+- **Clang read files that inline assembly named.** It runs its built-in assembler over inline assembly even when it only writes a listing, so an `.include` or `.incbin` put together from two strings was carried out before the listing was checked, and the text of the file could show in the result. Clang now copies inline assembly as it is, and the check comes first.
+- **`__asm` blocks are refused for Clang.** On Windows, Clang carries out the directives in them while it reads the source. The check looks at the source after Clang has replaced its macros. `__asm__("...")` works as before.
 
 ## [0.5.30] — 2026-12-27
 
