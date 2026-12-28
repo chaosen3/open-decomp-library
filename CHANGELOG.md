@@ -2,7 +2,9 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.34] — 2026-12-28
+
+The bundled packs and profiles are found in every kind of install. Update if you installed with `pip install --user`; for everyone else nothing changes on the client. Rules and stored results stay as they are.
 
 ### Installing
 - **ISA packs and project profiles are found after `pip install --user`** (issue 7, mauselol). On Windows `odl isa list` and `odl profile list` came back empty, and `odl diff` stopped with an error: the data was looked for in the environment's folder only. The record of the installed distribution is asked now, so `pip install --target` works too.
