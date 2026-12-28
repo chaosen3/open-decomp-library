@@ -2,6 +2,14 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [0.5.31] — 2026-12-28
+
+Security fix for everyone who runs other people's probes with Clang: `odl verify`, `odl cross-check`, the Playground on your own server, and compiler workers. Update those. Rules and stored results stay as they are.
+
+### Safety
+- **Clang read files that inline assembly named.** It runs its built-in assembler over inline assembly even when it only writes a listing, so an `.include` or `.incbin` put together from two strings was carried out before the listing was checked, and the text of the file could show in the result. Clang now copies inline assembly as it is, and the check comes first.
+- **`__asm` blocks are refused for Clang.** On Windows, Clang carries out the directives in them while it reads the source. The check looks at the source after Clang has replaced its macros. `__asm__("...")` works as before.
+
 ## [0.5.30] — 2026-12-27
 
 Clearer results for rules that say an edit changes nothing. Changes web pages and tool replies; clients, compiler workers and stored results stay as they are.

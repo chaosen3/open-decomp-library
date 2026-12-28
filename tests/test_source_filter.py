@@ -164,6 +164,32 @@ class FilterTests(unittest.TestCase):
                                 if parser == "objdump":
                                     self.assertIn("assembler directive", done)
 
+    @unittest.skipUnless(CLANG, "needs clang")
+    def test_clang_runs_no_asm_block(self):
+        """Where Clang makes code for Windows it knows `__asm` blocks, and runs what is in them while it reads the source."""
+        body, sources = "int probe_fn(int a) { %s return a; }\n", []
+        sources = ["#define Q include\n" + s for s in (
+            body % '__asm .Q "%s"\n', body % '__asm { .Q "%s" }', body % '__asm volatileinline ( __asm .Q "%s"\n', "#define A(x) __asm x\n" + body % 'A(.Q "%s")\n',
+            "#define P(a, b) a%%:%%:b\n" + body % 'P(__, asm) .Q "%s"\n', "#define M(goto) __asm goto (\"nop\");\n" + body % 'M({.Q "%s"})',
+            "int x =\n#define A __asm\n(5);\n" + body % 'A .Q "%s"\n', '#/**/define/**/goto { .Q "%s" }\n' + body % "__asm goto (1);")]
+        tc = toolchains.Toolchain(id="x64/clang", driver="clang", arch="x64", isa_pack="x64-gcc", compiler=CLANG, parser="gnu", extra_flags=("--target=x86_64-pc-windows-msvc",))
+
+        def run(source):
+            return json.dumps(probe.compile_ab_preview({"toolchain": "x64/clang", "symbol": "probe_fn", "flags": "-O2", "source_a": source, "source_b": TAIL}, {"x64/clang": tc}))
+
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "there").write_text("first_line of_it", encoding="utf-8")
+            for source in sources:
+                for name in ("there", "missing"):       # that Clang looked for a file shows in the message about a missing one
+                    with self.subTest(source, name=name):
+                        self.assertIn("__asm block", run(source % (pathlib.Path(td) / name).as_posix()))
+            # What is compiled is the source, not the text that was looked at: in that, this would be a directive
+            done = run(f'#define H #\nH include "{(pathlib.Path(td) / "there").as_posix()}"\n' + body % "")
+            self.assertIn("compile failed", done)
+            self.assertNotIn("first_line", done)
+        for text in ('__asm__("nop");', '__asm__ __volatile__ ("" ::: "memory");', "int asm_count = 0;"):
+            self.assertNotIn("__asm block", run(body % text))
+
 
 class SlowThingsTests(unittest.TestCase):
     SLOW = r"^(\w+|\s|[^\w\s])+$(?!\n)\Z\w"

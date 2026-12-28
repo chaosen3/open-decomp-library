@@ -61,6 +61,8 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _ASCII_WORD = re.compile(r"\w+", re.A)
 #: Assembler directives that read a file, repeat text, or can put another directive together from parts.
 _ASM_READS_FILE = re.compile(r"\.(?:incbin|include|macro|altmacro|irpc?|irepc?|rept?|mri)\b", re.I)
+#: An inline assembly word that no `(` follows, but for the words that may stand between them.
+_ASM_BLOCK = re.compile(r"\b(?:_?asm|__asm(?:__)?)\b(?!\s*(?:(?:(?:__)?volatile(?:__)?|(?:__)?inline(?:__)?|goto)\b\s*)*\()", re.ASCII)
 _ASM_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|/\*|\S')
 _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|root|home)\b", re.I)
 _MSVC_SAFE_FLAG = re.compile(
@@ -191,6 +193,15 @@ def validate_probe_source(src: str, field: str = "source") -> None:
                     f"{field} may only #include allowlisted standard/intrinsic headers "
                     f"({', '.join(sorted(SAFE_SYSTEM_HEADERS))}); got #include{rest.strip()[:40]!r}"
                 )
+
+
+def _refuse_asm_blocks(expanded: str) -> None:
+    """Refuse `__asm { ... }` and `__asm ...` as Visual C++ has them. `expanded` is the source with its macros replaced.
+
+    Clang has them where it makes code for Windows, and carries out the directives in them (`.include`) while it reads the
+    source, so its output comes too late to be looked at. `__asm__("...")` is only copied into the listing."""
+    if _ASM_BLOCK.search(expanded):
+        raise ProbeError("the source has an __asm block, which can read a file with this compiler; write __asm__(\"...\")")
 
 
 def _refuse_asm_files(asm_text: str) -> None:
@@ -1391,6 +1402,12 @@ def _compile_side(
             # Without this, clang runs its own assembler over inline assembly even when it only writes a listing, and so
             # reads the files that `.include` and `.incbin` name before `_refuse_asm_files` can see them.
             flag_tokens.append("-fno-integrated-as")
+            # The text without macros is only looked at. If it were compiled, a `#` that a macro gives would start a directive.
+            expanded = work / f"{tag}.i"
+            p = subprocess.run([*wrap, tc.compiler, "-E", "-P", *flag_tokens, "-o", expanded.name, src_path.name], **run_kw)
+            if p.returncode != 0 or not expanded.is_file():
+                raise ProbeError(f"{tc.driver} compile failed for {tag} (exit {p.returncode}): {_sanitize_error((p.stdout or '') + chr(10) + (p.stderr or ''), work)}")
+            _refuse_asm_blocks(expanded.read_text(encoding="utf-8", errors="replace"))
         if tc.parser == "objdump":
             dis = _find_disassembler(tc)
             if dis:
