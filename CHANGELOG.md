@@ -23,7 +23,7 @@ Clang for 64-bit Windows as a compiler of its own, and the faults found on the w
 
 ### Comparing code
 - **Constants in Windows objects were not compared.** With `x86/mingw-gcc`, `x * 1.5f` and `x * 2.5f` counted as the same code. Constants, tables, strings, exception tables, catch blocks, filters and `__finally` blocks of Windows objects are compared now. No published rule depended on it.
-- **Tables with a name are compared for GCC, Clang, CodeWarrior and IDO.** Two functions that read a `static const` table with other numbers in it counted as the same code. They still do for Visual C++ and Borland C++, whose listings are read and not the object file; a null result says that such data was not compared.
+- **Constant tables with a name are compared for GCC, Clang, CodeWarrior and IDO.** Two functions that read a `static const` table with other numbers in it counted as the same code. They still do for Visual C++ and Borland C++, whose listings are read and not the object file; a null result says that such data was not compared. The first value of a variable is not part of the code that uses it.
 - A function is found by its exact name first, so `f` is no longer taken for `_Z4halff`, and an exception filter is no longer taken for its function.
 - A label in inline assembly no longer ends the function it stands in: what followed it was not compared.
 - A listing read without a disassembler compares data under names in quotes too, and understands the listings of LLVM 21.

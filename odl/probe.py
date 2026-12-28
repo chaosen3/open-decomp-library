@@ -1314,8 +1314,9 @@ def _objdump_extra_args(dis_cmd: list[str], tc: tcm.Toolchain) -> list[str]:
     return ["-M", "intel"]
 
 
-def _elf_data_rows(data: bytes) -> tuple[list[str], bool]:
-    """The data sections of an ELF object with their relocations and symbols, and whether it holds exception tables."""
+def _elf_data_rows(data: bytes) -> tuple[list[str], bool, set[str]]:
+    """The data sections of an ELF object with their relocations and symbols, whether it holds exception tables, and the names
+    of its constants. The first value of a variable is no part of the code of a function that uses it; a constant is."""
     wide, end = data[4] == 2, "<" if data[5] == 1 else ">"
     shoff, = struct.unpack_from(end + ("Q" if wide else "I"), data, 40 if wide else 32)
     shsize, count, names_at = struct.unpack_from(end + "3H", data, 58 if wide else 46)
@@ -1331,6 +1332,7 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool]:
     names = [text(names_at, h[0]) for h in heads]
     kept = {i for i, h in enumerate(heads) if h[1] in (1, 8) and h[2] & 2 and not h[2] & 4}     # loaded, not code
     rows = [f"{names[i]} {heads[i][5]} {body(heads[i]).hex()}" for i in sorted(kept)]
+    constants: set[str] = set()
     for h in heads:
         if h[1] == 2:       # symbols
             for at in range(0, h[5], h[9]):
@@ -1340,6 +1342,8 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool]:
                     name, value, _size, _info, _other, home = struct.unpack_from(end + "IIIBBH", body(h), at)
                 if home in kept:
                     rows.append(f"{text(h[6], name)} = {names[home]}+{value}")
+                    if name and (not heads[home][2] & 1 or names[home].startswith(".data.rel.ro")):     # read-only
+                        constants.add(text(h[6], name))
         elif h[1] in (4, 9) and h[7] in kept:       # relocations of a kept section
             symtab = heads[h[6]]
             for at in range(0, h[5], h[9]):
@@ -1350,10 +1354,10 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool]:
                 home, = struct.unpack_from(end + "H", body(symtab), sym * symtab[9] + (6 if wide else 14))
                 label = text(symtab[6], sym_name) or (names[home] if home < count else str(home))
                 rows.append(f"{names[h[7]]}+{entry[0]} {kind} {label} {entry[2:]}")
-    return rows, any(re.match(r"^(?:extab|\.gcc_except_table)", n) for n in names)
+    return rows, any(re.match(r"^(?:extab|\.gcc_except_table)", n) for n in names), constants
 
 
-def _coff_data_rows(data: bytes) -> tuple[list[str], bool]:
+def _coff_data_rows(data: bytes) -> tuple[list[str], bool, set[str]]:
     """As `_elf_data_rows`, for a COFF object: Clang's for Windows, and MinGW's."""
     _machine, count, _time, symbols_at, n_symbols, optional = struct.unpack_from("<2H3IH", data)
     strings_at = symbols_at + 18 * n_symbols
@@ -1372,6 +1376,7 @@ def _coff_data_rows(data: bytes) -> tuple[list[str], bool]:
     place = {i: f"{names[i]}#{n}" for n, i in enumerate(kept)}      # several sections may have one name
     symbols: dict[int, str] = {}
     named: list[str] = []
+    constants: set[str] = set()
     at = 0
     while at < n_symbols:
         raw, value, home, _type, kind, extra = struct.unpack_from("<8sIhHBB", data, symbols_at + 18 * at)
@@ -1380,6 +1385,8 @@ def _coff_data_rows(data: bytes) -> tuple[list[str], bool]:
         symbols[at] = place.get(home - 1, name) if whole else name
         if home - 1 in place and not whole:
             named.append(f"{name} = {place[home - 1]}+{value}")
+            if not heads[home - 1][9] & 0x80000000:     # read-only
+                constants.add(name)
         at += 1 + extra
     rows: list[str] = []
     handlers = any(n.startswith(".gcc_except_table") for n in names)
@@ -1399,7 +1406,7 @@ def _coff_data_rows(data: bytes) -> tuple[list[str], bool]:
             offset, symbol, kind = struct.unpack_from("<2IH", data, relocs_at + 10 * r)
             rows.append(f"{place[i]}+{offset} {kind} {symbols[symbol]}")
         handlers = handlers or (n_relocs > 0 and names[i].startswith(".xdata"))     # unwind data alone refers to nothing
-    return rows + named, handlers
+    return rows + named, handlers, constants
 
 
 def _inline_labels(obj_path: pathlib.Path) -> set[str]:
@@ -1450,9 +1457,9 @@ def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     try:
         data = obj_path.read_bytes()
         if data[:4] == b"\x7fELF":
-            rows, has_handlers = _elf_data_rows(data)
+            rows, has_handlers, constants = _elf_data_rows(data)
         elif data[:2] in (b"\x64\x86", b"\x4c\x01"):      # x64 and x86
-            rows, has_handlers = _coff_data_rows(data)
+            rows, has_handlers, constants = _coff_data_rows(data)
         elif (data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") and b"__gcc_except_tab" not in data and not asm.uncompared
               and all("_RELOC_" not in r or "_RELOC_BRANCH" in r for r in asm.compare or [])):
             return asm      # Mach-O, of which the data is not read: complete only for code that names nothing but what it calls
@@ -1462,8 +1469,8 @@ def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
         asm.uncompared = "the data of the object file"
         return asm
     rows = _neutral(rows, asm.symbol)
-    named = {r.rsplit(" = ", 1)[0] for r in rows if " = " in r}
-    if has_handlers or asm.uncompared in ("a jump table", "a constant") or not named.isdisjoint(_named_in(asm.compare or [])):
+    if (has_handlers or asm.uncompared in ("a jump table", "a constant")
+            or not _named_in(asm.compare or []).isdisjoint(_neutral(sorted(constants), asm.symbol))):
         asm.compare = [*(asm.compare or []), "-- data", *rows]
         asm.uncompared = ""
     return asm
@@ -1774,7 +1781,8 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
 
     Not compared:
     - the contents of data with a name of its own, such as a `static const` table, in the listing of a compiler (Visual C++,
-      Borland C++). Only the reference to it is. Where the object file is read (all others) they are compared;
+      Borland C++). Only the reference to it is. Where the object file is read (all others) constants are compared,
+      but not always the first value of a variable;
     - other functions, also those it calls or whose address it takes, in the same source or not;
     - names of labels and of locals on the stack, and numbers the compiler puts in names. These may differ;
     - the sign of a constant stored in one byte: MSVC prints `-1` for one source and `255` for another.
