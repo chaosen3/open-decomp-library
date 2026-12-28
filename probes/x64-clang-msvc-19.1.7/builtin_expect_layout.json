@@ -1,0 +1,43 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-builtin-expect-layout",
+  "title": "On Clang 19.1.7 for 64-bit Windows, __builtin_expect(x != 0, 1) puts the call for x != 0 first, behind je; with 0 the other call comes first, behind jne",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "branch-layout"
+  ],
+  "patterns": [
+    "compare-form"
+  ],
+  "fix": "If the two arms of an if stand in the other order, with je for jne, and the condition is right, mark the condition with __builtin_expect or [[likely]] / [[unlikely]].",
+  "body": "Both sides have 5 instructions; only the order of the arms and the jump differ. A profile (PGO) moves arms in the same way, so an order that no source form gives can also come from one.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "int hot(int x);\nint cold(int x);\nint probe_fn(int x)\n{\n    if (__builtin_expect(x != 0, 1))\n        return hot(x);\n    return cold(x);\n}\n",
+    "source_b": "int hot(int x);\nint cold(int x);\nint probe_fn(int x)\n{\n    if (__builtin_expect(x != 0, 0))\n        return hot(x);\n    return cold(x);\n}\n",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^je\\b"
+      ],
+      "b_contains": [
+        "^jne\\b"
+      ],
+      "a_absent": [
+        "^jne\\b"
+      ],
+      "b_absent": [
+        "^je\\b"
+      ]
+    },
+    "lang": "c"
+  }
+}

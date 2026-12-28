@@ -1,0 +1,42 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-vectorcall-vector-arguments",
+  "title": "On Clang 19.1.7 for 64-bit Windows, a function with two 16-byte vector parameters reads them through rcx and rdx; declared __vectorcall it takes them in xmm0 and xmm1",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "load-order"
+  ],
+  "patterns": [
+    "simd-move",
+    "call-target"
+  ],
+  "fix": "If the target adds xmm0 and xmm1 directly and yours first loads from [rcx] and [rdx], declare the function __vectorcall. If the target loads through the pointers, leave the default convention.",
+  "body": "The Microsoft x64 convention passes a 16-byte vector by reference: 3 instructions with two memory operands against 2 without. The result is in xmm0 on both sides. The symbol gets the suffix @@ and the size of the arguments (here @@32).",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "typedef float v4f __attribute__((vector_size(16)));\nv4f probe_fn(v4f a, v4f b) { return a + b; }\n",
+    "source_b": "typedef float v4f __attribute__((vector_size(16)));\n__vectorcall v4f probe_fn(v4f a, v4f b) { return a + b; }\n",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "xmmword ptr \\[rcx\\]",
+        "xmmword ptr \\[rdx\\]"
+      ],
+      "b_contains": [
+        "^vaddps xmm0, xmm0, xmm1$"
+      ],
+      "b_absent": [
+        "\\[r[cd]x\\]"
+      ]
+    },
+    "lang": "c"
+  }
+}

@@ -415,6 +415,8 @@ def build_probe_document(
         arch_pfx = tc.split("/", 1)[0]
         if tc.startswith(("x64/msvc-", "x86/msvc-")) and f"{arch_pfx}/msvc" not in sec_list:
             sec_list.append(f"{arch_pfx}/msvc")
+        elif tc.startswith("x64/clang-msvc-"):
+            sec_list.append("x64/clang-msvc")
         elif tc.startswith("ppc/mwcc-") and "ppc/mwcc" not in sec_list:
             sec_list.append("ppc/mwcc")
 

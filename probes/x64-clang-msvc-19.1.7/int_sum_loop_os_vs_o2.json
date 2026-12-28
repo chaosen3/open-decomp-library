@@ -1,0 +1,45 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-int-sum-loop-os-vs-o2",
+  "title": "On Clang 19.1.7 for 64-bit Windows, an int sum loop with -march=znver2 is vectorized at -Os with masked loads and no scalar loop, at -O2 with four vectors per pass and a scalar loop for the rest",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "loop-rotation"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "fix": "vpmaskmovd in a simple loop and saved xmm6 to xmm8 point to -Os. A compare of the count with 31 (0x1f), four vpaddd per pass and a scalar loop after them point to -O2.",
+  "body": "At -Os there is no loop for the remainder: every pass loads 8 elements through a mask made from the count, which takes so many registers that xmm6 to xmm8 are saved. At -O2 counts up to 31 go to a scalar loop.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "int probe_fn(const int* p, int n)\n{\n    int s = 0;\n    for (int i = 0; i < n; ++i)\n        s += p[i];\n    return s;\n}\n",
+    "flags_b": "-O2 -march=znver2",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vpmaskmovd\\b",
+        "^vmovdqa xmmword ptr \\[rsp.*xmm8$"
+      ],
+      "b_contains": [
+        "^cmp edx, 0x1f$"
+      ],
+      "a_absent": [
+        "^cmp edx, 0x1f$"
+      ],
+      "b_absent": [
+        "^vpmaskmovd\\b"
+      ]
+    },
+    "lang": "c"
+  }
+}

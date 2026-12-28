@@ -1,0 +1,36 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-for-vs-while-no-effect",
+  "title": "On Clang 19.1.7 for 64-bit Windows, a counted for loop and the same loop written with while and ++i compile to the same code",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "loop-rotation"
+  ],
+  "patterns": [],
+  "fix": "Do not spend tries on for against while, or i++ against ++i, for a counted loop with a call in its body.",
+  "body": "Measured null result at -Os -march=znver2: 26 equal instructions. Measured for a loop from 0 to n - 1 over an int array with a call in the body.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "int g(int x);\nint probe_fn(const int* p, int n)\n{\n    int s = 0;\n    for (int i = 0; i < n; i++)\n        s += g(p[i]);\n    return s;\n}\n",
+    "source_b": "int g(int x);\nint probe_fn(const int* p, int n)\n{\n    int s = 0;\n    int i = 0;\n    while (i < n) {\n        s += g(p[i]);\n        ++i;\n    }\n    return s;\n}\n",
+    "expect": {
+      "asm_differs": false,
+      "asm_same": true,
+      "a_contains": [
+        "^inc r14$"
+      ],
+      "b_contains": [
+        "^inc r14$"
+      ]
+    },
+    "lang": "c"
+  }
+}

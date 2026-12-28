@@ -1,0 +1,42 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-fp-contract-fma",
+  "title": "On Clang 19.1.7 for 64-bit Windows, a * b + c with -march=znver2 is one vfmadd213ss under -ffp-contract=fast, and vmulss plus vaddss under -ffp-contract=off",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "flags"
+  ],
+  "patterns": [],
+  "fix": "If the target has vfmadd and yours has a multiply and an add, use -ffp-contract=fast (or -ffast-math). If yours has vfmadd and the target does not, use -ffp-contract=off, or on with the product in a statement of its own.",
+  "body": "With -ffp-contract=on, the default, the product and the sum are joined only inside one expression: with the product in a local of its own the code is vmulss and vaddss.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2 -ffp-contract=off",
+    "source_a": "float probe_fn(float a, float b, float c) { return a * b + c; }\n",
+    "flags_b": "-Os -march=znver2 -ffp-contract=fast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vmulss\\b",
+        "^vaddss\\b"
+      ],
+      "b_contains": [
+        "^vfmadd213ss\\b"
+      ],
+      "a_absent": [
+        "^vfmadd"
+      ],
+      "b_absent": [
+        "^vmulss\\b"
+      ]
+    },
+    "lang": "c"
+  }
+}

@@ -23,8 +23,11 @@ MAX_NAME_CHARS = 200            # of the other names, other projects' names and 
 
 def _isa_from_toolchain(toolchain: str, fallback: str) -> str:
     tc = (toolchain or "").lower()
-    if matchm.parse_toolchain(tc).family == "borland":
+    family = matchm.parse_toolchain(tc).family
+    if family == "borland":
         return "x86-borland"
+    if family == "clang-msvc" and tc.startswith("x64/"):
+        return "x64-msvc"
     if tc.startswith("x86/"):
         return "x86-msvc"
     if tc.startswith("x64/gcc") or tc.startswith("x64/clang") or tc.startswith("x64/linux"):

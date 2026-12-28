@@ -1,0 +1,39 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-fast-math-mul-by-zero",
+  "title": "On Clang 19.1.7 for 64-bit Windows, a * 0.0f in a sum stays as vxorps plus vfmadd213ss under -ffp-contract=fast, and is gone under -ffast-math",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "flags"
+  ],
+  "patterns": [
+    "zero-idiom"
+  ],
+  "fix": "If the target multiplies by a zeroed register, it was built with -ffp-contract=fast and not with -ffast-math. If yours has that and the target does not, add -ffast-math.",
+  "body": "a * 0.0f is not always 0 (NaN, infinity, -0), so it may only go when the flags say that these do not matter. -ffast-math also reorders the sum: the first addition is xmm1 + xmm0 instead of xmm0 + xmm1.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2 -ffp-contract=fast",
+    "source_a": "float probe_fn(float a, float b, float c) { return (a + b) + c + a * 0.0f; }\n",
+    "flags_b": "-Os -march=znver2 -ffast-math",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vxorps\\b",
+        "^vfmadd213ss\\b"
+      ],
+      "b_absent": [
+        "^vxorps\\b",
+        "^vfmadd"
+      ]
+    },
+    "lang": "c"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-no-jump-tables",
+  "title": "On Clang 19.1.7 for 64-bit Windows, a switch over 0 to 4 jumps through a table at -Os; with -fno-jump-tables it is a tree of compares",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "flags",
+    "branch-layout"
+  ],
+  "patterns": [
+    "compare-form"
+  ],
+  "fix": "If the target has a tree of cmp and je for a dense switch and yours has jmp rax, add -fno-jump-tables. If the target has the table, leave the flag out.",
+  "body": "The table holds 32-bit offsets from its own start: lea rdx, [table]; movsxd rax, [rdx + 4*rax]; add rax, rdx; jmp rax.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "void a(void); void b(void); void c(void); void d(void); void e(void);\nvoid probe_fn(int n)\n{\n    switch (n) {\n    case 0: a(); break;\n    case 1: b(); break;\n    case 2: c(); break;\n    case 3: d(); break;\n    case 4: e(); break;\n    }\n}\n",
+    "flags_b": "-Os -march=znver2 -fno-jump-tables",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^movsxd rax, dword ptr \\[rdx \\+ 4\\*rax\\]$",
+        "^jmp rax$"
+      ],
+      "b_contains": [
+        "^cmp ecx, 0x4$"
+      ],
+      "b_absent": [
+        "^jmp rax$",
+        "^movsxd\\b"
+      ]
+    },
+    "lang": "c"
+  }
+}

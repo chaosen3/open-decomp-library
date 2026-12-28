@@ -1,0 +1,44 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-float16-conversion-f16c",
+  "title": "On Clang 19.1.7 for 64-bit Windows, (_Float16)x compiles to vcvtps2ph with -march=znver2; without F16C it is a call to __truncsfhf2",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "flags"
+  ],
+  "patterns": [
+    "call-target",
+    "width-extend"
+  ],
+  "fix": "If the target has vcvtps2ph with the immediate 4 and yours calls __truncsfhf2, choose a CPU with F16C (-march=znver2, or any from Ivy Bridge on). The other way round for a call in the target.",
+  "body": "The immediate 4 means: round as MXCSR says. 5 instructions without a stack frame against 10 with one. Reading a _Float16 behaves the same: vcvtph2ps against a jump to __extendhfsf2.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "void probe_fn(_Float16* out, const float* in) { *out = (_Float16)*in; }\n",
+    "flags_b": "-Os",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^vcvtps2ph xmm0, xmm0, 0x4$"
+      ],
+      "b_contains": [
+        "^call .*\\b__truncsfhf2$"
+      ],
+      "a_absent": [
+        "^call\\b"
+      ],
+      "b_absent": [
+        "^vcvtps2ph\\b"
+      ]
+    },
+    "lang": "c"
+  }
+}

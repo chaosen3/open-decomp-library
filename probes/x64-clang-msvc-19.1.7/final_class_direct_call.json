@@ -1,0 +1,40 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-final-class-direct-call",
+  "title": "On Clang 19.1.7 for 64-bit Windows, calling a virtual function through a pointer to a final class is a direct call; through the base class it loads the vtable and calls through it",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [],
+  "patterns": [
+    "call-target",
+    "vtable-store"
+  ],
+  "fix": "If the target calls a virtual function directly, the pointer has a final class (or the function is final). If it loads [rcx] and calls through it, use a pointer to the base class.",
+  "body": "Built with -std=c++20 -fno-rtti -fno-exceptions. 6 instructions against 5: only mov rax, [rcx] and the call differ.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-std=c++20 -Os -march=znver2 -fno-rtti -fno-exceptions",
+    "source_a": "struct Base { virtual int cost(int n) const; int k; };\nstruct Sub final : Base { int cost(int n) const override; };\nint probe_fn(const Base* b, int n) { return b->cost(n) + 1; }\n",
+    "source_b": "struct Base { virtual int cost(int n) const; int k; };\nstruct Sub final : Base { int cost(int n) const override; };\nint probe_fn(const Sub* b, int n) { return b->cost(n) + 1; }\n",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^mov rax, qword ptr \\[rcx\\]$",
+        "^call qword ptr \\[rax\\]$"
+      ],
+      "b_contains": [
+        "^call .*\\?cost@sub@@"
+      ],
+      "b_absent": [
+        "^call qword ptr"
+      ]
+    },
+    "lang": "cpp"
+  }
+}

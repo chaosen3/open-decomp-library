@@ -430,7 +430,7 @@ def _parse_project_meta(pr: profm.ProjectProfile) -> tuple[str, str, str]:
         "mw/bink": "Bink", "mw/c2-backend": "MSVC c2.dll", "mw/source2": "Source 2",
         "mw/protobuf-3.5": "Protobuf 3.5", "mw/unreal": "Unreal Engine", "mw/wwise": "Wwise",
         "mw/speedtree": "SpeedTree", "mw/facegen": "FaceGen", "mw/idtech3": "id Tech 3",
-        "mw/rage": "RAGE", "mw/bullet": "Bullet", "mw/euphoria": "Euphoria",
+        "mw/rage": "RAGE", "mw/rage9": "RAGE 9", "mw/bullet": "Bullet", "mw/euphoria": "Euphoria",
     }
     mws: list[str] = []
     for s in list(pr.inherits_sections) + [sec.get("slug", "") for sec in pr.sections if sec.get("kind") == "middleware"]:
@@ -2647,6 +2647,7 @@ class LibraryApp:
                 ("m68k/gcc", "M68k Genesis"),
                 ("x64/gcc", "x64 GCC"),
                 ("x64/clang", "x64 Clang"),
+                ("x64/clang-msvc-19.1.7", "x64 Clang for Windows"),
             )
         )
         auto_tpl_attr = f' data-auto-tpl="{ui.esc(tpl)}"' if tpl else ""

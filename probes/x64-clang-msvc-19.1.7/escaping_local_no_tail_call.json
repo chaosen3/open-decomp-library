@@ -1,0 +1,45 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "x64-clang-msvc-escaping-local-no-tail-call",
+  "title": "On Clang 19.1.7 for 64-bit Windows, passing the address of a local to a call puts the local on the stack and keeps the last call a call; without that it stays in rsi and the last call is a jump",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/clang-msvc-19.1.7",
+    "x64/clang-msvc"
+  ],
+  "symptoms": [
+    "tail-call",
+    "stack-layout"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "fix": "If the target ends in call, nop, add rsp and yours ends in jmp, look for a local whose address is passed on, for example as an out parameter. If yours has the call, keep the value in a local whose address is not taken.",
+  "body": "A passes &tmp, B passes 0. In A the address stays in rsi and the value is loaded again after the call. The nop after the last call keeps its return address out of the epilogue, which Windows unwinding needs.",
+  "probe": {
+    "mode": "synthetic",
+    "toolchain": "x64/clang-msvc-19.1.7",
+    "symbol": "probe_fn",
+    "flags": "-Os -march=znver2",
+    "source_a": "void sink(int* p);\nint use(int v);\nint probe_fn(int a)\n{\n    int tmp = a * 3;\n    sink(&tmp);\n    return use(tmp);\n}\n",
+    "source_b": "void sink(int* p);\nint use(int v);\nint probe_fn(int a)\n{\n    int tmp = a * 3;\n    sink(0);\n    return use(tmp);\n}\n",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^lea rsi, \\[rsp \\+ 0x2c\\]$",
+        "^nop$"
+      ],
+      "b_contains": [
+        "^jmp .*\\buse$"
+      ],
+      "a_absent": [
+        "^jmp\\b"
+      ],
+      "b_absent": [
+        "^nop$"
+      ]
+    },
+    "lang": "c"
+  }
+}

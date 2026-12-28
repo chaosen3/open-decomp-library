@@ -536,8 +536,11 @@ def isa_for_toolchain(toolchain: str) -> str:
         return TOOLCHAIN_ISA_MAP[low]
     if low.startswith("x64/msvc"):
         return "x64-msvc"
-    if matchm.parse_toolchain(low).family == "borland":
+    family = matchm.parse_toolchain(low).family
+    if family == "borland":
         return "x86-borland"
+    if family == "clang-msvc" and low.startswith("x64/"):
+        return "x64-msvc"
     if low.startswith("x86/"):
         return "x86-msvc"
     if low.startswith("ppc/"):

@@ -173,7 +173,7 @@ def check_compiler(tc: tcm.Toolchain) -> None:
         raise CrossCheckError(f"{tc.id} has no version; set \"version\" in the toolchains file")
     try:
         res = probem.compile_ab_preview({
-            "toolchain": tc.id, "symbol": "probe_fn", "flags": "/O2" if "msvc" in tc.id.lower() else "-O2",
+            "toolchain": tc.id, "symbol": "probe_fn", "flags": "/O2" if matchm.takes_cl_flags(tc.id) else "-O2",
             "source_a": "int probe_fn(int a) { return a + 1; }\n",
         }, {tc.id: tc})
     except (ValueError, OSError, subprocess.SubprocessError) as e:

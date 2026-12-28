@@ -62,6 +62,10 @@ _ASCII_WORD = re.compile(r"\w+", re.A)
 #: Assembler directives that read a file, repeat text, or can put another directive together from parts.
 _ASM_READS_FILE = re.compile(r"\.(?:incbin|include|macro|altmacro|irpc?|irepc?|rept?|mri)\b", re.I)
 _ASM_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|/\*|\S')
+#: An inline assembly word that no `(` follows, but for the words GCC allows between them.
+_ASM_WORDS = ("asm", "_asm", "__asm", "__asm__")
+_ASM_BLOCK = re.compile(r"\b(?:asm|_asm|__asm|__asm__)\b(?!\s*(?:(?:volatile|__volatile__|inline|__inline__|goto)\s*)*\()")
+_KNOWS_IMPORT = re.compile(r"[-/]std[=:](?:c|gnu)\+\+(?!(?:98|03|0x|11|1y|14|1z|17)\b)", re.I)       # C++20 or newer
 _FORBIDDEN_FLAG_CHARS = re.compile(r"[`$;&|><\r\n\\]|\.\.|/(?:etc|proc|dev|sys|root|home)\b", re.I)
 _MSVC_SAFE_FLAG = re.compile(
     r"^/(?:O[12abdgipstwxy0-9-]+|G[RrFASLYXyw34567BdefhzZ]-?|Gs\d{0,7}|Zp(?:1|2|4|8|16)?|EH[ascr]+|M[DTL]d?|fp:(?:precise|fast|strict|except-?)"
@@ -72,12 +76,13 @@ _GNU_SAFE_FLAG = re.compile(
     r"^-(?:O[0123szg]|g0|std=[a-z0-9+]+|G[0-9]{0,3}"
     r"|m(?:thumb|arm|ips[1-4]|4(?:-single(?:-only)?|-nofpu)?|[23]|[lb]|680[0246]0|(?:no-)?short|32|rtd|regparm=[0-3]"
     r"|fpmath=(?:sse|387)|general-regs-only"
-    r"|cpu=[a-z0-9_+-]+|arch=[a-z0-9_+-]+|tune=[a-z0-9_+-]+|abi=[a-z0-9]+|float-abi=[a-z]+"
+    r"|cpu=[a-z0-9_+-]+|arch=[a-z0-9_+-]+|tune=[a-z0-9_+-]+|abi=[a-z0-9]+|float-abi=[a-z]+|(?:no-)?omit-leaf-frame-pointer"
     r"|(?:no-)?(?:red-zone|abicalls|pic|pie|sse2?|avx2?|fma|long-calls|interwork)|branch-cost=[0-9]{1,2})"
     r"|f(?:no-)?(?:omit-frame-pointer|fast-math|reciprocal-math|strict-aliasing|pic|PIC|pie|PIE"
     r"|fp-contract=(?:fast|on|off)"
     r"|inline(?:-[a-z-]+)?|unroll-loops|if-conversion2?|optimize-sibling-calls|signed-char|unsigned-char"
-    r"|exceptions|rtti|stack-protector(?:-[a-z]+)?|short-enums|common|tree-[a-z0-9-]+|reorder-blocks"
+    r"|exceptions|rtti|stack-protector(?:-[a-z]+)?|short-enums|common|tree-[a-z0-9-]+|reorder-blocks|function-sections"
+    r"|math-errno|trapping-math|unsafe-math-optimizations|approx-func|ms-extensions|ms-compatibility|jump-tables|merge-all-constants"
     r"|schedule-insns2?|gcse|peephole2?))$"
 )
 _MWCC_SAFE_FLAG = re.compile(
@@ -193,7 +198,46 @@ def validate_probe_source(src: str, field: str = "source") -> None:
                 )
 
 
-def _refuse_asm_files(asm_text: str) -> None:
+def _refuse_asm_blocks(source: str, field: str = "source") -> None:
+    """Refuse `__asm { ... }` and `__asm ...` as Visual C++ has them. Clang knows them for Windows and with
+    -fms-extensions, puts them together after the macros are replaced, and runs the directives in them (`.include`) while
+    it reads the source, so no output could be looked at first. `__asm__("...")` is only copied into the listing."""
+    readings = _readings(source)
+    if any(re.search(r"(?:#|%:)[ \t]*define[ \t]+(?:volatile|__volatile__|inline|__inline__|goto)\b", t) for t in readings):
+        raise ProbeError(f"{field} gives a keyword of inline assembly another meaning")
+    parts = {w for t in readings for w in _ASCII_WORD.findall(t)} if "##" in source or "%:%:" in source else set()
+    if any(_can_be_pasted(w, parts) for w in _ASM_WORDS) or any(_ASM_BLOCK.search(t) for t in readings):
+        raise ProbeError(f"{field} has an __asm block, or a word for one without \"(\" after it (in a comment as well). With this compiler it can read a file; write __asm__(\"...\")")
+
+
+def _refuse_import(source: str, field: str = "source") -> None:
+    """Refuse the word `import` of C++20. `import "x.h";` does not show the file, but the message says whether there is one.
+    A macro may give the word or the name of the file, so what follows the word does not matter."""
+    readings = _readings(source)
+    parts = {w for t in readings for w in _ASCII_WORD.findall(t)} if "##" in source or "%:%:" in source else set()
+    if _can_be_pasted("import", parts) or any(re.search(r"\bimport\b", t) for t in readings):
+        raise ProbeError(f"{field} may not contain the word 'import' with C++20 or newer (in a comment as well): it can name a file")
+
+
+def _knows_asm_blocks(toolchain: str, flags: str | Iterable[str], driver: str = "") -> bool:
+    """Whether this is Clang with Microsoft's additions to the language turned on."""
+    words = flags.split() if isinstance(flags, str) else list(flags)
+    family = matchm.parse_toolchain(toolchain).family
+    return family == "clang-msvc" or ((driver or family) == "clang" and any(re.search(r"^-fms-|^--target=.*(?:windows|msvc|win32)", w) for w in words))
+
+
+def _asm_code_of(line: str) -> str:
+    """The line without its `#` comment, if it ends in one. Only for x86, where `#` starts a comment anywhere but in a string.
+    A line with a line marker (`# 1 "a.c" 1`) is left whole: the GNU assembler runs what follows it."""
+    for m in _ASM_TOKENS.finditer(line):
+        if m[0] == "#":
+            return line[:m.start()] if re.match(r"#[ \t]*(?:[A-Za-z@%\"-]|$)", line[m.start():]) else line
+        if m[0] in ('"', "\\", "'", "/*"):        # what follows may not be what it looks like
+            break
+    return line
+
+
+def _refuse_asm_files(asm_text: str, arch: str = "") -> None:
     """Refuse compiler output that would make the assembler read a file. Inline assembly, section names and labels get
     into it as they are.
 
@@ -202,12 +246,14 @@ def _refuse_asm_files(asm_text: str) -> None:
     if m := _ASM_READS_FILE.search(asm_text):
         raise ProbeError(f"the assembler directive {m[0]!r} is not allowed in a probe")
     for line in re.split(r"[\r\n]", asm_text):
+        if arch in ("x64", "x86"):
+            line = _asm_code_of(line)
         if '"' not in line and "\\" not in line and "'" not in line and "/*" not in line:
             continue
         before = ""
         for m in _ASM_TOKENS.finditer(line):
             token = m[0]
-            operand, label = before.isalnum() or before in tuple("_,(="), line[m.end():m.end() + 1] == ":"
+            operand, label = before.isalnum() or before in tuple("_,(=*$+-"), line[m.end():m.end() + 1] == ":"
             if token in ('"', "\\", "'", "/*") or (len(token) > 1 and not (operand or label)):
                 raise ProbeError(f"assembly with {token[:40]!r} in this place is not allowed in a probe: {line.strip()[:80]!r}")
             before = token[-1]
@@ -222,11 +268,12 @@ def validate_probe_flags(flags: str, toolchain: str, field: str = "flags") -> li
         raise ProbeError(f"{field} exceeds maximum {MAX_FLAGS_LEN} characters")
     if _FORBIDDEN_FLAG_CHARS.search(raw):
         raise ProbeError(f"{field} contains forbidden characters or path references")
-    is_msvc = bool(re.search(r"msvc|(?:^|/)v[cs]\d", (toolchain or "").lower()))      # x86/vc6 as well
+    family = matchm.parse_toolchain(toolchain).family
+    is_msvc = not family.startswith("clang") and bool(re.search(r"msvc|(?:^|/)v[cs]\d", (toolchain or "").lower()))      # x86/vc6 as well
     is_mwcc = "mwcc" in (toolchain or "").lower()
     is_ido = "ido" in (toolchain or "").lower()
     is_agbcc = "agbcc" in (toolchain or "").lower()
-    is_borland = matchm.parse_toolchain(toolchain).family == "borland"
+    is_borland = family == "borland"
     try:
         tokens = shlex.split(raw, posix=(not is_msvc))
     except ValueError as e:
@@ -277,6 +324,12 @@ def validate_probe_sandbox(pr: dict[str, Any]) -> None:
             if (name if family == "borland" else name.lower()) not in safe:
                 raise ProbeError(f"probe.{side}: #pragma {name} is not allowed for " + (
                     "Borland C++; put compiler switches in the flags" if family == "borland" else f"Visual C++. Allowed: {', '.join(sorted(safe))}"))
+    flags = f"{pr.get('flags') or ''} {pr.get('flags_b') or ''}"
+    for side in ("source_a", "source_b"):
+        if _knows_asm_blocks(tc, flags):
+            _refuse_asm_blocks(str(pr.get(side) or ""), f"probe.{side}")
+        if _KNOWS_IMPORT.search(flags):
+            _refuse_import(str(pr.get(side) or ""), f"probe.{side}")
     validate_probe_flags(str(pr.get("flags") or ""), tc, "probe.flags")
     if pr.get("flags_b"):
         validate_probe_flags(str(pr.get("flags_b") or ""), tc, "probe.flags_b")
@@ -349,13 +402,16 @@ _MSVC_DIRECTIVE = re.compile(
 _MSVC_DATA = re.compile(r"^(?:DB|DW|DD|DQ|REAL4|REAL8|BYTE|WORD|DWORD|QWORD)\b", re.I)
 
 # GCC/Clang -S parser (handles trailing `// @sym` or `# @sym` comments emitted by Clang)
-_GNU_LABEL = re.compile(r"^([A-Za-z_.$][A-Za-z0-9_.$@]*):\s*(?:(?://|#|;).*)?$")
+_GNU_LABEL = re.compile(r"^(\"[^\"\\]+\"|[A-Za-z_.$][A-Za-z0-9_.$@]*):\s*(?:(?://|#|;).*)?$")
+_GNU_COMMENT_AFTER_QUOTES = re.compile(r'((?:[^"]|"(?:[^"\\]|\\.)*")*?)\s[#@](?:\s.*)?$')
+_GNU_SECTION = re.compile(r"^\.(?:section\s+(\"[^\"]*\"|[^\s,]+)(.*)|(text|data|bss|rodata)\b.*|(previous|popsection)\b.*)$")
 # GNU objdump / llvm-objdump `-d -r` parser
 _OBJDUMP_FUNC = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
 _OBJDUMP_INSN = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*|[0-9a-fA-F]{4}(?:\s+[0-9a-fA-F]{4})*|[0-9a-fA-F]{8})\s+([a-zA-Z_.].+?)\s*$"
 )
-_OBJDUMP_RELOC = re.compile(r"^\s*[0-9a-fA-F]+:\s+(R_[A-Z0-9_]+)\s+(.+?)\s*$")
+# (GNU objdump names those of a 32-bit Windows object dir32, DISP32 and so on)
+_OBJDUMP_RELOC = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:R|IMAGE_REL)_[A-Za-z0-9_]+|dir32(?:nb)?|rva32|secrel32|secidx|DISP(?:8|16|32))\s+(.+?)\s*$")
 # CodeWarrior PowerPC (`mwcceppc -S` / `-dis`) parser
 _MWCC_FUNC = re.compile(r"^(?:Hunk:\s+Kind=HUNK_GLOBAL_CODE\s+Name=\"([^\"]+)\"|([A-Za-z_.$][A-Za-z0-9_.$@]*):)\s*$")
 _MWCC_DIS_INSN = re.compile(r"^[0-9a-fA-F]{8}:\s+[0-9a-fA-F]{8}\s+(.+?)\s*$")
@@ -559,8 +615,8 @@ def _symbol_matches(proc_name: str, wanted: str) -> bool:
     """Match plain C names, x86 `_name` / `@name@N`, and MSVC C++ mangled `?name@@...`."""
     p = proc_name.strip()
     w = wanted.strip()
-    if p == w or p == "_" + w or p.startswith("@" + w + "@") or p.startswith("_" + w + "@"):
-        return True
+    if p == w or p == "_" + w or p.startswith("@" + w + "@") or p.startswith("_" + w + "@") or re.fullmatch(re.escape(w) + r"@@\d+", p):
+        return True     # (name@@16: __vectorcall)
     if p.startswith("?"):
         # e.g. ?skip_empty@@... or ?foo@Bar@@...
         head = p[1:].split("@@", 1)[0]
@@ -574,6 +630,32 @@ def _symbol_matches(proc_name: str, wanted: str) -> bool:
     return False
 
 
+def _name_of(symbol: str, names: Iterable[str]) -> str:
+    """The one of `names` that means `symbol`; "" for none. An exact name comes first and a part of a name last, so that
+    `f` is not taken for `_Z4halff` or `__real@3fc00000` when there is an `f`."""
+    known = list(names)
+    itanium = re.compile(rf"_Z(?:N\w*?)?(?<!\d){len(symbol)}{re.escape(symbol)}")
+    for fits in (lambda n: n == symbol, lambda n: _symbol_matches(n, symbol), lambda n: bool(itanium.match(n)),
+                 lambda n: symbol in n and not re.match(r"__(?:real|xmm|ymm|zmm)@|\?\?_C@", n)):
+        if hit := next((n for n in known if fits(n)), ""):
+            return hit
+    return ""
+
+
+def _without_own_name(rows: list[str], symbol: str) -> list[str]:
+    """Rows without the decorated name of the function itself. It says the types of the parameters, and stands in the
+    names of the function's handlers and exception tables: `int` for `long` would seem to change those."""
+    return [r.replace(symbol, "<itself>") for r in rows] if symbol.startswith("?") else rows
+
+
+def _is_part_of(name: str, symbol: str) -> bool:
+    """Whether the function `name` is a catch block, a filter or a cleanup of the function `symbol` (its full name)."""
+    if m := _MSVC_FUNCLET.match(name):
+        return symbol in (m.group(2), m.group(3))
+    m = _CLANG_SEH_PART.match(name)
+    return bool(m) and m.group(1).split("@@", 1)[0] == symbol.removeprefix("?").split("@@", 1)[0]
+
+
 _NAME_TOKEN = re.compile(r"'[^']*'|[^\s,\[\]()+*:#'-]+")
 _MSVC_EQUATE = re.compile(r"^(\S+)\s*=\s*(-?\d+)$")
 _MSVC_COMPARED_DIRECTIVE = re.compile(r"^NPAD\b", re.I)
@@ -583,12 +665,12 @@ _MSVC_ITEM = re.compile(r"^([^\s;]+)\s+((?:D[BDWQT]|REAL[48])\b.*)$")
 # x64 names of a handler of `fn`: ?catch$0@?0??fn@@YAHH@Z@4HA, or fn$catch$0 for an extern "C" function.
 _MSVC_FUNCLET = re.compile(r"^\?([A-Za-z_]+)\$\d+@\?(?:\d|[A-P]+@)\?(.+)@4HA$|^([^$]+)\$([A-Za-z_]+)\$\d+$")
 _MSVC_PRIVATE = re.compile(r"^(?:\$|__\$?[A-Za-z]+\$)")     # $unwind$fn, $LN4@fn, $T123, __ehfuncinfo$fn
-_MSVC_ANON_NAMESPACE = re.compile(r"\?A0x[0-9a-f]{8}\b", re.I)
+_MSVC_ANON_NAMESPACE = re.compile(r"\?A0x[0-9a-f]{1,8}\b", re.I)      # Clang writes no zeros in front
 _GNU_COMPARED_DIRECTIVE = re.compile(
     r"^\.(?:[248]?byte|short|hword|half|word|long|quad|p2align|b?align|[us]leb128|string\w*|ascii|asciz|zero|skip|space|octa"
     r"|single|float|double|cfi_lsda|cfi_personality|personality\w*|handlerdata)\b"
 )
-_GNU_LOCAL = re.compile(r"^(?:\.L|\$L|GCC_except_table)")
+_GNU_LOCAL = re.compile(r"^(?:\.L|\$L|\$ehgcr_|GCC_except_table)")
 _MEM_OPERAND = re.compile(r"(?:(?<![^\s,:])(-?\d+))?\[([\w*+-]+)\]")
 # A jump whose target comes from a table, as the disassemblers print it. A return is not one.
 _TABLE_JUMP = re.compile(
@@ -598,6 +680,8 @@ _TABLE_JUMP = re.compile(
 )
 _QUOTED = re.compile(r"""('[^']*(?:'|$)|"(?:\\.|[^"\\])*(?:"|\\?$))""")
 _UNNAMED_DATA = re.compile(r"^(?:@\d+|\.(?!text)|\$?L[A-Z]*\d)")      # @15, .rodata+0x10, .LC0
+# Clang's names for the filter and the __finally block of `fn`: ?filt$0@0@fn@@
+_CLANG_SEH_PART = re.compile(r"^\?(?:filt|fin)\$\d+@0@(.+)$")
 
 
 def _norm_row(code: str) -> str:
@@ -836,14 +920,19 @@ def extract_msvc_proc(asm_text: str, symbol: str) -> CompiledAsm:
 def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
     """As `_msvc_compare`, for a GCC/Clang `-S` listing: the function, its `.cold` part and the unnamed data they refer to."""
     parts: dict[str, tuple[list[str], dict[str, int]]] = {}     # by first label: rows, and the labels among them
+    values: dict[str, str] = {}     # of names that stand for a number: .set .Lf$parent_frame_offset, 32
     section, cur, in_code = "", None, False
     for raw in lines:
         code = raw.strip()
         if '"' not in code:
             code = re.sub(r"(?:^|\s+)[#@](?:\s.*|$)", "", code.split("//", 1)[0]).strip()      # @: ARM
+        elif m := _GNU_COMMENT_AFTER_QUOTES.match(code):
+            code = m[1].strip()
+        if m := re.match(r"\.set\s+(\.L[^\s,]+)\s*,\s*(-?\w+)$", code):
+            values[m[1]] = m[2]
         m = _GNU_LABEL.match(code)
         if m:
-            name = m.group(1)
+            name = m.group(1).strip('"')
             local = bool(_GNU_LOCAL.match(name)) or name.startswith(".")
             constants = not in_code and re.search(r"\.str|\.cst|literal", section)      # one item each
             if cur is None or constants or not local or name.startswith("GCC_except_table"):
@@ -853,12 +942,14 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
             section = code
             if not in_code:
                 cur = None      # a jump table in another section may stand inside the function
-        elif code.startswith((".cfi_endproc", ".size ")):
+        elif code.startswith((".cfi_endproc", ".size ", ".seh_endproc")):
             cur, in_code = None, False
         elif cur is not None and code and (not code.startswith(".") or _GNU_COMPARED_DIRECTIVE.match(code)):
             cur[0].append(_outside_quotes(_norm_row, code))
 
     queue = [n for n in parts if n == symbol or re.fullmatch(re.escape(symbol) + r"\.cold(?:\.\d+)?", n)]
+    # (for Windows: also the handlers, and the exception tables $cppxdata$fn, $handlerMap$0$fn and so on)
+    queue += [n for n in parts if _is_part_of(n, symbol) or re.fullmatch(r"\$[A-Za-z]\w*\$(?:\d+\$)?" + re.escape(symbol), n)]
     owner = {label: name for name, (_rows, labels) in parts.items() for label in labels}
     missing: list[str] = []
 
@@ -866,6 +957,8 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
         token = m.group(0)
         name, at, rest = token.partition("@")
         home = owner.get(name)
+        if home is None and name.lstrip("$") in values:
+            return values[name.lstrip("$")] + at + rest
         if home is None or not (_GNU_LOCAL.match(name) or name.startswith(".") or home in queue):
             if _GNU_LOCAL.match(name) or name.startswith(symbol + ".cold"):
                 missing.append(name)
@@ -877,32 +970,49 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
     out: list[str] = []
     for name in queue:      # grows while references are followed
         out.append("-- part")
-        out += [r if '"' in r else _NAME_TOKEN.sub(resolve, r) for r in parts[name][0]]
-    return out, f"`{missing[0]}`" if missing else ""
+        out += [_MSVC_ANON_NAMESPACE.sub("?A0x", r) if '"' in r else _NAME_TOKEN.sub(resolve, r) for r in parts[name][0]]
+    return _without_own_name(out, symbol), f"`{missing[0]}`" if missing else ""
+
+
+def _gnu_functions(lines: list[str]) -> list[str]:
+    """The labels of a GCC/Clang `-S` listing that stand in a section with code."""
+    out: list[str] = []
+    code, before = True, True
+    for raw in lines:
+        line = raw.strip()
+        if m := _GNU_SECTION.match(line):
+            if m[4]:
+                code, before = before, code
+            else:
+                name = m[3] or m[1].strip('"')
+                flags = re.match(r'\s*,\s*"([^"]*)"', m[2] or "")
+                code, before = "text" in name or bool(flags and "x" in flags[1]), code
+        elif code and (m := _GNU_LABEL.match(line)):
+            out.append(m[1].strip('"'))
+    return out
 
 
 def extract_gnu_proc(asm_text: str, symbol: str) -> CompiledAsm:
     """Extract normalized instructions for `symbol` from a GCC/Clang `-S` listing."""
     lines = asm_text.replace("\r\n", "\n").splitlines()
     in_proc = False
-    found_name = ""
     raw_block: list[str] = []
     instrs: list[str] = []
+    found_name = _name_of(symbol, _gnu_functions(lines))
 
     for raw in lines:
         stripped = raw.strip()
         if not in_proc:
             m = _GNU_LABEL.match(stripped)
-            if m and (_symbol_matches(m.group(1), symbol) or symbol in m.group(1)):
+            if m and found_name and m.group(1).strip('"') == found_name:
                 in_proc = True
-                found_name = m.group(1)
                 raw_block.append(raw)
             continue
 
-        if stripped.startswith(".cfi_endproc") or stripped.startswith(".size "):
+        if stripped.startswith((".cfi_endproc", ".size ", ".seh_endproc")):
             raw_block.append(raw)
             break
-        if _GNU_LABEL.match(stripped) and not stripped.startswith("."):
+        if _GNU_LABEL.match(stripped) and not stripped.startswith((".", "$")):      # $ehgcr_0_1: a place in a function with handlers
             break
         raw_block.append(raw)
         code = stripped.split("//", 1)[0]
@@ -921,20 +1031,20 @@ def extract_objdump_proc(asm_text: str, symbol: str) -> CompiledAsm:
     """Extract normalized instructions for `symbol` from GNU `objdump -d -r` or `llvm-objdump -d -r`."""
     lines = asm_text.replace("\r\n", "\n").splitlines()
     in_proc = False
-    found_name = ""
     raw_block: list[str] = []
     instrs: list[str] = []
     rows: list[str] = []
     targets: list[str] = []
+    names = [m.group(1) for ln in lines if (m := _OBJDUMP_FUNC.match(ln.strip()))]
+    found_name = _name_of(symbol, names)
 
     for raw in lines:
         fm = _OBJDUMP_FUNC.match(raw.strip())
         if fm:
-            if in_proc:
+            if in_proc and not fm.group(1).startswith("$"):     # $ehgcr_0_1: a place in a function with handlers
                 break
-            if _symbol_matches(fm.group(1), symbol) or symbol in fm.group(1):
+            if in_proc or (found_name and fm.group(1) == found_name):
                 in_proc = True
-                found_name = fm.group(1)
                 raw_block.append(raw)
             continue
         if not in_proc:
@@ -944,7 +1054,7 @@ def extract_objdump_proc(asm_text: str, symbol: str) -> CompiledAsm:
         raw_block.append(raw)
         rm = _OBJDUMP_RELOC.match(raw)
         if rm and instrs:
-            rtype, target = rm.group(1).upper(), rm.group(2).strip()
+            rtype, target = rm.group(1).upper(), _MSVC_ANON_NAMESPACE.sub("?A0x", rm.group(2).strip())
             rows[-1] += f" {rtype} {target}"
             targets.append(target)
             if "SDA21" in rtype and "@sda21(r2)" not in instrs[-1]:
@@ -965,8 +1075,7 @@ def extract_objdump_proc(asm_text: str, symbol: str) -> CompiledAsm:
             instrs.append(rows[-1].lower())
 
     if not found_name:
-        available = [m.group(1) for ln in lines if (m := _OBJDUMP_FUNC.match(ln.strip()))]
-        raise ProbeError(f"symbol {symbol!r} not found in objdump output (found: {available[:10]})")
+        raise ProbeError(f"symbol {symbol!r} not found in objdump output (found: {names[:10]})")
     # Jump targets are already addresses here, so there are no labels to place.
     asm = CompiledAsm(found_name, instrs, "\n".join(raw_block), asm_text, rows)
     if any(_TABLE_JUMP.match(r) for r in rows):
@@ -980,6 +1089,12 @@ def extract_objdump_proc(asm_text: str, symbol: str) -> CompiledAsm:
             asm.uncompared = asm.uncompared or cold.uncompared
         else:
             asm.uncompared = "a part of the function in another section"
+    for name in dict.fromkeys(names):
+        if _is_part_of(name, found_name):
+            part = extract_objdump_proc(asm_text, name)
+            asm.compare = [*(asm.compare or []), "-- handler", *(part.compare or [])]
+            asm.uncompared = asm.uncompared or part.uncompared
+    asm.compare = _without_own_name(asm.compare or [], found_name)
     return asm
 
 
@@ -1147,6 +1262,8 @@ def _extract_by_parser(parser_name: str, asm_text: str, symbol: str) -> Compiled
 
 def _find_disassembler(tc: tcm.Toolchain) -> list[str]:
     if tc.disassembler:
+        if os.path.isfile(tc.disassembler):     # a path with a space in it, not a command with arguments
+            return [tc.disassembler]
         return shlex.split(tc.disassembler, posix=(os.name != "nt"))
     if tc.arch == "mips":
         cands = ("llvm-objdump", "mipsel-linux-gnu-objdump", "mips-linux-gnu-objdump", "objdump")
@@ -1219,6 +1336,52 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool]:
     return rows, any(re.match(r"^(?:extab|\.gcc_except_table)", n) for n in names)
 
 
+def _coff_data_rows(data: bytes) -> tuple[list[str], bool]:
+    """As `_elf_data_rows`, for a COFF object: Clang's for Windows, and MinGW's."""
+    _machine, count, _time, symbols_at, n_symbols, optional = struct.unpack_from("<2H3IH", data)
+    strings_at = symbols_at + 18 * n_symbols
+
+    def text(raw: bytes) -> str:
+        """A name: in place, or by its offset in the string table (after four zero bytes, or as /123)."""
+        at = struct.unpack("<I", raw[4:])[0] if raw[:4] == bytes(4) else int(raw[1:].rstrip(b"\0")) if raw[:1] == b"/" else -1
+        if at < 0:
+            return raw.rstrip(b"\0").decode("utf-8", "replace")
+        return data[strings_at + at:data.index(b"\0", strings_at + at)].decode("utf-8", "replace")
+
+    heads = [struct.unpack_from("<8s6I2HI", data, 20 + optional + 40 * i) for i in range(count)]
+    names = [text(h[0]) for h in heads]
+    # Data, with contents (0x40) or without (0x80): not code, nor what the linker drops (messages, lists, debug information)
+    kept = [i for i, h in enumerate(heads) if h[9] & 0xC0 and not h[9] & (0x20000000 | 0x02000000 | 0xA20)]
+    place = {i: f"{names[i]}#{n}" for n, i in enumerate(kept)}      # several sections may have one name
+    symbols: dict[int, str] = {}
+    named: list[str] = []
+    at = 0
+    while at < n_symbols:
+        raw, value, home, _type, kind, extra = struct.unpack_from("<8sIhHBB", data, symbols_at + 18 * at)
+        name = _MSVC_ANON_NAMESPACE.sub("?A0x", text(raw))
+        whole = kind == 3 and value == 0 and 0 < home <= count and name == names[home - 1]      # stands for its section
+        symbols[at] = place.get(home - 1, name) if whole else name
+        if home - 1 in place and not whole:
+            named.append(f"{name} = {place[home - 1]}+{value}")
+        at += 1 + extra
+    rows: list[str] = []
+    handlers = any(n.startswith(".gcc_except_table") for n in names)
+    for i in kept:
+        _name, _vsize, _vaddr, size, body_at, relocs_at, _lines, n_relocs, _n_lines, flags = heads[i]
+        body = data[body_at:body_at + size] if body_at else b""
+        if body_at and len(body) != size:
+            raise ValueError("cut off")
+        rows.append(f"{place[i]} {size} {flags & 0xF0F00000:x} {body.hex()}")
+        first = 0
+        if flags & 0x01000000 and n_relocs == 0xFFFF:       # more than fit: the first one holds their number
+            n_relocs, first = struct.unpack_from("<I", data, relocs_at)[0], 1
+        for r in range(first, n_relocs):
+            offset, symbol, kind = struct.unpack_from("<2IH", data, relocs_at + 10 * r)
+            rows.append(f"{place[i]}+{offset} {kind} {symbols[symbol]}")
+        handlers = handlers or (n_relocs > 0 and names[i].startswith(".xdata"))     # unwind data alone refers to nothing
+    return rows + named, handlers
+
+
 def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     """Complete a disassembly, which shows code only, with the data of the object file it was made from.
 
@@ -1226,16 +1389,17 @@ def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     """
     try:
         data = obj_path.read_bytes()
-        if data[:4] != b"\x7fELF":
-            if b".gcc_except" in data:
-                asm.uncompared = "the exception tables"
-            return asm
-        rows, has_handlers = _elf_data_rows(data)
-    except (OSError, struct.error, IndexError, ValueError, ZeroDivisionError):
+        if data[:4] == b"\x7fELF":
+            rows, has_handlers = _elf_data_rows(data)
+        elif data[:2] in (b"\x64\x86", b"\x4c\x01"):      # x64 and x86
+            rows, has_handlers = _coff_data_rows(data)
+        else:
+            raise ValueError("another kind of object file")
+    except (OSError, struct.error, LookupError, ValueError, ZeroDivisionError):
         asm.uncompared = "the data of the object file"
         return asm
     if has_handlers or asm.uncompared in ("a jump table", "a constant"):
-        asm.compare = [*(asm.compare or []), "-- data", *rows]
+        asm.compare = [*(asm.compare or []), "-- data", *_without_own_name(rows, asm.symbol)]
         asm.uncompared = ""
     return asm
 
@@ -1391,13 +1555,15 @@ def _compile_side(
             # Without this, clang runs its own assembler over inline assembly even when it only writes a listing, and so
             # reads the files that `.include` and `.incbin` name before `_refuse_asm_files` can see them.
             flag_tokens.append("-fno-integrated-as")
+            if _knows_asm_blocks(tc.id, flag_tokens, tc.driver):
+                _refuse_asm_blocks(source)
         if tc.parser == "objdump":
             dis = _find_disassembler(tc)
             if dis:
                 p = subprocess.run([*wrap, tc.compiler, "-S", *flag_tokens, "-o", asm_path.name, src_path.name], **run_kw)
                 if p.returncode == 0 and asm_path.is_file():
                     # Assemble the text that was looked at: with __TIME__ in the source a second compile can give another.
-                    _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"))
+                    _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"), tc.arch)
                     own_as = [f for f in flag_tokens if f != "-fno-integrated-as"]      # clang's; it needs no other program
                     p = subprocess.run([*wrap, tc.compiler, "-c", *own_as, "-o", obj_path.name, "-x", "assembler", asm_path.name], **run_kw)
                 if p.returncode != 0 or not obj_path.is_file():
@@ -1451,7 +1617,7 @@ def _compile_side(
         arm_as = tcm.shutil.which("arm-none-eabi-as")
         dis = _find_disassembler(tc)
         if arm_as and dis:
-            _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"))
+            _refuse_asm_files(asm_path.read_text(encoding="utf-8", errors="replace"), tc.arch)
             ap = subprocess.run([arm_as, "-mcpu=arm7tdmi", "-mthumb-interwork", asm_path.name, "-o", obj_path.name], **run_kw)
             if ap.returncode != 0 or not obj_path.is_file():
                 msg = _sanitize_error((ap.stdout or "") + "\n" + (ap.stderr or ""), work)

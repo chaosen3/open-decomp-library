@@ -74,6 +74,19 @@ def shareable(registry: dict[str, Toolchain]) -> dict[str, Toolchain]:
     return {tid: tc for tid, tc in registry.items() if not tc.stays_local}
 
 
+def _find_llvm(name: str) -> str:
+    """A program of LLVM: on PATH, else where its installer for Windows puts it (it does not add that to PATH by itself)."""
+    found = shutil.which(name)
+    if not found and os.name == "nt" and os.environ.get("ProgramFiles"):
+        found = shutil.which(name, path=str(pathlib.Path(os.environ["ProgramFiles"]) / "LLVM" / "bin"))
+    return found or ""
+
+
+#: Always given to Clang for 64-bit Windows, so that every machine makes the same code. Without the last three it would act as
+#: the Visual C++ it finds installed, and use that one's headers. (Its own xmmintrin.h needs stdlib.h for _mm_malloc only.)
+CLANG_WIN64_FLAGS = ("--target=x86_64-pc-windows-msvc", "-fms-compatibility-version=19.33", "-nostdlibinc", "-D__MM_MALLOC_H")
+
+
 def _probe_gnu_version(exe: str) -> str:
     """Capture a short compiler version string from `gcc --version` or `clang --version`."""
     try:
@@ -560,10 +573,12 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
         _discover_borland_root(r, out)
 
     # Check PATH for cross-compilers and native GCC/Clang (works on both arm64 Pi 5 checker and x86_64 hosts)
-    llvm_obj = shutil.which("llvm-objdump") or ""
+    llvm_obj = _find_llvm("llvm-objdump")
     host_mach = platform.machine().lower()
     is_x64_host = host_mach in ("x86_64", "amd64")
     is_arm64_host = host_mach in ("aarch64", "arm64")
+    # Clang without --target makes code for the system it runs on; x64/clang and aarch64/clang mean Linux
+    is_linux = sys.platform.startswith("linux")
 
     gnu_specs = [
         ("arm/gcc", "gcc", "arm", "arm-gcc", ("arm-none-eabi-gcc",), ("arm-none-eabi-objdump",),
@@ -575,7 +590,7 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
         ("aarch64/clang", "clang", "arm64", "aarch64-gcc", ("clang",),
          ("aarch64-linux-gnu-objdump", "objdump") if is_arm64_host else ("aarch64-linux-gnu-objdump",),
          ("arm64/clang", "switch/clang"),
-         () if is_arm64_host else ("--target=aarch64-linux-gnu",), True),
+         () if is_arm64_host and is_linux else ("--target=aarch64-linux-gnu",), True),
         ("mips/gcc", "gcc", "mips", "mips-gcc", ("mipsel-linux-gnu-gcc",), ("mipsel-linux-gnu-objdump",),
          ("mips/mipsel-gcc", "mips/ee-gcc", "mips/psyq"), (), True),
         ("ppc/gcc", "gcc", "ppc", "ppc-mwcc", ("powerpc-linux-gnu-gcc",), ("powerpc-linux-gnu-objdump",),
@@ -595,12 +610,12 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
         ("x64/clang", "clang", "x64", "x64-gcc", ("clang",),
          ("x86_64-linux-gnu-objdump", "objdump") if is_x64_host else ("x86_64-linux-gnu-objdump",),
          ("x64/llvm-clang", "host/clang"),
-         () if is_x64_host else ("--target=x86_64-linux-gnu",), True),
+         () if is_x64_host and is_linux else ("--target=x86_64-linux-gnu",), True),
     ]
     for tid, driver, arch, pack, exes, dis_exes, aliases, xflags, prefer_llvm in gnu_specs:
         if tid in out:
             continue
-        found = next((shutil.which(e) for e in exes if shutil.which(e)), None)
+        found = _find_llvm("clang") if driver == "clang" else next((shutil.which(e) for e in exes if shutil.which(e)), None)
         if not found:
             continue
         tgt_dis = next((shutil.which(d) for d in dis_exes if shutil.which(d)), "")
@@ -616,6 +631,18 @@ def discover_toolchains(config_path: str | pathlib.Path | None = None,
             disassembler=dis,
             parser="objdump" if dis else "gnu",
             extra_flags=xflags,
+        )
+
+    # The same Clang with another target. Its id says the version that was found, because its rules are about one version.
+    clang = _find_llvm("clang")
+    clang_version = _probe_gnu_version(clang) if clang else ""
+    win_id = f"x64/clang-msvc-{clang_version}"
+    if re.fullmatch(r"\d+(?:\.\d+)+", clang_version) and win_id not in out:
+        dis = llvm_obj or next((shutil.which(d) for d in ("x86_64-linux-gnu-objdump", "objdump") if shutil.which(d)), "")
+        out[win_id] = Toolchain(
+            id=win_id, driver="clang", arch="x64", isa_pack="x64-msvc", compiler=clang, version=clang_version,
+            aliases=(f"x64/clang-{clang_version}-msvc", f"x64/clang-{clang_version}-win64"),
+            disassembler=dis, parser="objdump" if dis else "gnu", extra_flags=CLANG_WIN64_FLAGS,
         )
 
     agbcc_exe = shutil.which("agbcc")

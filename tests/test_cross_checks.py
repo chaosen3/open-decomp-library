@@ -508,7 +508,7 @@ class StoreTests(Base):
                 mock.patch.object(toolchains, "_probe_gnu_version", return_value="13.2.0"), \
                 mock.patch.dict(os.environ, {"ODL_TOOLCHAINS": "", "ODL_MSVC_ROOTS": "", "BORLAND_ROOT": ""}):
             found.update(toolchains.discover_toolchains())
-        self.assertEqual(len(found), 28)  # everything discovery knows
+        self.assertEqual(len(found), 29)  # everything discovery knows
         ids = {own: self.claim(f"Invented rule of {own}", probe("neg eax|ret 0", "ret 0", toolchain=own), toolchain=own) for own in (SRC, DST)}
         for tc in found.values():
             cid = ids[SRC if tc.id == DST else DST]

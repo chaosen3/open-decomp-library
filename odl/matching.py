@@ -203,6 +203,8 @@ def parse_toolchain(text: str) -> ToolchainId:
         return ToolchainId()
     arch = next((a for a, rx in _ARCH if re.search(_word(rx), t)), "")
     fam = next((f for f, rx in _FAMILY if re.search(_word(rx), t)), "")
+    if fam == "clang" and re.search(_word(r"clang-cl|msvc|win(?:32|64|dows)"), t):
+        fam = "clang-msvc"      # Clang for Windows: another ABI, and other names, than Clang for Linux
     ver = ""
     if fam == "msvc":
         ver = next((v for v, rx in _MSVC_VERSION if re.search(_word(rx), t)), "")
@@ -214,6 +216,11 @@ def parse_toolchain(text: str) -> ToolchainId:
     if fam == "borland":
         arch, ver = arch or "x86", "5.02" if ver == "5.2" else ver      # the compiler of Borland C++ 5.02 calls itself 5.2
     return ToolchainId(arch, fam, ver)
+
+
+def takes_cl_flags(toolchain: str) -> bool:
+    """Whether a compiler takes its options as cl does (/O2), and not as GCC and Clang do (-O2)."""
+    return parse_toolchain(toolchain).family in ("msvc", "xenon")
 
 
 #: Compilers whose licence lets one person use a copy, and not share it with others.
@@ -268,6 +275,8 @@ VC6_UNKNOWN, VC6_PLAIN = "x86/msvc-12.00", "x86/msvc-6.0-sp5"
 _VC6_CL = {"8168": ("rtm", "sp3"), "8804": ("sp4", "sp5", "sp5pp", "sp6")}
 _VC6_C2 = re.compile(r"\bC2 1[23]\.00?\.(\d+)", re.I)      # (that of the Processor Pack is 13.00.9044)
 _PROCESSOR_PACK = re.compile(r"(?<=sp\d)pp\d?(?![a-z0-9])|(?<![a-z0-9])(?:pp\d?|processor[ -]?pack)(?![a-z0-9])")
+# Clang for Windows by its other names: x64/clang-19.1.7-msvc, x64/clang-19.1.7-win64, x64/clang-cl-19.1.7
+_CLANG_WINDOWS = re.compile(r"(x64|x86|aarch64)/(?:clang-(?:cl|msvc)(?:-(\d+(?:\.\d+)*))?|clang-(?:(\d+(?:\.\d+)*)-)?(?:msvc|win(?:32|64|dows)))")
 _EDITION = re.compile(r"-(?:sp\d(?:pp)?|rtm)$")      # what a name says beyond the version
 _ARCH_NAMES = {
     "amd64": "x64", "win64": "x64", "x86_64": "x64", "x86-64": "x64", "i386": "x86", "i686": "x86", "ia32": "x86", "win32": "x86",
@@ -354,6 +363,11 @@ def compiler_id(text: str) -> str:
         if ver and sp:
             return f"{arch}/msvc-{_MSVC_PRODUCTS.get(ver, ver)}-sp{sp.group(1)}"
         return f"{arch}/msvc" + (f"-{ver}" if ver else "")
+    if tc.family == "clang-msvc":
+        if not is_id:
+            return f"{arch or 'x64'}/clang-msvc" + (f"-{tc.version}" if tc.version else "")
+        if m := _CLANG_WINDOWS.fullmatch(t):
+            return f"{m[1]}/clang-msvc" + (f"-{m[2] or m[3]}" if m[2] or m[3] else "")
     if tc.family == "borland" and (not is_id or tc.version in ("", "5.02")):
         return f"{arch or tc.arch}/borland-{tc.version or '5.02'}"
     if not is_id:
@@ -480,6 +494,7 @@ def own_compiler(rule: str, toolchain: str, version: str = "") -> bool:
 
 _ISA_FOR = {
     ("x64", "msvc"): "x64-msvc", ("x86", "msvc"): "x86-msvc", ("x64", "gcc"): "x64-gcc", ("x64", "clang"): "x64-gcc",
+    ("x64", "clang-msvc"): "x64-msvc", ("x86", "clang-msvc"): "x86-msvc",
     ("x86", "gcc"): "x86-msvc", ("x86", "mingw"): "x86-msvc", ("ppc", "mwcc"): "ppc-mwcc", ("ppc", "xenon"): "ppc-mwcc",
     ("ppc", "gcc"): "ppc-mwcc", ("mips", "ido"): "mips-ido", ("mips", "gcc"): "mips-gcc", ("sh4", "gcc"): "sh4-gcc",
     ("m68k", "gcc"): "m68k-gcc", ("arm", "gcc"): "arm-gcc", ("arm", "agbcc"): "arm-gcc", ("arm", "old-agbcc"): "arm-gcc",
