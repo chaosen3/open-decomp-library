@@ -61,6 +61,8 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _ASCII_WORD = re.compile(r"\w+", re.A)
 #: Assembler directives that read a file, repeat text, or can put another directive together from parts.
 _ASM_READS_FILE = re.compile(r"\.(?:incbin|include|macro|altmacro|irpc?|irepc?|rept?|mri)\b", re.I)
+#: An inline assembly word that no `(` follows, but for the words that may stand between them.
+_ASM_BLOCK = re.compile(r"\b(?:_?asm|__asm(?:__)?)\b(?!\s*(?:(?:(?:__)?volatile(?:__)?|(?:__)?inline(?:__)?|goto)\b\s*)*\()", re.ASCII)
 _ASM_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|/\*|\S')
 #: An inline assembly word that no `(` follows, but for the words that may stand between them.
 _ASM_BLOCK = re.compile(r"\b(?:_?asm|__asm(?:__)?)\b(?!\s*(?:(?:(?:__)?volatile(?:__)?|(?:__)?inline(?:__)?|goto)\b\s*)*\()", re.ASCII)
