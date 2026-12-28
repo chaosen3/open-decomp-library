@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from odl import bisect, brief, companion, matching, playground, probe, toolchains
+from odl import bisect, brief, companion, crosscheck, matching, playground, probe, prove, toolchains
 
 ID = "x64/clang-msvc-19.1.7"
 CLANG = shutil.which("clang") or shutil.which("clang", path=r"C:\Program Files\LLVM\bin") or ""
@@ -165,6 +165,24 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(probe._find_disassembler(tc), [str(exe)])
 
 
+class RuleTests(unittest.TestCase):
+    """What is sent to this compiler and written about it, without the compiler."""
+    TC = toolchains.Toolchain(id=ID, driver="clang", arch="x64", isa_pack="x64-msvc", compiler="clang", version="19.1.7")
+
+    def test_the_sections_of_a_new_rule(self):
+        doc, _meta = prove.build_probe_document(
+            pg_req={"toolchain": ID, "isa_pack": "x64-msvc", "symbol": "probe_fn", "probe": {
+                "toolchain": ID, "symbol": "probe_fn", "flags": "-O2", "flags_b": "-O2", "source_a": "int probe_fn(int a) { return a / 4; }", "source_b": "int probe_fn(unsigned a) { return a / 4; }"}},
+            compile_res={"ok": True, "compiler_version": "19.1.7", "a_instructions": ["lea eax, [rcx + 3]", "sar eax, 2", "ret"], "b_instructions": ["mov eax, ecx", "shr eax, 2", "ret"]})
+        self.assertEqual(doc["sections"], [ID, "x64/clang-msvc"])
+
+    def test_the_first_compile_of_a_cross_check(self):
+        for tc, flags in ((self.TC, "-O2"), (toolchains.dataclasses.replace(self.TC, id="x64/msvc-19.29", driver="msvc"), "/O2")):
+            with mock.patch.object(crosscheck.probem, "compile_ab_preview", return_value={"ok": True}) as compile_it:
+                crosscheck.check_compiler(tc)
+            self.assertEqual(compile_it.call_args[0][0]["flags"], flags)
+
+
 class ReadingTests(unittest.TestCase):
     """What is compared, shown on text and on objects made here; no compiler is needed."""
     DUMP = """
@@ -214,6 +232,8 @@ class ReadingTests(unittest.TestCase):
                        "\t.text\n\t.pushsection\t.data\nf_one:\n" + code % "\t.popsection", "\t.section\t__DATA,__const\nf_one:\n" + code % "\t.section\t__TEXT,__text,regular,pure_instructions"):
             with self.subTest(before):
                 self.assertEqual(probe.extract_gnu_proc(before, "f_").symbol, "f_two")
+        self.assertEqual(probe.extract_gnu_proc("\t.section\t__TEXT,__const\nf_one:\n" + code % "\t.section\t__TEXT,__text,regular,pure_instructions", "f_").symbol, "f_two")
+        self.assertEqual(probe.extract_gnu_proc("\t.text\n\t#APP\nf_one:\n\t#NO_APP\nf_two:\n\tretq\n", "f_").symbol, "f_two")      # a label in inline assembly
         self.assertEqual(probe.extract_gnu_proc("\t#APP\n\t.data\n\t#NO_APP\nf:\n\tretq\n", "f").symbol, "f")     # inline assembly left .data on
 
     def test_the_end_of_a_function(self):
@@ -287,7 +307,8 @@ class ReadingTests(unittest.TestCase):
         self.assertTrue(probe.same_code(listing(5), listing(5, '".L__const.?f@@YAXXZ.u"')))
         a, b = (probe.extract_gnu_proc(f'\t.text\nf:\n\tleaq\t.L.str(%rip), %rcx\n\tretq\n.L.str:\n\t.asciz\t"a\\".L.str\\"{c}"\n', "f") for c in "xy")
         self.assertFalse(probe.same_code(a, b))
-        self.assertIn(".L.str", " ".join(a.compare))        # the text of a string stays as it is
+        text = '\t.text\nf:\n\tleaq\t.L.str(%rip), %rcx\n\tretq\n.L.str:\n\t.asciz\t".L.str"\n'
+        self.assertIn('.asciz".L.str"', probe.extract_gnu_proc(text, "f").compare)       # the text of a string is no name
 
     def test_the_data_of_a_windows_object(self):
         symbols = [(".rdata", 0, 1, 3), ("table", 0, 1, 2), ("f", 0, 2, 2), ("a_name_of_more_than_eight", 4, 1, 3)]
@@ -442,6 +463,10 @@ class CompileTests(unittest.TestCase):
                     self.assertRegex(done, "assembler directive|__asm block")
                     self.assertNotIn("first_line", done)
                     self.assertNotIn("Could not find", done)        # that it looked for the file would show in this
+        # The same Clang under the name of gcc
+        named_gcc = toolchains.dataclasses.replace(self.compiler(), id="x64/mine", driver="gcc")
+        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(probe.ProbeError, "__asm block"):
+            probe._compile_side(named_gcc, body % "__asm nop\n", "-O2", "probe_fn", "side_a", pathlib.Path(td), "c")
         # What the compiler gets is the source, not the text that was looked at: in that, this would be a directive
         with tempfile.TemporaryDirectory() as td:
             (pathlib.Path(td) / "there.h").write_text("int first_line;", encoding="utf-8")
