@@ -1,0 +1,57 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_fp_fast_vec4_reciprocal_mul",
+  "title": "On MSVC 19.16 x64 /O2, dividing a 4-float vector by a scalar emits four divss under /fp:precise and contracts to one 1.0f reciprocal divss plus four mulss under /fp:fast",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "constant-load"
+  ],
+  "patterns": [
+    "simd-move"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "fp-fast",
+    "fp-precise",
+    "reciprocal",
+    "vec4"
+  ],
+  "fix": "When a 4-component vector division emits four divss instructions instead of loading __real@3f800000 (1.0f), dividing once, and multiplying by the reciprocal (or vice versa), toggle /fp:precise vs /fp:fast or hoist float inv = 1.0f / denom explicitly.",
+  "body": "Dividing four contiguous float elements by a common runtime scalar `denom` (`out[i] = in[i] / denom`) under MSVC 19.16 `/O2 /GS- /GR- /fp:precise` preserves IEEE-754 rounding for every lane, emitting four independent `divss` instructions and zero `mulss` or `.rdata` constant loads. Switching to `/fp:fast` hoists a single reciprocal (`movss xmm3, dword ptr __real@3f800000; divss xmm3, xmm2`) followed by `movaps` copies and four `mulss` multiplies. Reciprocal hoisting begins at two divisions by the same runtime scalar (`N = 1` stays a single `divss` under both flags), and MSVC 17.00 and 19.29 behave the same way (`19.16` and `19.29` emit identical assembly; `17.00` differs by one `movaps` scheduling slot on Side B).",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR- /fp:precise",
+    "flags_b": "/O2 /GS- /GR- /fp:fast",
+    "source_a": "extern \"C\" void probe_fn(const float* in, float* out, float denom) {\n    out[0] = in[0] / denom;\n    out[1] = in[1] / denom;\n    out[2] = in[2] / denom;\n    out[3] = in[3] / denom;\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_min_count": {
+        "^divss\\s+": 4
+      },
+      "a_absent": [
+        "^mulss\\s+",
+        "__real@3f800000"
+      ],
+      "b_contains": [
+        "__real@3f800000",
+        "^divss\\s+xmm3,\\s*xmm2$"
+      ],
+      "b_min_count": {
+        "^mulss\\s+": 4
+      },
+      "b_max_count": {
+        "^divss\\s+": 1
+      },
+      "summary": "/fp:precise emits four divss instructions with zero constant loads; /fp:fast loads 1.0f (__real@3f800000), computes one reciprocal divss, and emits four mulss."
+    }
+  }
+}

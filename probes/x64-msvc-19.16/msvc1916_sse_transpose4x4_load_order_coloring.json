@@ -1,0 +1,58 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_sse_transpose4x4_load_order_coloring",
+  "title": "On MSVC 19.16 x64 /O2, loading all four 4x4 SSE transpose rows upfront uses xmm0..xmm5 while interleaving pair loads eliminates xmm5 and recolors XMM assignments",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "register-swap"
+  ],
+  "patterns": [],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "sse",
+    "transpose",
+    "xmm-coloring"
+  ],
+  "fix": "When an SSE2 4x4 matrix transpose matches instruction count and shuffles (unpcklps/unpckhps/movlhps/movhlps) but swaps xmm0..xmm5 assignments, check whether the four _mm_loadu_ps row loads are grouped upfront or interleaved between the two unpack pairs.",
+  "body": "In a 4x4 float matrix transpose built from `<xmmintrin.h>` (`_mm_loadu_ps`, `_mm_unpacklo_ps`, `_mm_unpackhi_ps`, `_mm_movelh_ps`, `_mm_movehl_ps`), MSVC 19.16 `/O2 /GS- /GR-` emits 21 instructions for both upfront and interleaved row loads. Loading all four rows upfront keeps all four live across the first unpack pair, forcing six XMM registers (`xmm0` through `xmm5`). Interleaving the second pair of loads (`in+8`, `in+12`) after unpacking rows 0 and 1 shortens live ranges so the allocator drops `xmm5` entirely and reuses `xmm0` for `in+16` and then `in+48`. Across MSVC releases, Side A's initial load-to-register mapping varies (`17.00` and `19.16` load `in+48` into `xmm0` and `in+0` into `xmm5`, whereas `19.29` loads `in+16` into `xmm0`, `in+32` into `xmm5`, and `in+48` into `xmm1`), while Side B eliminates `xmm5` on all three (`19.16` and `19.29` emit the exact same 21-instruction Side B).",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR-",
+    "source_a": "#include <xmmintrin.h>\nextern \"C\" void probe_fn(const float* in, float* out) {\n    __m128 r0 = _mm_loadu_ps(in + 0);\n    __m128 r1 = _mm_loadu_ps(in + 4);\n    __m128 r2 = _mm_loadu_ps(in + 8);\n    __m128 r3 = _mm_loadu_ps(in + 12);\n    __m128 t0 = _mm_unpacklo_ps(r0, r1);\n    __m128 t1 = _mm_unpacklo_ps(r2, r3);\n    __m128 t2 = _mm_unpackhi_ps(r0, r1);\n    __m128 t3 = _mm_unpackhi_ps(r2, r3);\n    _mm_storeu_ps(out + 0, _mm_movelh_ps(t0, t1));\n    _mm_storeu_ps(out + 4, _mm_movehl_ps(t1, t0));\n    _mm_storeu_ps(out + 8, _mm_movelh_ps(t2, t3));\n    _mm_storeu_ps(out + 12, _mm_movehl_ps(t3, t2));\n}\n",
+    "source_b": "#include <xmmintrin.h>\nextern \"C\" void probe_fn(const float* in, float* out) {\n    __m128 r0 = _mm_loadu_ps(in + 0);\n    __m128 r1 = _mm_loadu_ps(in + 4);\n    __m128 t0 = _mm_unpacklo_ps(r0, r1);\n    __m128 t2 = _mm_unpackhi_ps(r0, r1);\n    __m128 r2 = _mm_loadu_ps(in + 8);\n    __m128 r3 = _mm_loadu_ps(in + 12);\n    __m128 t1 = _mm_unpacklo_ps(r2, r3);\n    __m128 t3 = _mm_unpackhi_ps(r2, r3);\n    _mm_storeu_ps(out + 0, _mm_movelh_ps(t0, t1));\n    _mm_storeu_ps(out + 4, _mm_movehl_ps(t1, t0));\n    _mm_storeu_ps(out + 8, _mm_movelh_ps(t2, t3));\n    _mm_storeu_ps(out + 12, _mm_movehl_ps(t3, t2));\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^movups\\s+xmm\\d+,\\s*xmmword ptr \\[rcx\\+48\\]$",
+        "^movups\\s+xmm\\d+,\\s*xmmword ptr \\[rcx\\]$",
+        "\\bxmm5\\b"
+      ],
+      "b_contains": [
+        "^movups\\s+xmm0,\\s*xmmword ptr \\[rcx\\+16\\]$",
+        "^movups\\s+xmm4,\\s*xmmword ptr \\[rcx\\]$"
+      ],
+      "b_absent": [
+        "\\bxmm5\\b"
+      ],
+      "a_order": [
+        "^movups\\s+xmm\\d+,\\s*xmmword ptr \\[rcx",
+        "^unpcklps\\s+"
+      ],
+      "b_order": [
+        "^movups\\s+xmm0,\\s*xmmword ptr \\[rcx\\+16\\]$",
+        "^unpcklps\\s+",
+        "^movups\\s+xmm0,\\s*xmmword ptr \\[rcx\\+48\\]$"
+      ],
+      "summary": "Upfront 4x4 SSE transpose loads require xmm0..xmm5; interleaving pair loads eliminates xmm5 and reuses xmm0."
+    }
+  }
+}

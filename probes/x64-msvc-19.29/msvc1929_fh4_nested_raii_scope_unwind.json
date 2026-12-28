@@ -1,0 +1,84 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1929_fh4_nested_raii_scope_unwind",
+  "title": "On MSVC 19.29 x64 /O2 /EHsc, a nested conditional RAII guard expands FH4 UnwindMap4 ($stateUnwindMap$ 04H, $ip2state$ 06H, dtor$0 + dtor$1) while keeping sub rsp, 32 and zero -2 state-slot store",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.29",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "inlining",
+    "dead-store",
+    "home-slot"
+  ],
+  "patterns": [
+    "call-target"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.29",
+    "ehsc",
+    "fh4",
+    "unwindmap4",
+    "raii",
+    "nested-scope"
+  ],
+  "fix": "On MSVC 19.29 /EHsc, nested RAII scopes expand FH4 tables ($stateUnwindMap$/$ip2state$ + dtor$0/dtor$1 under __CxxFrameHandler4) with zero -2 state-slot store; reconstruct inner guards from FH4 funclets and dtor calls.",
+  "body": "Under MSVC 19.29 `/O2 /GS- /GR- /EHsc`, adding a nested conditional RAII guard (`ScopeGuard inner(b)`) inside an outer RAII scope (`ScopeGuard outer(a)`) expands the compressed FH4 unwind tables (`$stateUnwindMap$` grows from `DB 02H` to `DB 04H` and `$ip2state$` grows from `DB 04H` to `DB 06H`) and emits a second destructor funclet (`?dtor$1@...` alongside `?dtor$0@...`) registered under `__CxxFrameHandler4`. Unlike MSVC 17.00 and 19.16 FH3 (`__CxxFrameHandler3`), which expand the identical nested-scope function to `sub rsp, 48` and write `mov qword ptr $T1[rsp], -2`, MSVC 19.29 FH4 keeps the stack allocation at `sub rsp, 32` with zero `-2` state-slot store, using IP-based state encoding in `$ip2state$` instead.",
+  "probe": {
+    "toolchain": "x64/msvc-19.29",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS- /GR- /EHsc",
+    "source_a": "void step(int);\nstruct ScopeGuard {\n    int* p;\n    ScopeGuard(int* q) : p(q) {}\n    ~ScopeGuard();\n};\nvoid probe_fn(int* a, int* b, int cond) {\n    ScopeGuard outer(a);\n    step(1);\n    if (cond) {\n        ScopeGuard inner(b);\n        step(2);\n    }\n    step(3);\n}\n",
+    "source_b": "void step(int);\nstruct ScopeGuard {\n    int* p;\n    ScopeGuard(int* q) : p(q) {}\n    ~ScopeGuard();\n};\nvoid probe_fn(int* a, int* b, int cond) {\n    ScopeGuard outer(a);\n    step(1);\n    if (cond) {\n        step(2);\n    }\n    step(3);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*32$",
+        "inner\\$1\\[rsp\\]",
+        "^call\\s+\\?\\?1scopeguard@@qeaa@xz$"
+      ],
+      "a_absent": [
+        ",\\s*-2$"
+      ],
+      "a_min_count": {
+        "^call\\s+\\?\\?1scopeguard@@qeaa@xz$": 2
+      },
+      "a_file_contains": [
+        "__CxxFrameHandler4",
+        "\\$stateUnwindMap\\$[^\\r\\n]*DB\\s+04H",
+        "\\$ip2state\\$[^\\r\\n]*DB\\s+06H",
+        "\\?dtor\\$0@",
+        "\\?dtor\\$1@"
+      ],
+      "a_file_absent": [
+        "__CxxFrameHandler3"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*32$",
+        "^call\\s+\\?\\?1scopeguard@@qeaa@xz$"
+      ],
+      "b_absent": [
+        ",\\s*-2$"
+      ],
+      "b_max_count": {
+        "^call\\s+\\?\\?1scopeguard@@qeaa@xz$": 1
+      },
+      "b_file_contains": [
+        "__CxxFrameHandler4",
+        "\\$stateUnwindMap\\$[^\\r\\n]*DB\\s+02H",
+        "\\$ip2state\\$[^\\r\\n]*DB\\s+04H",
+        "\\?dtor\\$0@"
+      ],
+      "b_file_absent": [
+        "__CxxFrameHandler3",
+        "\\?dtor\\$1@"
+      ],
+      "summary": "Nested conditional RAII scope expands FH4 UnwindMap4 ($stateUnwindMap$ 04H, $ip2state$ 06H, dtor$0 + dtor$1) while preserving sub rsp, 32 and zero -2 state-slot store."
+    }
+  }
+}
