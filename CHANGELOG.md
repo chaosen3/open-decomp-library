@@ -2,6 +2,14 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [Unreleased]
+
+### Comparing code
+- **Constant tables with a name are compared for Visual C++ too**, also for the Xbox 360, and in the `-S` listing of GCC and Clang where there is no disassembler. Two functions that read a `static const` table with other numbers in it counted as the same code. Compared are the contents, zeros at the end, padding, and what the table points to: strings, other tables, virtual function tables.
+- The first value of a variable is not compared. A null result says so now, in place of the sentence about named data.
+- Borland C++ puts constants and variables into one section and does not say which is which. There named data is not compared, and a null result still says that.
+- The Playground compiles again what it had stored: those answers were made by the old comparison.
+
 ## [0.5.32] — 2026-12-28
 
 Clang for 64-bit Windows as a compiler of its own, and the faults found on the way there. Update clients and compiler workers: the comparison and the checks of probes changed. Rules and stored results stay as they are.
