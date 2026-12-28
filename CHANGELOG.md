@@ -2,7 +2,9 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.35] — 2026-12-28
+
+For anyone who keeps a mirror: update `odl` there and sync once. Rules and stored results stay as they are.
 
 ### Mirrors
 - **`odl sync` brings the cross-check results along**: which rules hold on a compiler they were not written for. A mirror had none before, so its searches could not show those rules. Both sides need this version. Results posted on the mirror itself stay, and the newer of two results for a rule and a compiler is shown. The export (`/export/bundle.json`) lists the newest result for each rule and compiler, without who posted it.
