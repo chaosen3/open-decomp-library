@@ -79,7 +79,7 @@ def _find_llvm(name: str) -> str:
     """A program of LLVM: on PATH, else where its installer for Windows puts it (it does not add that to PATH by itself)."""
     found = shutil.which(name)
     if not found and os.name == "nt" and os.environ.get("ProgramFiles"):
-        found = shutil.which(name, path=str(pathlib.Path(os.environ["ProgramFiles"]) / "LLVM" / "bin"))
+        found = shutil.which(name, path=os.path.join(os.environ["ProgramFiles"], "LLVM", "bin"))
     return found or ""
 
 
