@@ -2,7 +2,9 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.33] — 2026-12-28
+
+Constant tables count for Visual C++ too. Update clients and compiler workers: the comparison changed. Rules and stored results stay as they are; of the published Visual C++ rules, none changes its answer.
 
 ### Comparing code
 - **Constant tables with a name are compared for Visual C++ too**, also for the Xbox 360, and in the `-S` listing of GCC and Clang where there is no disassembler. Two functions that read a `static const` table with other numbers in it counted as the same code. Compared are the contents, zeros at the end, padding, and what the table points to: strings, other tables, virtual function tables.
