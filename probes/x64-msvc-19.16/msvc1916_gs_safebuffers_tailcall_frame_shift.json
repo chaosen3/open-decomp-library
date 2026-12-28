@@ -1,0 +1,63 @@
+{
+  "schema": "odl.probe.v1",
+  "mode": "synthetic",
+  "id": "msvc1916_gs_safebuffers_tailcall_frame_shift",
+  "title": "On MSVC 19.16 x64 /O2 /GS, __declspec(safebuffers) strips __security_cookie, shrinks the frame by 16 bytes (72 -> 56), and unlocks a sibling tail-call jmp",
+  "isa": "x64-msvc",
+  "sections": [
+    "x64/msvc-19.16",
+    "x64/msvc"
+  ],
+  "symptoms": [
+    "frame-size",
+    "load-order",
+    "tail-call",
+    "flags"
+  ],
+  "patterns": [
+    "call-target",
+    "return-shape"
+  ],
+  "tags": [
+    "msvc",
+    "x64",
+    "msvc-19.16",
+    "gs-cookie",
+    "safebuffers",
+    "tail-call",
+    "stack-frame"
+  ],
+  "fix": "When a /GS-compiled function with a local char buffer has +16 B larger sub rsp, __security_cookie/__security_check_cookie, and call + ret instead of a sibling tail-jump jmp, check for per-function __declspec(safebuffers) or /GS-.",
+  "body": "Under `/O2 /GS /GR-` on MSVC 19.16, a function indexing a local `char buf[16]` before forwarding to `tail_sink` receives a stack security canary (`__security_cookie` XOR `rsp` into `__$arraypad$[rsp]`). Because `__security_check_cookie` must execute in the epilogue after `tail_sink` returns, the compiler expands the frame from `sub rsp, 56` to `sub rsp, 72` and blocks sibling tail-call optimization (`call tail_sink` + `call __security_check_cookie` + `ret 0`). Marking the function `__declspec(safebuffers)` suppresses the per-function cookie while keeping `/GS` enabled for the translation unit, shrinking the frame back to `sub rsp, 56` and restoring `jmp tail_sink` (MSVC 17.00 and 19.29 produce the exact same listing on both sides).",
+  "probe": {
+    "toolchain": "x64/msvc-19.16",
+    "symbol": "probe_fn",
+    "flags": "/O2 /GS /GR-",
+    "source_a": "extern \"C\" int tail_sink(int);\nextern \"C\" int probe_fn(int i, int j, int v) {\n    char buf[16];\n    buf[0] = 1;\n    buf[i & 15] = (char)v;\n    return tail_sink((int)buf[j & 15]);\n}\n",
+    "source_b": "extern \"C\" int tail_sink(int);\nextern \"C\" __declspec(safebuffers) int probe_fn(int i, int j, int v) {\n    char buf[16];\n    buf[0] = 1;\n    buf[i & 15] = (char)v;\n    return tail_sink((int)buf[j & 15]);\n}\n",
+    "oracle": "asm-contrast",
+    "expect": {
+      "asm_differs": true,
+      "a_contains": [
+        "^sub\\s+rsp,\\s*72$",
+        "__security_cookie",
+        "__security_check_cookie",
+        "^call\\s+tail_sink$",
+        "^ret\\s+0$"
+      ],
+      "a_absent": [
+        "^jmp\\s+tail_sink$"
+      ],
+      "b_contains": [
+        "^sub\\s+rsp,\\s*56$",
+        "^jmp\\s+tail_sink$"
+      ],
+      "b_absent": [
+        "__security_cookie",
+        "__security_check_cookie",
+        "^call\\s+tail_sink$"
+      ],
+      "summary": "Default /GS emits sub rsp, 72 + __security_cookie + call tail_sink + __security_check_cookie; __declspec(safebuffers) shrinks to sub rsp, 56 and unlocks jmp tail_sink."
+    }
+  }
+}

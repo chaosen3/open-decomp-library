@@ -532,8 +532,8 @@ class McpJsonRpcMsvc1916And1929Tests(unittest.TestCase):
         c29 = self._call("list_claims", section="x64/msvc-19.29", limit=50)
         n16 = len(list((REPO_ROOT / "probes" / "x64-msvc-19.16").glob("*.json")))
         n29 = len(list((REPO_ROOT / "probes" / "x64-msvc-19.29").glob("*.json")))
-        self.assertGreaterEqual(n16, 22)
-        self.assertGreaterEqual(n29, 22)
+        self.assertGreaterEqual(n16, 28)
+        self.assertGreaterEqual(n29, 26)
         self.assertEqual(len(c16["claims"]), n16)
         self.assertEqual(len(c29["claims"]), n29)
 
