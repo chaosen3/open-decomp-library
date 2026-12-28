@@ -655,6 +655,9 @@ _MSVC_EQUATE = re.compile(r"^(\S+)\s*=\s*(-?\d+)$")
 _MSVC_COMPARED_DIRECTIVE = re.compile(r"^NPAD\b", re.I)
 _MSVC_CODE_PART = re.compile(r"(?:'[^']*'|[^;'])*")     # up to a comment; a string may hold a semicolon
 _MSVC_SEGMENT = re.compile(r"^(\S+)\s+(SEGMENT|ENDS)\b")
+# The Xbox 360 compilers write only the name for what is no COMDAT.
+_XENON_SECTION = re.compile(r"^\.(?:rdata|data|bss|code)$")
+_MSVC_READ_ONLY = re.compile(r"^(?:CONST|[._]?rdata(?:\$\w*)?)(?: shared)?$", re.I)
 _MSVC_ITEM = re.compile(r"^([^\s;]+)\s+((?:D[BDWQT]|REAL[48])\b.*)$")
 # x64 names of a handler of `fn`: ?catch$0@?0??fn@@YAHH@Z@4HA, or fn$catch$0 for an extern "C" function.
 _MSVC_FUNCLET = re.compile(r"^\?([A-Za-z_]+)\$\d+@\?(?:\d|[A-P]+@)\?(.+)@4HA$|^([^$]+)\$([A-Za-z_]+)\$\d+$")
@@ -664,6 +667,7 @@ _GNU_COMPARED_DIRECTIVE = re.compile(
     r"^\.(?:[248]?byte|short|hword|half|word|long|quad|p2align|b?align|[us]leb128|string\w*|ascii|asciz|zero|skip|space|octa"
     r"|single|float|double|cfi_lsda|cfi_personality|personality\w*|handlerdata)\b"
 )
+_GNU_READ_ONLY = re.compile(r"\.rodata\b|\.rdata\b|\.data\.rel\.ro\b|\b__const\b")
 _GNU_LOCAL = re.compile(r"^(?:\.L|\$L|\$ehgcr_|GCC_except_table)")
 _MEM_OPERAND = re.compile(r"(?:(?<![^\s,:])(-?\d+))?\[([\w*+-]+)\]")
 # A jump whose target comes from a table, as the disassemblers print it. A return is not one.
@@ -721,6 +725,7 @@ class _Block:
     rows: list[str] = dataclasses.field(default_factory=list)
     labels: dict[str, int] = dataclasses.field(default_factory=dict)
     equates: dict[str, str] = dataclasses.field(default_factory=dict)
+    gaps: dict[int, str] = dataclasses.field(default_factory=dict, compare=False)      # zeros and padding before a row
 
 
 def _msvc_blocks(lines: list[str]) -> list[_Block]:
@@ -745,6 +750,8 @@ def _msvc_blocks(lines: list[str]) -> list[_Block]:
             # x86 puts handler code of another segment inside the function.
             if not in_proc:
                 cur, segment = None, m.group(1) if m.group(2) == "SEGMENT" else ""
+        elif not in_proc and _XENON_SECTION.match(code):
+            cur, segment = None, f"{code} shared"
         elif m := _MSVC_EQUATE.match(code):
             if not in_proc:
                 cur = None
@@ -764,7 +771,9 @@ def _msvc_blocks(lines: list[str]) -> list[_Block]:
         elif _MSVC_DATA.match(code) or _MSVC_COMPARED_DIRECTIVE.match(code):
             cur.rows.append(_outside_quotes(_norm_row, code))
         elif _MSVC_DIRECTIVE.match(code):
-            if not in_proc and not code.upper().startswith(("ORG", "ALIGN")):
+            if not in_proc and code.upper().startswith("ORG"):
+                cur.gaps[len(cur.rows)] = f"{cur.gaps.get(len(cur.rows), '')} {_norm_row(code)}".strip()
+            elif not in_proc and not code.upper().startswith("ALIGN"):
                 cur = None
         elif cur.is_code and ("=" not in code or re.match(r"^[a-z]+\s+", code, re.I)):
             cur.rows.append(_outside_quotes(_norm_row, code))
@@ -776,6 +785,8 @@ def _msvc_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
 
     x64 writes a catch block, an exception filter and a cleanup as functions of their own, and every target describes
     them in tables. Those are found by name and by following references, so that each name can be replaced by its place.
+    A constant with a name of its own keeps that name, and its contents follow. The first value of a variable is no part of
+    the code that uses it.
     """
     named: dict[str, list[_Block]] = {}
     for b in _msvc_blocks(lines):
@@ -796,6 +807,16 @@ def _msvc_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
     labels: dict[str, str] = {}
     short: dict[str, set[str]] = {}     # a handler calls the function's label $LN12@fn by the name $LN12@catch$0
     missing: list[str] = []
+    constants: set[str] = set()
+
+    def follow(name: str) -> None:
+        """Compare the contents of `name` too, if it is a constant. The Xbox 360 compilers reach one constant of a section
+        through the address of another, so there all of that section counts."""
+        home = next((b.segment for b in named[name] if not b.is_code and _MSVC_READ_ONLY.match(b.segment)), "")
+        for n in ([n for n, bs in named.items() if bs[0].segment == home] if home.endswith("shared") else [name] if home else []):
+            if n not in constants and n not in place:
+                constants.add(n)
+                queue.extend(named[n])
 
     def add(name: str) -> int:
         if name not in place:
@@ -831,13 +852,20 @@ def _msvc_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
             return next(iter(places))
         if private or _MSVC_FUNCLET.match(name) or (found and found[0].segment.lstrip(".") == "text$x" and symbol in name):
             missing.append(name)
+        if found:
+            follow(name)
         return _MSVC_ANON_NAMESPACE.sub("?A0x", token)
 
     out: list[str] = []
     for b in queue:     # grows while references are followed
         kind = _MSVC_FUNCLET.match(b.name)
-        out.append(f"-- {kind.group(1) or kind.group(4) if kind else 'code' if b.is_code else 'data'}")
-        rows = [_NAME_TOKEN.sub(lambda m: resolve(b, m.group(0)), r) for r in b.rows]
+        rows = b.rows
+        if b.name in constants:
+            out.append(f"-- constant {_MSVC_ANON_NAMESPACE.sub('?A0x', b.name)}")
+            rows = [r for i, row in enumerate([*rows, ""]) for r in (b.gaps.get(i), row) if r]
+        else:
+            out.append(f"-- {kind.group(1) or kind.group(4) if kind else 'code' if b.is_code else 'data'}")
+        rows = [_NAME_TOKEN.sub(lambda m: resolve(b, m.group(0)), r) for r in rows]
         out += [_outside_quotes(lambda text: _MEM_OPERAND.sub(_fold_mem, text), r) for r in rows]
     return out, f"`{missing[0]}`" if missing else ""
 
@@ -914,7 +942,8 @@ def extract_msvc_proc(asm_text: str, symbol: str) -> CompiledAsm:
 
 
 def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
-    """As `_msvc_compare`, for a GCC/Clang `-S` listing: the function, its `.cold` part and the unnamed data they refer to."""
+    """As `_msvc_compare`, for a GCC/Clang `-S` listing: the function, its `.cold` part, and the constants and unnamed data they refer to."""
+    constants: set[str] = set()     # with a name of their own
     parts: dict[str, tuple[list[str], dict[str, int]]] = {}     # by first label: rows, and the labels among them
     values: dict[str, str] = {}     # of names that stand for a number: .set .Lf$parent_frame_offset, 32
     section, cur, in_code, app = "", None, False, False
@@ -932,9 +961,11 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
         if m and not (app and in_code):
             name = m.group(1).strip('"')
             local = bool(_GNU_LOCAL.match(name)) or name.startswith(".")
-            constants = not in_code and re.search(r"\.str|\.cst|literal", section)      # one item each
-            if cur is None or constants or not local or name.startswith("GCC_except_table"):
+            pooled = not in_code and re.search(r"\.str|\.cst|literal", section)      # one item each
+            if cur is None or pooled or not local or name.startswith("GCC_except_table"):
                 cur, in_code = parts.setdefault(name, ([], {})), not local
+            if not local and _GNU_READ_ONLY.search(section):
+                constants.add(name)
             cur[1][name] = len(cur[0])
         elif re.match(r"^\.(?:section|text|data|bss|rodata|previous|popsection)\b", code):
             section = code
@@ -958,6 +989,10 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
         home = owner.get(name)
         if home is None and name.lstrip("$") in values:
             return values[name.lstrip("$")] + at + rest
+        if name in constants:       # it keeps its name, and its contents follow
+            if home not in queue:
+                queue.append(home)
+            return token
         if home is None or not (_GNU_LOCAL.match(name) or name.startswith(".") or _HANDLER.match(name) or home in queue):
             if _GNU_LOCAL.match(name) or name.startswith(symbol + ".cold"):
                 missing.append(name)
@@ -968,7 +1003,7 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
 
     out: list[str] = []
     for name in queue:      # grows while references are followed
-        out.append("-- part")
+        out.append(f"-- constant {name}" if name in constants else "-- part")
         out += [r if re.match(r"\.(?:ascii|asciz|string)", r) else _MSVC_ANON_NAMESPACE.sub("?A0x", _ROW_NAME.sub(resolve, r)) for r in parts[name][0]]
     return _neutral(out, symbol), f"`{missing[0]}`" if missing else ""
 
@@ -1777,12 +1812,12 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
     - code of the function that is listed apart from it: catch blocks, exception filters, `__finally` blocks, cleanups, a
       GCC `.cold` part;
     - its tables: switch jump and index tables, and the exception tables (try blocks, catch types, filters, unwind data);
-    - constants the compiler names itself: float constants, string literals (to the letter), and the like.
+    - constants: tables such as `static const int t[]`, float constants, string literals (to the letter), virtual function
+      tables, and what those refer to.
 
     Not compared:
-    - the contents of data with a name of its own, such as a `static const` table, in the listing of a compiler (Visual C++,
-      Borland C++). Only the reference to it is. Where the object file is read (all others) constants are compared,
-      but not always the first value of a variable;
+    - the first value of a variable. It is no part of the code that uses it. (Where it has no name in the compiler's output
+      it is compared all the same.) Borland C++ does not say which data is constant, so there no data with a name is compared;
     - other functions, also those it calls or whose address it takes, in the same source or not;
     - names of labels and of locals on the stack, and numbers the compiler puts in names. These may differ;
     - the sign of a constant stored in one byte: MSVC prints `-1` for one source and `255` for another.

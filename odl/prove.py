@@ -31,7 +31,15 @@ HIDDEN_DIFFERENCE = (
     "a stack offset, a jump target or table, padding, the case of a name, a catch block or exception filter, "
     "an exception table, a constant, a name the compiler makes up (as for a lambda), or the end of a long line"
 )
-DATA_NOT_COMPARED = "The contents of named data the function uses, such as a table, were not compared."
+
+
+def not_compared(toolchain: str) -> str:
+    """What a null result with this compiler does not say. Borland C++ does not mark constant data as such."""
+    if "borland" in toolchain or "bcc32" in toolchain:
+        return "The contents of named data the function uses, such as a table, were not compared."
+    return "The first value of a variable the function uses is not compared."
+
+
 _MADE_UP_NAME = re.compile(r"<lambda_[0-9a-f]+>|\?a0x[0-9a-f]{8}", re.I)
 
 
@@ -340,7 +348,7 @@ def build_probe_document(
         expect = {
             "asm_differs": False,
             "asm_same": True,
-            "summary": f"Null result: {what} compile to the same {len(a_insns)} instructions. {DATA_NOT_COMPARED}",
+            "summary": f"Null result: {what} compile to the same {len(a_insns)} instructions. {not_compared(tc)}",
         }
         # Detected tags describe a difference, and there is none.
         ana: dict[str, Any] = {"symptoms": [], "patterns": []}
@@ -664,7 +672,7 @@ def format_prove_report(result: dict[str, Any]) -> str:
         f"Title:     {doc['title']}",
         f"Toolchain: {doc['probe']['toolchain']} ({meta['compiler_version']})  |  ISA: {doc['isa']}",
         (f"Result:    no effect. Both sides compile to the same {meta['a_count']} instructions. "
-         f"{DATA_NOT_COMPARED}"
+         f"{not_compared(doc['probe']['toolchain'])}"
          if no_effect else
          f"Diff:      Side A = {meta['a_count']} insns, Side B = {meta['b_count']} insns ({meta['diff_rows']} differing rows)"),
         f"Expect:    {json.dumps(doc['probe']['expect'], ensure_ascii=False)}",

@@ -401,6 +401,103 @@ _TEXT\tENDS
                 self.assertIn(old, text)
                 self.assertFalse(self._same(x, text, text.replace(old, new)))
 
+    def test_msvc_constants_with_a_name(self):
+        x = probe.extract_msvc_proc
+        pc = """_DATA\tSEGMENT
+m\tDD\t07H
+\tDD\t08H
+_DATA\tENDS
+CONST\tSEGMENT
+t\tDW\t01H
+\tORG $+6
+\tDQ\tFLAT:??_C@_01@x?$AA@
+\tDQ\tFLAT:?w@?A0xbd41066c@@3QBHB+4
+\tORG $+16
+?w@?A0xbd41066c@@3QBHB DD 011H\t\t; w
+\tDD\t012H
+unused\tDD\t013H
+CONST\tENDS
+CONST\tSEGMENT
+??_C@_01@x?$AA@ DB 'x', 00H\t\t\t; `string'
+CONST\tENDS
+rdata$r\tSEGMENT
+??_R4V@@6B@ DD\t041H
+rdata$r\tENDS
+CONST\tSEGMENT
+??_7V@@6B@ DQ\tFLAT:??_R4V@@6B@
+\tDQ\tFLAT:?a@V@@UEAAHXZ
+CONST\tENDS
+_TEXT\tSEGMENT
+f\tPROC
+\tlea\trdx, OFFSET FLAT:??_7V@@6B@
+\tmovsx\teax, WORD PTR t[rcx]
+\tadd\teax, DWORD PTR m[rcx]
+\tret\t0
+f\tENDP
+_TEXT\tENDS
+"""
+        self.assertEqual(x(pc, "f").uncompared, "")
+        counts = [("DW\t01H", "DW\t02H"), ("$+6", "$+2"), ("$+16", "$+24"), ("3QBHB+4", "3QBHB+8"), ("DD\t012H", "DD\t0aH"), ("'x', 00H", "'y', 00H"),
+                  ("041H", "042H"), ("?a@V", "?b@V")]
+        for old, new in counts:
+            with self.subTest(old, counts=True):
+                self.assertIn(old, pc)
+                self.assertFalse(self._same(x, pc, pc.replace(old, new)))
+        for what, old, new in (("a variable", "07H", "09H"), ("not used", "013H", "014H"), ("a comment", "; w", "; v"), ("made up by the compiler", "bd41066c", "e6deff1e")):
+            with self.subTest(what, counts=False):
+                self.assertIn(old, pc)
+                self.assertTrue(self._same(x, pc, pc.replace(old, new)))
+        self.assertFalse(self._same(x, pc, pc.replace("t\tDW", "u\tDW").replace(" t[", " u[")))       # another name, as before
+
+        # Xbox 360: one constant is reached through the address of another, and a section has only its name.
+        x360 = """\t.data
+m\tDD\t07H
+\t.rdata
+t\tDD\t01H
+u\tDD\t02H
+;\tCOMDAT v
+.rdata\tSEGMENT
+v\tDD\t03H
+\t.code
+f PROC NEAR
+\tlis          r11,t
+\taddi         r10,r11,t
+\tlwz          r3,4(r10)
+\tlis          r11,m
+\tblr
+f\tENDP
+END
+"""
+        for value, same in (("01H", False), ("02H", False), ("03H", True), ("07H", True)):
+            with self.subTest(value):
+                self.assertEqual(self._same(x, x360, x360.replace(value, "09H")), same)
+
+    def test_gnu_constants_with_a_name(self):
+        listing = """\t.text
+f:
+\tmovl\tt(,%rdi,4), %eax
+\taddl\tm(,%rdi,4), %eax
+\tret
+\t.size\tf, .-f
+\t.data
+m:
+\t.long\t7
+\t.size\tm, 4
+\t.section\t.rodata
+u:
+\t.long\t5
+\t.size\tu, 4
+t:
+\t.long\t1
+\t.zero\t12
+\t.size\tt, 16
+"""
+        for value, same in (("long\t1", False), ("zero\t12", False), ("long\t5", True), ("long\t7", True)):
+            for section in (".section\t.rodata", ".section\t.data.rel.ro.local,\"aw\"", '.section\t.rdata,"dr"', ".section\t__TEXT,__const"):
+                with self.subTest(value, section=section):
+                    text = listing.replace(".section\t.rodata", section)
+                    self.assertEqual(self._same(probe.extract_gnu_proc, text, text.replace(value, value + "0")), same)
+
     def test_text_in_quotes_is_compared_to_the_letter(self):
         def msvc(text):
             return f"CONST\tSEGMENT\n$SG7\tDB\t'{text}', 00H\nCONST\tENDS\nf PROC\n\tlea\trcx, OFFSET FLAT:$SG7\n\tcall\ttake\nf ENDP\n"

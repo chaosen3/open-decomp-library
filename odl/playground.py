@@ -618,7 +618,7 @@ def validate_playground_request(data: dict[str, Any]) -> dict[str, Any]:
     isa_id = isa_req if (isa_req and isa_req in isam.list_packs()) else isa_for_toolchain(toolchain)
 
     canon = json.dumps(probe_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    cache_key = hashlib.sha256(b"2:" + canon).hexdigest()[:32]      # raise the number when results come to say more
+    cache_key = hashlib.sha256(b"3:" + canon).hexdigest()[:32]      # raise the number when results come to say something else
     return {
         "toolchain": toolchain,
         "isa_pack": isa_id,

@@ -243,7 +243,8 @@ class NoEffectTests(unittest.TestCase):
         self.assertEqual((expect["asm_differs"], expect["asm_same"]), (False, True))
         self.assertIn("same 2 instructions", expect["summary"])
         for text in (expect["summary"], out):
-            self.assertIn("The contents of named data the function uses, such as a table, were not compared.", text)
+            self.assertIn("The first value of a variable the function uses is not compared.", text)
+        self.assertIn("named data", prove.not_compared("x86/borland-5.02"))
         self.assertEqual((doc["symptoms"], doc["patterns"], doc["tags"]), ([], [], ["null-result"]))
         run = probe.verify_probe(doc, self.registry)
         self.assertTrue(run.ok, run.error)
