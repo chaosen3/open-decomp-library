@@ -861,7 +861,7 @@ def _msvc_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
         kind = _MSVC_FUNCLET.match(b.name)
         rows = b.rows
         if b.name in constants:
-            out.append(f"-- constant {_MSVC_ANON_NAMESPACE.sub('?A0x', b.name)}")
+            out.append("-- constant " + ("" if _MSVC_PRIVATE.match(b.name) else _MSVC_ANON_NAMESPACE.sub("?A0x", b.name)))
             rows = [r for i, row in enumerate([*rows, ""]) for r in (b.gaps.get(i), row) if r]
         else:
             out.append(f"-- {kind.group(1) or kind.group(4) if kind else 'code' if b.is_code else 'data'}")

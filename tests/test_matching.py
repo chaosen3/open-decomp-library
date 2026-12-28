@@ -455,6 +455,7 @@ m\tDD\t07H
 \t.rdata
 t\tDD\t01H
 u\tDD\t02H
+$SG10\tDB\t'x', 00H
 ;\tCOMDAT v
 .rdata\tSEGMENT
 v\tDD\t03H
@@ -468,9 +469,10 @@ f PROC NEAR
 f\tENDP
 END
 """
-        for value, same in (("01H", False), ("02H", False), ("03H", True), ("07H", True)):
+        for value, same in (("01H", False), ("02H", False), ("03H", True), ("07H", True), ("$SG1", True)):
             with self.subTest(value):
-                self.assertEqual(self._same(x, x360, x360.replace(value, "09H")), same)
+                self.assertIn(value, x360)
+                self.assertEqual(self._same(x, x360, x360.replace(value, "$SG2" if "$" in value else "09H")), same)
 
     def test_gnu_constants_with_a_name(self):
         listing = """\t.text
