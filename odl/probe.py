@@ -1436,6 +1436,12 @@ def _inline_labels(obj_path: pathlib.Path) -> set[str]:
     return out
 
 
+def _named_in(rows: list[str]) -> set[str]:
+    """Every word in the rows of a disassembly that can be a name, also without an offset (`t-0x4`) or a part (`t@ha`)."""
+    words = {w for r in rows for w in re.findall(r"[^\s,\[\]()]+", r)}
+    return words | {re.sub(r"(?:[-+]0x[0-9a-f]+)?(?:@(?:ha|h|l|sda21))?(?:[-+]0x[0-9a-f]+)?$", "", w) for w in words}
+
+
 def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     """Complete a disassembly, which shows code only, with the data of the object file it was made from.
 
@@ -1455,8 +1461,10 @@ def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     except (OSError, struct.error, LookupError, ValueError, ZeroDivisionError):
         asm.uncompared = "the data of the object file"
         return asm
-    if has_handlers or asm.uncompared in ("a jump table", "a constant"):
-        asm.compare = [*(asm.compare or []), "-- data", *_neutral(rows, asm.symbol)]
+    rows = _neutral(rows, asm.symbol)
+    named = {r.rsplit(" = ", 1)[0] for r in rows if " = " in r}
+    if has_handlers or asm.uncompared in ("a jump table", "a constant") or not named.isdisjoint(_named_in(asm.compare or [])):
+        asm.compare = [*(asm.compare or []), "-- data", *rows]
         asm.uncompared = ""
     return asm
 
@@ -1765,7 +1773,8 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
     - constants the compiler names itself: float constants, string literals (to the letter), and the like.
 
     Not compared:
-    - the contents of data with a name of its own, such as a `static const` table. Only the reference to it is;
+    - the contents of data with a name of its own, such as a `static const` table, in the listing of a compiler (Visual C++,
+      Borland C++). Only the reference to it is. Where the object file is read (all others) they are compared;
     - other functions, also those it calls or whose address it takes, in the same source or not;
     - names of labels and of locals on the stack, and numbers the compiler puts in names. These may differ;
     - the sign of a constant stored in one byte: MSVC prints `-1` for one source and `255` for another.

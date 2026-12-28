@@ -1,4 +1,5 @@
 """Clang for 64-bit Windows: its names, its flags, how its output is read, and what a source may not make it do."""
+import dataclasses
 import json
 import os
 import pathlib
@@ -423,6 +424,34 @@ class CompileTests(unittest.TestCase):
     def compile(self, source, flags, parser):
         with tempfile.TemporaryDirectory() as td:
             return probe._compile_side(self.compiler(parser), source, flags, "f", "side_a", pathlib.Path(td), "cpp" if "try {" in source and "__try" not in source else "c")
+
+    TABLES = [      # data with a name; %d is the last number in it
+        "int f(int n) { static const int t[4] = {1, 2, 3, %d}; return t[n & 3]; }",
+        "static const float t[4] = {1, 2, 3, %d};\nfloat f(int n) { return t[n & 3]; }",
+        "static int t[4] = {1, 2, 3, %d};\nint f(int n) { return t[n & 3]++; }",
+        "int t[4] = {1, 2, 3, %d};\nint f(int n) { return t[n & 3]; }",
+    ]
+
+    def test_a_table_with_a_name(self):
+        linux = {"extra_flags": ("--target=x86_64-linux-gnu",), "id": "x64/clang", "isa_pack": "x64-gcc"}
+        arm = {"extra_flags": ("--target=aarch64-linux-gnu",), "id": "aarch64/clang", "isa_pack": "aarch64-gcc", "arch": "arm64"}
+
+        def run(job):
+            source, other = job
+            tc = dataclasses.replace(self.compiler(), **other)
+            with tempfile.TemporaryDirectory() as td:
+                return [probe._compile_side(tc, s, "-O2", "f", "side_a", pathlib.Path(td), "c") for s in (source % 4, source % 5, source % 4 + "\n")]
+
+        jobs = [(source, other) for source in self.TABLES for other in ({}, linux, arm)]
+        with ThreadPoolExecutor(4) as pool:
+            for (source, other), (a, b, again) in zip(jobs, pool.map(run, jobs)):
+                with self.subTest(source, compiler=other.get("id", ID)):
+                    self.assertEqual(a.instructions, b.instructions)
+                    self.assertFalse(probe.same_code(a, b))
+                    self.assertTrue(probe.same_code(a, again))
+        # A table that the function does not use says nothing about it
+        a, b, again = run(("int t[4] = {1, 2, 3, %d};\nint f(int n) { return n; }", {}))
+        self.assertTrue(probe.same_code(a, b))
 
     def test_one_difference_is_seen_and_none_is_not(self):
         jobs = [(p, parser) for p in self.PAIRS for parser in ("objdump", "gnu")]
