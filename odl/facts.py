@@ -10,6 +10,7 @@ Preserves the security architecture of boardapp/pdb.py:
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import re
@@ -553,8 +554,8 @@ def _find_type_row_in_conn(
         return None, []
     row = conn.execute(
         "SELECT * FROM facts_types WHERE name = ? COLLATE NOCASE "
-        "ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC LIMIT 1",
-        (cleaned,),
+        "ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), name != ?, COALESCE(size, 0) DESC LIMIT 1",
+        (cleaned, cleaned),      # `node` and `Node` may be two types
     ).fetchone()
     if row is not None:
         return row, []
@@ -1731,6 +1732,9 @@ def _norm_type_str(t: str) -> str:
 
 _BASE_OFF_RE = re.compile(r"^(?:virtual\s+)?(.+?)(?:\s*\(\+?(-?(?:0x)?[0-9a-fA-F]+)\))?$")
 _ARR_DIM_RE = re.compile(r"^(.+?)\[(\d+)(B)?\]$")
+_ARR_DIMS_RE = re.compile(r"^(.+?)((?:\[\d+\])+)$")
+# Where the name stands in `int(*)(float)`, `void(*[3])(char*)`, `int(*)[3]`, `float(*(*)(int))(float)` and `int(Box::*)(int)`.
+_DECLARATOR_RE = re.compile(r"\((?:[^()]+::)?[*&]+(?: const)?(?=[)\[])")
 
 _PRIMITIVE_TYPE_SIZES: dict[str, int] = {
     "bool": 1, "char": 1, "signed char": 1, "unsigned char": 1, "int8_t": 1, "uint8_t": 1, "byte": 1,
@@ -1773,7 +1777,12 @@ def _estimate_type_size(type_str: str, ptr_size: int, conn: sqlite3.Connection |
     if ":" in t_clean and " @" in t_clean:
         return 0
     # Pointer or reference
-    if t_clean.endswith(("*", "&", "* const", "& const")) or "(*)" in t_clean:
+    if "::*" in t_clean:        # to a member: its size depends on the class, and the reader gives it with the field
+        return 0
+    if m := _DECLARATOR_RE.search(t_clean):
+        dims = re.match(r"(?:\[\d+\])*", t_clean[m.end():])
+        return ptr_size * math.prod(int(n) for n in re.findall(r"\d+", dims[0]))
+    if t_clean.endswith(("*", "&", "* const", "& const")):
         return ptr_size
     # Array `elem[N]` or `elem[NB]`
     ma = _ARR_DIM_RE.match(t_clean)
@@ -1787,16 +1796,16 @@ def _estimate_type_size(type_str: str, ptr_size: int, conn: sqlite3.Connection |
     low = t_clean.lower()
     if low in _PRIMITIVE_TYPE_SIZES:
         return _PRIMITIVE_TYPE_SIZES[low]
-    if size_memo is not None and low in size_memo:
-        return size_memo[low]
+    if size_memo is not None and t_clean in size_memo:
+        return size_memo[t_clean]
     if conn is not None:
         r = conn.execute(
-            "SELECT size FROM facts_types WHERE name = ? COLLATE NOCASE AND size IS NOT NULL AND size > 0 ORDER BY size DESC LIMIT 1",
-            (t_clean,),
+            "SELECT size FROM facts_types WHERE name = ? COLLATE NOCASE AND size IS NOT NULL AND size > 0 ORDER BY name != ?, size DESC LIMIT 1",
+            (t_clean, t_clean),
         ).fetchone()
         if r and isinstance(r[0], int):
             if size_memo is not None:
-                size_memo[low] = r[0]
+                size_memo[t_clean] = r[0]
             return r[0]
     return 0
 
@@ -2261,16 +2270,18 @@ def _format_cpp_member(type_str: str, field_name: str) -> str:
     m_bf = _BITFIELD_RE.match(t)
     if m_bf:
         return f"{m_bf.group(1).strip()} {field_name} : {m_bf.group(2)};"
-    # Array `float[3]` or `NiBound[24B]`
+    # Function pointer `void(*)(int)`, pointer to an array `int(*)[3]`
+    if m := _DECLARATOR_RE.search(t):
+        return f"{t[:m.end()]}{' ' if m[0].endswith('const') else ''}{field_name}{t[m.end():]};"
+    if m := _ARR_DIMS_RE.match(t):      # `float[3]`, `int[2][3]`
+        return f"{m[1]} {field_name}{m[2]};"
+    # Array of unknown elements `NiBound[24B]`
     ma = _ARR_DIM_RE.match(t)
     if ma:
         elem_t, cnt_s, is_bytes = ma.group(1).strip(), ma.group(2), ma.group(3)
         if is_bytes:
             return f"uint8_t {field_name}[{cnt_s}];  /* {elem_t} */"
         return f"{elem_t} {field_name}[{cnt_s}];"
-    # Function pointer `void(*)`
-    if "(*)" in t:
-        return t.replace("(*)", f"(*{field_name})", 1) + ";"
     return f"{t} {field_name};"
 
 
@@ -2562,7 +2573,10 @@ def generate_cpp_header(
         elif flatten and use_fields and use_fields[0]["offset_int"] > 0:
             first_off = use_fields[0]["offset_int"]
             if first_off == psz and (flat.get("method_count") or len(flat["inheritance_chain"]) > 1):
-                lines.append(f"    void* __vfptr;  // +0x0 (vtable pointer, {psz}B)")
+                if any(str(b).startswith("virtual ") for b in flat.get("bases") or []):
+                    lines.append(f"    void* __vbptr;  // +0x0 (pointer to the offsets of the virtual bases, {psz}B)")
+                else:
+                    lines.append(f"    void* __vfptr;  // +0x0 (vtable pointer, {psz}B)")
                 cur_off = psz
             else:
                 lines.append(f"    uint8_t pad_0x0[0x{first_off:X}];  // +0x0..+0x{first_off:X}")

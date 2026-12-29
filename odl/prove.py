@@ -37,6 +37,8 @@ def not_compared(toolchain: str) -> str:
     """What a null result with this compiler does not say. Borland C++ does not mark constant data as such."""
     if "borland" in toolchain or "bcc32" in toolchain:
         return "The contents of named data the function uses, such as a table, were not compared."
+    if "mwcc" in toolchain and "wii" not in toolchain:       # it puts constants among the variables
+        return "Of data in the file, all that has a value was compared, variables included."
     return "The first value of a variable the function uses is not compared."
 
 
@@ -218,7 +220,8 @@ def check_no_effect(compile_res: dict[str, Any], *, mode: str = "") -> None:
     b_full = int(compile_res.get("b_count") or len(b_insns))
     same = compile_res.get("asm_same")
     if not same:
-        a_rows, b_rows = (
+        moved = a_insns != b_insns and compile_res.get("asm_differs") is False
+        a_rows, b_rows = ([], []) if moved else (
             probem._neutral_labels([_MADE_UP_NAME.sub("<name>", i) for i in side]) for side in (a_insns, b_insns)
         )
         rows = pgm.align_asm_diff(a_rows, b_rows)["diff_rows"]
@@ -234,7 +237,7 @@ def check_no_effect(compile_res: dict[str, Any], *, mode: str = "") -> None:
             )
         raise ValueError(
             f"--no-effect refused: Side A ({a_full} insns) and Side B ({b_full} insns) are not shown to be the same code. "
-            f"The instructions shown read the same, but one of these differs or could not be compared: {HIDDEN_DIFFERENCE}"
+            f"The instructions shown read the same{', apart from addresses in the file' if moved else ''}, but one of these differs or could not be compared: {HIDDEN_DIFFERENCE}"
         )
     advice = "shorten the probe" if mode == "local" else "shorten the probe or compile locally"
     # The job store keeps fewer rows than the worker's own cap, so the counts are compared as well as the flags.
@@ -307,8 +310,14 @@ def build_probe_document(
     elif a_insns != b_insns and compile_res.get("asm_same"):
         raise ValueError(
             "Side A and Side B compile to the same code; the listings differ only in how they are printed (label numbers, "
-            "names of locals, or the sign of a one-byte constant) — adjust sources or flags so they diverge, or pass "
+            "names of locals, addresses in the file, or the sign of a constant of one or two bytes) — adjust sources or flags so they diverge, or pass "
             "--no-effect to record that the change has no effect"
+        )
+    elif a_insns != b_insns and compile_res.get("asm_differs") is False:
+        raise ValueError(
+            "the instructions of Side A and Side B differ only in addresses, which change when something else in the file does. "
+            f"Whether the code is the same could not be told: one of these differs or could not be compared: {HIDDEN_DIFFERENCE} "
+            "— adjust sources or flags so the instructions diverge"
         )
     elif a_insns == b_insns:
         if a_trunc or b_trunc:

@@ -52,6 +52,7 @@ _PADDING = re.compile(r"^(?:npad|align|\.p2align|\.balign|\.align)\b", re.I)
 _SETUP_ERROR = re.compile(
     r"\bC1083\b|No such file or directory|file not found|disassemble failed|requires objdump"
     r"|\bD[28]\d{3}\b|\bC1007\b"               # flags that this compiler refuses
+    r"|could be any of \d+ functions here"     # the name of the function, not the compiler
     r"|" + re.escape(probem.NO_REASON), re.I)
 
 # The source uses something this compiler does not have at all: `long long`, a `__declspec` word, `__m128`. The rule itself

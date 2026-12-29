@@ -27,6 +27,16 @@ Server and client fixes from an audit of the whole project. Update both.
 - `odl diff` reads UTF-16 and files with a byte order mark, IDA's `.text:` rows and numbers like `28h`. Input without instructions ends with exit code 1.
 - `--flags "-O2"` works, as `--flags=-O2` did. A missing source file is an error, and is no longer compiled as code. Wrong names of files, packs and profiles give a message.
 
+### Comparing compiled code
+- **The function you named is the one compared.** Where the file had another function with a similar name (`half` for `f`, `Box::get` for `get`, an overload), that one could be taken. An exact name now comes first, and several equal fits are an error that lists them. `Box::get` works as a symbol.
+- **Where a function stands in the file no longer counts.** Branch targets in a disassembly are counted from its start, so code added in front of it is no difference.
+- Calls to another static function are a difference on Clang and GCC too; a static function that was only renamed is not.
+- A changed constant table is seen on CodeWarrior for the GameCube. It puts constants among the variables, so a changed first value of a variable is no longer called the same code there.
+- 16-bit constants: `-1` and `65535` are the same for `mov` and `test`. Lambdas and the parameters of Xbox 360 `/Od` code are read correctly.
+
+### PDB files
+- Arrays, function pointers and member pointers are written as in C++ (`int[2][3]`, `int(*)(int, float)`), and `odl header` declares them. `node` and `Node` are two types, and types with a one-letter name are kept.
+
 ### Rules
 - Two bundled rules about switches name the right compares: `test`/`dec` for 3 dense cases on Visual C++ 2012, `cmplwi` on the Xbox 360.
 
