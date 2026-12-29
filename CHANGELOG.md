@@ -2,9 +2,9 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
-## [Unreleased]
+## [0.5.36] — 2026-12-29
 
-Server and client fixes from an audit of the whole project. Update both.
+Server and client fixes from an audit of the whole project. Update both. Rules and stored results stay as they are; 188 rules get the null-result mark.
 
 ### Rights
 - **Only an admin can uphold a challenge.** Any member could challenge a rule and then uphold the challenge, which retired the rule.
