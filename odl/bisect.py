@@ -553,6 +553,7 @@ def run_bisect(
             "mnemonic_pct": best.get("mnemonic_pct", 0.0),
             "diff_rows": best["diff_rows"],
             "verdict": best["verdict"],
+            "uncompared": best.get("uncompared") or [],
             "error": best.get("error", ""),
         },
         "pruned_flags": pruned_removed,
@@ -592,6 +593,7 @@ def format_bisect_report(res: dict[str, Any], *, show_diff: bool = False) -> str
         f"Baseline:   {base['score']:5.1f}% ({base['diff_rows']} diff rows)  {base['flags']}",
         f"Best Flags: {b['score']:5.1f}% ({b['diff_rows']} diff rows, {b['verdict']})  {b['flags']}",
         f"Evaluated:  {res['total_compiles']} clean-room compiles across {len(res['trace'])} step(s)",
+        *([f"Not compared: {', '.join(b['uncompared'])}"] if b.get("uncompared") else []),
         "",
         "Bisection Trace:",
     ]
@@ -606,6 +608,6 @@ def format_bisect_report(res: dict[str, Any], *, show_diff: bool = False) -> str
     if show_diff and res.get("aligned_diff"):
         lines.append("\nAligned Local Diff (Target vs Best Flags):")
         for row in (res["aligned_diff"].get("rows") or [])[:40]:
-            mark = " " if row["kind"] == "same" else ("~" if row["kind"] == "diff" else ("-" if row["kind"] == "del" else "+"))
+            mark = {"same": " ", "changed": "~", "only_a": "-"}.get(row["kind"], "+")
             lines.append(f"  {mark} {(row.get('a') or ''):<36} | {row.get('b') or ''}")
     return "\n".join(lines)

@@ -157,23 +157,69 @@ def list_suites() -> list[dict[str, Any]]:
     ]
 
 
+# Rows of an MSVC listing that begin with a name: `_TEXT SEGMENT`, `f PROC`, `x$ = 32`, `__real@40200000 DD 040200000r`.
+_LISTING_ONLY = re.compile(
+    r"^\S+\s+(?:SEGMENT|ENDS|PROC|ENDP|D[BDWQT]\s|REAL[48]\s|=\s|EQU\s)|^(?:PUBLIC|EXTRN|COMM|END|ASSUME|ALIGN|TITLE|include(?:lib)?)\b", re.I)
+_DUMP_ONLY = re.compile(r"^(?:\S+:\s+file format|Disassembly of|Dump of|File Type|Summary$|Microsoft \(R\)|Copyright|LINK :|[0-9A-F]+ \.\w)|:\s+IMAGE_REL_|<.*>:$", re.I)
+
+
 def parse_target_asm(text: str, isa_id: str = "base") -> list[str]:
     """Normalize local target assembly lines strictly on the user's machine."""
     try:
         pack = isam.load_pack(isa_id)
     except FileNotFoundError:
         pack = isam.load_pack("base")
+    x86 = pack.arch in ("x64", "x86")
     out: list[str] = []
     for raw in (text or "").splitlines():
         s = raw.strip()
-        if not s or s.endswith(":") or s.startswith((".", ";", "#", "//", "@", "---", "+++")):
+        if not s or s.endswith(":") or s.startswith((";", "#", "//", "@", "---", "+++")) or re.match(r"^\.(?!\w+:[0-9a-fA-F]{8})", s):
             continue
+        code = s.split(";", 1)[0].strip()
+        if x86 and (_LISTING_ONLY.match(code) or probem._MSVC_DIRECTIVE.match(code) or probem._MSVC_DATA.match(code)
+                    or _DUMP_ONLY.match(code)):
+            continue        # what a compiler's listing or a dump holds beside the instructions
         cleaned = diffm._clean_instr(s)
         if not cleaned:
             continue
         c = diffm.canon(cleaned, pack) or cleaned
         out.append(c)
     return out
+
+
+_LISTED_SLOT = re.compile(r"([\w$?@.]+)\[(\w+)([+-]\d+)?\]")
+_NUMBER = re.compile(r"(?<![\w$?@.])0x([0-9a-f]+)\b")
+_JUMP = re.compile(r"^(j[a-z]+|loop\w*)(?: (?:short )?([^\s\[]+)(?: <.*>)?)?$")
+
+
+def _score_form(rows: list[str]) -> list[str]:
+    """Rows without what the compiler's listing and a disassembler write differently for the same instruction."""
+    out = []
+    for r in rows:
+        r = _NUMBER.sub(lambda m: str(int(m[1], 16)), r)
+        r = re.sub(r"^lea (\S+) (?:\w+ ptr )?", r"lea \1 ", r)
+        r = re.sub(r"^ret 0$", "ret", r)
+        out.append(re.sub(r"^((?:sar|shr|shl|sal|rol|ror) [^,]+)$", r"\1, 1", r))
+    return out
+
+
+def _as_disassembled(rows: list[str], pack: isam.IsaPack) -> list[str]:
+    """Rows without the names a disassembly does not have: of places in the function, on the stack and in the data."""
+    out = []
+    for r in rows:
+        m = _JUMP.match(r)
+        if m and not (m[2] and pack.asm.registers.fullmatch(m[2])):
+            r = f"{m[1]} T"
+        r = _LISTED_SLOT.sub(r"[\2+SLOT]", r)
+        r = re.sub(r"\[([er][sb]p)[+-](?:\d+)\]", r"[\1+SLOT]", r)
+        r = re.sub(r"\[[er][sb]p\]", lambda m: m[0][:-1] + "+SLOT]", r)
+        out.append(re.sub(r"\bptr (?:(?:flat:)?[$?@_a-z][\w$?@.]*(?:[+-]\d+)?|\[rip\]|(?:[c-gs]s:)?\[?\d+\]?)(?=$|,)", "ptr DATA", r))
+    return out
+
+
+def _is_disassembly(rows: list[str]) -> bool:
+    """Whether the jumps go to numbers, as a disassembler prints them, or the data has no names."""
+    return any(re.match(r"^j[a-z]+ [+-]?(?:0x)?[0-9a-f]+(?: <.*>)?$", r) or "[rip" in r for r in rows)
 
 
 def _mnem_seq(insns: list[str]) -> list[str]:
@@ -195,6 +241,13 @@ def score_asm_similarity(target_insns: list[str], cand_insns: list[str], isa_id:
     t_norm = [diffm.canon(diffm._clean_instr(x) or x.strip().lower(), pack) or x.strip().lower() for x in target_insns if x.strip()]
     c_norm = [diffm.canon(diffm._clean_instr(x) or x.strip().lower(), pack) or x.strip().lower() for x in cand_insns if x.strip()]
 
+    uncompared = ["names of called functions"] if any(re.match(r"^(?:call|bl|jal)$", r) for r in t_norm) else []
+    if pack.arch in ("x64", "x86"):
+        t_norm, c_norm = _score_form(t_norm), _score_form(c_norm)
+        if t_norm != c_norm and _is_disassembly(t_norm) != _is_disassembly(c_norm):
+            t_norm, c_norm = _as_disassembled(t_norm, pack), _as_disassembled(c_norm, pack)
+            uncompared += ["jump targets", "places on the stack", "names of data"]
+
     if not t_norm or not c_norm:
         return {
             "score": 0.0,
@@ -203,6 +256,7 @@ def score_asm_similarity(target_insns: list[str], cand_insns: list[str], isa_id:
             "length_pct": 0.0,
             "diff_rows": max(len(t_norm), len(c_norm)),
             "verdict": "DIVERGENT",
+            "uncompared": uncompared,
         }
 
     exact_ratio = difflib.SequenceMatcher(None, t_norm, c_norm, autojunk=False).ratio()
@@ -220,7 +274,7 @@ def score_asm_similarity(target_insns: list[str], cand_insns: list[str], isa_id:
             score = 99.9
 
     if score >= 100.0:
-        verdict = "EXACT MATCH"
+        verdict = "MATCH" if len(uncompared) > 1 else "EXACT MATCH"
     elif score >= 85.0:
         verdict = "NEAR MATCH"
     elif score >= 65.0:
@@ -235,6 +289,7 @@ def score_asm_similarity(target_insns: list[str], cand_insns: list[str], isa_id:
         "length_pct": round(100.0 * len_ratio, 1),
         "diff_rows": diff_rows,
         "verdict": verdict,
+        "uncompared": uncompared,
     }
 
 
@@ -480,6 +535,8 @@ def format_fingerprint_report(res: dict[str, Any], *, top: int = 10, show_diff: 
             f"{c['verdict']:<12}  {c['label']} [{c['toolchain']}{ver}]  {c['flags']}"
         )
     best = res.get("best")
+    if best and best.get("uncompared"):
+        lines.append(f"\n  Not compared: {', '.join(best['uncompared'])}.")
     if show_diff and best and best.get("a_instructions"):
         diff = pgm.align_asm_diff(res["target_instructions"], best["a_instructions"])
         lines.append(f"\nBest candidate diff vs local target ({best['label']} · {best['score']:.1f}%):")

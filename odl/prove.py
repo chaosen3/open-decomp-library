@@ -51,7 +51,7 @@ def _read_source_arg(raw: str) -> str:
     if "\n" not in s and len(s) < 260:
         p = pathlib.Path(s)
         if p.is_file():
-            return p.read_text(encoding="utf-8")
+            return p.read_text(encoding="utf-8-sig")
     return raw
 
 

@@ -24,8 +24,12 @@ MAX_PATTERNS_SENT = 4
 MAX_TERMS_SENT = 30
 
 # Generic line-parsing regexes (work across x86, x64, PPC, MIPS, ARM)
-_ADDR = re.compile(r"^\s*(?:(?:0x)?[0-9a-f]{1,16}h?:|(?:0x)?[0-9a-f]{4,16}h?)\s+", re.I)
-_BYTES = re.compile(r"^(?:[0-9a-f]{2}\s+){1,15}(?=[a-z])", re.I)
+# `fadd`, `adde`, `addc`, `dcbf` and `abcd` are instructions, not addresses: without a colon an address has a digit or 8 characters.
+_ADDR = re.compile(
+    r"^\s*(?:(?:0x)?[0-9a-f]{1,16}h?:|[.\w$]+:(?:0x)?[0-9a-f]{8,16}h?|(?=\S*\d|\S{8})(?:0x)?[0-9a-f]{4,16}h?)\s+", re.I)
+# The bytes of the instruction: `48 8b 41 08`, or as words `7c0802a6`, `4770`, `f000 f801`. `bf` alone is a branch (SH-4), and so on.
+_BYTES = re.compile(r"^(?!b[acf]\s+[^\s]{3})(?:(?:[0-9a-f]{2}\s+){1,15}|(?=\S*\d)[0-9a-f]{8}\s+|(?=\S*\d)[0-9a-f]{4}\s+(?:[0-9a-f]{4}\s+)?)(?=[a-z])", re.I)
+_HEX_H = re.compile(r"(?<![\w$?@.])0*([0-9][0-9a-f]*|0[a-f][0-9a-f]*)h\b", re.I)      # MASM and IDA: 28h, 0FFFFFFFEh
 _MNEM = re.compile(r"^[a-z][a-z0-9._]{1,13}\b")
 _ORIG_TAG = re.compile(r"^\s*(?:orig(?:inal)?|expected|target|game|exe|left)\s*[:|]\s*", re.I)
 _NEW_TAG = re.compile(r"^\s*(?:comp(?:iled)?|yours?|ours?|mine|actual|base|obj|right)\s*[:|]\s*", re.I)
@@ -71,6 +75,7 @@ def _clean_instr(text: str | None) -> str | None:
         return None
     t = _ADDR.sub("", t)
     t = _BYTES.sub("", t).strip().lower()
+    t = _HEX_H.sub(lambda m: hex(int(m[1], 16)), t)
     t = re.sub(r"\s+", " ", t)
     m = _MNEM.match(t)
     if not m:
@@ -304,6 +309,15 @@ def _extract_objdiff_rows(data: Any, pack: isam.IsaPack, symbol: str = "") -> Pa
                 new.append(canon(rt, pack) or rt)
 
     return ParsedDiff(fmt_name, orig, new, "\n".join(other_lines), rows, reloc_mismatches, sym_name)
+
+
+def decode_text(raw: bytes) -> str:
+    """The text of a file as Windows tools write it: PowerShell's `>` made UTF-16, and many editors put a mark in front."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace")
+    if raw.count(b"\0", 0, 400) > 40:       # UTF-16 without a mark
+        return raw.decode("utf-16-be" if raw[:1] == b"\0" else "utf-16-le", "replace")
+    return raw.decode("utf-8-sig", "replace")
 
 
 def parse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> ParsedDiff:

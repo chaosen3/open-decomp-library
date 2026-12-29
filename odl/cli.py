@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import sys
 import time
@@ -51,6 +52,24 @@ from . import (
     toolchains as tcm,
     web_auth as authm,
 )
+
+
+def _read_text(path: str) -> str:
+    """A text file, or the standard input for "-", in whatever encoding the tools of the user write."""
+    raw = sys.stdin.buffer.read(diffm.MAX_INPUT) if path == "-" else pathlib.Path(path).read_bytes()[:diffm.MAX_INPUT]
+    return diffm.decode_text(raw)
+
+
+_SOURCE_NAME = re.compile(r"[^\s;{}()]+\.(?:c|cc|cpp|cxx|c\+\+|h|hpp|inl|i|ii)", re.I)
+
+
+def _source_text(arg: str) -> str:
+    """Source code, or the contents of the file `arg` names. The name of a missing file is not compiled as code."""
+    if "\n" not in arg and len(arg) < 1000 and pathlib.Path(arg).is_file():
+        return _read_text(arg)
+    if _SOURCE_NAME.fullmatch(arg.strip()):
+        raise FileNotFoundError(f"no such source file: {arg}")
+    return arg
 
 
 def _cmd_isa(args: argparse.Namespace) -> int:
@@ -111,14 +130,13 @@ def _cmd_toolchains(args: argparse.Namespace) -> int:
 
 def _cmd_diff(args: argparse.Namespace) -> int:
     pack = isam.load_pack(args.isa)
-    if args.file and args.file != "-":
-        with open(args.file, "rb") as fh:
-            raw = fh.read(diffm.MAX_INPUT)
-    else:
-        raw = sys.stdin.buffer.read(diffm.MAX_INPUT)
-    text = raw.decode("utf-8", "replace")
+    text = _read_text(args.file or "-")
     feats = diffm.analyse_diff(text, pack, symbol=args.symbol or "")
     wire = diffm.build_wire_query(feats, pack, toolchain=args.toolchain or "")
+    seen = diffm.parse_diff(text, pack, symbol=args.symbol or "")
+    understood = bool(not text.strip() or seen.orig or seen.new or seen.rows or feats["symptoms"] or feats["patterns"]
+                      or any((ins := diffm._clean_instr(row)) and (" " not in ins or re.search(r"[\d,\[(%]", ins) or pack.asm.registers.search(ins))
+                             for row in seen.other.splitlines()))
 
     if args.json and not args.query:
         out = {
@@ -135,7 +153,14 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             out["symptom_reasons"] = feats["symptom_reasons"]
             out["pattern_reasons"] = feats["pattern_reasons"]
         print(json.dumps(out, indent=2))
-        return 0
+        return 0 if understood else 1
+    if not understood:
+        print("no instructions recognised in this input. Give a diff of two listings (objdiff JSON, `-`/`+` lines or `left | right` rows), "
+              "and the processor with --isa.", file=sys.stderr)
+        return 1
+
+    if not text.strip():
+        print("the input is empty: nothing to compare.", file=sys.stderr)      # as a diff of two equal files is
 
     print(f"isa: {feats['isa']} ({feats['arch']})  format: {feats['format']}"
           + (f"  symbol: {feats['symbol']}" if feats["symbol"] else ""))
@@ -269,8 +294,8 @@ def _cmd_fingerprint(args: argparse.Namespace) -> int:
     if not args.source or not args.target:
         print("odl fingerprint requires <source_file> and --target <target_asm_file> (or --list-suites).", file=sys.stderr)
         return 2
-    src_text = pathlib.Path(args.source).read_text(encoding="utf-8", errors="replace")
-    tgt_text = sys.stdin.read() if args.target == "-" else pathlib.Path(args.target).read_text(encoding="utf-8", errors="replace")
+    src_text = _read_text(args.source)
+    tgt_text = _read_text(args.target)
     try:
         res = fpm.run_fingerprint(
             src_text,
@@ -298,9 +323,8 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     if not args.source or not args.target:
         print("odl bisect requires <source_file> and --target <target_asm_file>.", file=sys.stderr)
         return 2
-    src_p = pathlib.Path(args.source)
-    src_text = src_p.read_text(encoding="utf-8", errors="replace") if src_p.is_file() else args.source
-    tgt_text = sys.stdin.read() if args.target == "-" else pathlib.Path(args.target).read_text(encoding="utf-8", errors="replace")
+    src_text = _source_text(args.source)
+    tgt_text = _read_text(args.target)
     try:
         res = bisectm.run_bisect(
             src_text,
@@ -545,7 +569,7 @@ def _cmd_withdraw(args: argparse.Namespace) -> int:
 
 def _cmd_probe(args: argparse.Namespace) -> int:
     paths = probem.load_probe_files(args.path)
-    if not paths:
+    if not paths or not all(p.is_file() for p in paths):
         print(f"no probe JSON files found under {args.path}", file=sys.stderr)
         return 2
 
@@ -564,9 +588,16 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     if args.probe_action == "verify":
         reg = tcm.discover_toolchains(config_path=args.toolchains)
         results = []
-        failed = unmeasured = 0
+        failed = unmeasured = bad = 0
         for p in paths:
-            doc = json.loads(p.read_text(encoding="utf-8"))
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                probem.validate_probe_doc(doc)
+            except ValueError as e:
+                failed += 1
+                bad += 1
+                print(f"ERROR  {p.name}: {e}", file=sys.stderr)
+                continue
             run = probem.verify_probe(doc, reg)
             results.append(run)
             if run.not_measured:
@@ -593,10 +624,10 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                     for ln in run.b_instructions:
                         print("        " + ln)
         if args.json:
-            print(json.dumps({"passed": len(results) - failed - unmeasured, "failed": failed, "not_measured": unmeasured,
+            print(json.dumps({"passed": len(results) + bad - failed - unmeasured, "failed": failed, "not_measured": unmeasured,
                               "runs": [r.to_dict() for r in results]}, indent=2))
         else:
-            print(f"\nVerified {len(results)} probe(s): {len(results) - failed - unmeasured} passed, {failed} failed"
+            print(f"\nVerified {len(results) + bad} probe(s): {len(results) + bad - failed - unmeasured} passed, {failed} failed"
                   + (f", {unmeasured} not measured." if unmeasured else "."))
         return 1 if failed or unmeasured else 0
     return 2
@@ -607,6 +638,8 @@ def _cmd_prove(args: argparse.Namespace) -> int:
     api_key = (os.environ.get("ODL_API_KEY") or "").strip()
     sections = [s.strip() for s in (args.sections or "").split(",") if s.strip()]
     try:
+        for side in (args.source_a, args.source_b or ""):
+            _source_text(side)      # a name of a missing file is an error
         res = provem.prove_probe(
             toolchain=args.toolchain,
             source_a=args.source_a,
@@ -1099,7 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("--explain", action="store_true", help="Print local reasons for each symptom and pattern")
     p_diff.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     p_diff.add_argument("--query", action="store_true", help="Send ONLY vocabulary words to a library's find_fix")
-    p_diff.add_argument("--url", default="", help="Library base URL (or ODL_URL / LIBRARY_URL)")
+    p_diff.add_argument("--url", default="", help="Library base URL (or ODL_URL)")
 
     p_dm = sub.add_parser("decompme", help="Analyze a public decomp.me scratch zero-leak and fetch ranked ODL fixes")
     p_dm.add_argument("scratch", nargs="?", default="", help="decomp.me scratch slug or URL (e.g. AbCdE or https://decomp.me/scratch/AbCdE)")
@@ -1369,7 +1402,35 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--backup-keep", type=int, default=None, help="Max SQLite backup snapshots to keep (or ODL_BACKUP_KEEP)")
     p_srv.add_argument("--backup-dir", default="", help="Snapshot output dir (or ODL_BACKUP_DIR)")
 
-    args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")       # a console or a file in an old code page
+    args = ap.parse_args(_join_flags(sys.argv[1:] if argv is None else list(argv)))
+    given = getattr(args, "toolchains", None)
+    try:
+        if given and not pathlib.Path(given).is_file():
+            raise FileNotFoundError(f"no such toolchains file: {given}")
+        return _run(args)
+    except (FileNotFoundError, IsADirectoryError, json.JSONDecodeError) as e:
+        print(f"odl {args.cmd}: {e}", file=sys.stderr)
+        return 2
+
+
+_TAKES_FLAGS = ("--flags", "--flags-b", "--base-flags")
+
+
+def _join_flags(argv: list[str]) -> list[str]:
+    """`--flags -O2` as `--flags=-O2`: argparse takes a value that begins with a dash for an option."""
+    out: list[str] = []
+    for a in argv:
+        if out and out[-1] in _TAKES_FLAGS and a.startswith("-") and not a.startswith("--"):
+            out[-1] += "=" + a
+        else:
+            out.append(a)
+    return out
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.cmd == "isa":
         return _cmd_isa(args)
     if args.cmd == "profile":
