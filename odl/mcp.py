@@ -234,7 +234,7 @@ def handle_rpc_message(
         tname = params.get("name")
         targs = params.get("arguments")
         targs = {} if targs is None else targs
-        if tname not in read_tools or not isinstance(targs, dict):
+        if not isinstance(tname, str) or tname not in read_tools or not isinstance(targs, dict):
             return _rpc(id_, error={"code": -32602, "message": f"unknown or non-read tool {tname!r}"})
         full = str(targs.get("detail") or "").strip().lower() == "full"
         targs = targs if full else compactm.with_default_limit(tname, targs)

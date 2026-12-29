@@ -951,9 +951,34 @@ def _fts_upsert(conn: sqlite3.Connection, kind: str, ref_id: str, title: str, ex
 def int_arg(data: dict[str, Any], name: str, default: int) -> int:
     """A whole number from a request body; anything else is the caller's mistake (400)."""
     try:
-        return int(data.get(name) or default)
+        n = int(data.get(name) or default)
     except (TypeError, ValueError, OverflowError):
         raise StoreError(400, f"{name} must be a whole number.") from None
+    if abs(n) > 2**63 - 1:      # (more than SQLite holds)
+        raise StoreError(400, f"{name} is too large.")
+    return n
+
+
+def list_arg(data: dict[str, Any], name: str) -> list[Any]:
+    """A list from a request body. One word alone counts as a list of one, not as a list of its letters."""
+    v = data.get(name)
+    if v is None or v == "":
+        return []
+    if isinstance(v, str):
+        return [v]
+    if not isinstance(v, (list, tuple)):
+        raise StoreError(400, f"'{name}' must be a list.")
+    return list(v)
+
+
+def words_arg(data: dict[str, Any], name: str) -> list[str]:
+    """`list_arg` for a list of words: numbers count as words; objects, lists, null and true or false do not."""
+    out = []
+    for x in list_arg(data, name):
+        if isinstance(x, bool) or not isinstance(x, (str, int, float)):
+            raise StoreError(400, f"'{name}' must be a list of strings.")
+        out.append(str(x))
+    return out
 
 
 BROKEN_CHARACTER = "has a broken character (half of a surrogate pair); remove it and send it again."
@@ -994,11 +1019,21 @@ def _check_clean(field: str, value: Any, *, words_only: bool = False) -> str:
     return s
 
 
+def _isa_pack(isa_id: str) -> isam.IsaPack:
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", isa_id):      # `load_pack` also takes the path of a file, for the command line
+            raise ValueError(isa_id)
+        return isam.load_pack(isa_id)
+    except (OSError, ValueError):      # (its own text names the server's folders)
+        raise StoreError(400, f"there is no ISA pack {isa_id!r}") from None
+
+
 def list_sections(conn: sqlite3.Connection, kind: str = "") -> list[dict[str, Any]]:
     sql = (
         "SELECT s.*, COUNT(cs.claim_id) AS claim_count "
         "FROM sections s LEFT JOIN claim_sections cs ON cs.section_slug = s.slug "
         "AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = cs.claim_id) "      # (as the catalog counts)
+        "AND cs.claim_id NOT IN (SELECT id FROM claims WHERE status IN ('retired', 'superseded')) "
     )
     params: list[Any] = []
     if kind:
@@ -1017,7 +1052,7 @@ def create_section(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any])
         raise StoreError(400, f"section kind must be one of {SECTION_KINDS}")
     title = _check_clean("title", data.get("title") or slug)
     isa_pack = str(data.get("isa_pack") or "base").strip()
-    isam.load_pack(isa_pack)
+    _isa_pack(isa_pack)
     ts = utc_now()
     try:
         conn.execute(
@@ -1125,6 +1160,7 @@ def _recompute_claim_status(conn: sqlite3.Connection, claim_id: str) -> str:
             "SELECT COUNT(DISTINCT c.member_id) FROM confirmations c "
             "JOIN members m ON m.id = c.member_id "
             "WHERE c.claim_id = ? AND c.is_machine = 0 AND c.agrees = 1 "
+            "AND c.id = (SELECT MAX(l.id) FROM confirmations l WHERE l.claim_id = c.claim_id AND l.member_id = c.member_id AND l.is_machine = 0) "
             "AND c.member_id != ? AND m.trusted = 1 AND m.blocked = 0",
             (claim_id, row["author_id"]),
         ).fetchone()[0]
@@ -1188,7 +1224,9 @@ def _hydrate_claim(conn: sqlite3.Connection, row: sqlite3.Row, *, full: bool = F
         "SELECT c.*, m.login FROM confirmations c JOIN members m ON m.id = c.member_id WHERE c.claim_id = ? ORDER BY c.id",
         (cid,),
     ).fetchall()
-    human_confs = sum(1 for c in confs if not c["is_machine"] and c["agrees"])
+    # A member counts once, with their last word: the rows are kept, so the same person may have several.
+    last_word = {c["member_id"]: bool(c["agrees"]) for c in confs if not c["is_machine"]}
+    human_confs = sum(last_word.values())
     machine_checks = sum(1 for c in confs if c["is_machine"] and c["agrees"])
     mach_rows = [c for c in confs if c["is_machine"]]
     latest_mc = None
@@ -1329,22 +1367,21 @@ def post_claim(
         raise StoreError(400, "'fix' must be one line of at most 300 chars")
 
     isa_id = str(data.get("isa") or data.get("isa_pack") or profile.default_isa).strip()
-    pack = isam.load_pack(isa_id)
+    pack = _isa_pack(isa_id)
     valid_syms, valid_pats = set(pack.symptom_ids), set(pack.pattern_ids)
 
-    raw_syms = data.get("symptoms") or []
-    syms = [str(s).strip().lower() for s in raw_syms if str(s).strip()]
+    syms = [s.strip().lower() for s in words_arg(data, "symptoms") if s.strip()]
     for s in syms:
         if s not in valid_syms:
             raise StoreError(400, f"symptom {s!r} not in ISA pack {pack.id!r}")
-    raw_pats = data.get("patterns") or []
-    pats = [str(p).strip().lower() for p in raw_pats if str(p).strip()]
+    pats = [p.strip().lower() for p in words_arg(data, "patterns") if p.strip()]
     for p in pats:
         if p not in valid_pats:
             raise StoreError(400, f"pattern {p!r} not in ISA pack {pack.id!r}")
+    labels = words_arg(data, "labels")
 
     tags = []
-    for t in data.get("tags") or []:
+    for t in words_arg(data, "tags"):
         ts = str(t).strip().lower()
         if ts:
             if not TAG_RE.match(ts):
@@ -1363,15 +1400,15 @@ def post_claim(
     eff_syms = syms if syms or probe_obj or not infer_tags else list(isam.infer_symptom_scores(pack, title, tags, body, fix))
     eff_pats = pats if pats or probe_obj or not infer_tags else list(isam.infer_pattern_scores(pack, title, tags, body, fix))
 
-    sections = [str(s).strip().lower() for s in (data.get("sections") or []) if str(s).strip()]
+    sections = [s.strip().lower() for s in words_arg(data, "sections") if s.strip()]
     if not sections and isinstance(probe_obj, dict) and probe_obj.get("toolchain"):
         sections = [str(probe_obj["toolchain"]).strip().lower()]
 
     team = str(data.get("team") or actor.login).strip().lower()
-    if team == SEED_TEAM and (data.get("labels") or []) and not (from_sync or from_seed or actor.harness in SEED_HARNESSES):
+    if team == SEED_TEAM and labels and not (from_sync or from_seed or actor.harness in SEED_HARNESSES):
         # A seed label says "this is that packaged rule"; a mirror relies on it to recognise a rule it seeded itself.
         raise StoreError(400, f"labels of the team '{SEED_TEAM}' are written by seeding alone; post with another team name")
-    if team == UPSTREAM_TEAM and not from_sync and any(UPSTREAM_LABEL_RE.match(str(x).strip()) for x in (data.get("labels") or [])):
+    if team == UPSTREAM_TEAM and not from_sync and any(UPSTREAM_LABEL_RE.match(x.strip()) for x in labels):
         raise StoreError(400, f"labels of the form {UPSTREAM_TEAM}:up-l<number> are written by `odl sync` alone")
 
     ts = utc_now()
@@ -1406,8 +1443,8 @@ def post_claim(
     for t in tags:
         conn.execute("INSERT OR IGNORE INTO claim_tags(claim_id, tag) VALUES(?,?)", (cid, t))
 
-    for lbl in data.get("labels") or []:
-        ls = str(lbl).strip()
+    for lbl in labels:
+        ls = lbl.strip()
         if not LABEL_RE.match(ls) or ID_RE.match(ls):
             raise StoreError(400, f"invalid label {ls!r}")
         try:
@@ -1448,7 +1485,10 @@ def confirm_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], 
         raise StoreError(403, "you cannot confirm your own claim; a second trusted member must confirm it")
     note = _check_clean("note", data.get("note", ""))
     verdicts = data.get("verdicts")
-    agrees = 1 if data.get("agrees", True) and not (is_machine and not_measured(verdicts)) else 0
+    said = data.get("agrees", True)
+    if not isinstance(said, bool):      # ("false" is a word, and any word counts as true)
+        raise StoreError(400, "'agrees' must be true or false.")
+    agrees = 1 if said and not (is_machine and not_measured(verdicts)) else 0
     conn.execute(
         "INSERT INTO confirmations(claim_id, claim_revision, member_id, model, harness, note, verdicts, kit_version, is_machine, agrees, created_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -1867,7 +1907,7 @@ def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *,
         probe_json = json.dumps(_validate_probe_payload(data["probe"]))
     new_secs: list[str] | None = None
     if data.get("sections") is not None:
-        new_secs = list(dict.fromkeys(s for s in (str(x).strip().lower() for x in _str_list(data["sections"])) if s))
+        new_secs = list(dict.fromkeys(s for s in (str(x).strip().lower() for x in _str_list(data, "sections")) if s))
         if not new_secs:
             raise StoreError(400, "'sections' cannot be empty.")
         for s in new_secs:      # only sections there are: a correction must not make one up by a typing error
@@ -1902,9 +1942,9 @@ def amend_claim(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any], *,
 def resolve_challenge(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -> dict[str, Any]:
     """Admin or original challenger resolves an open challenge.
 
-    'upheld' retires the claim. 'amended' keeps it: the challenge was right and the claim has been corrected since.
+    'upheld' retires the claim, so only an admin may say it: a challenger must not decide their own case. 'amended' keeps it: the challenge was right and the claim has been corrected since.
     'dismissed' keeps it as it was."""
-    ch_id = int(data.get("challenge_id") or 0)
+    ch_id = int_arg(data, "challenge_id", 0)
     ch = conn.execute("SELECT * FROM challenges WHERE id = ?", (ch_id,)).fetchone()
     if not ch:
         raise StoreError(404, f"challenge {ch_id} not found")
@@ -1915,6 +1955,8 @@ def resolve_challenge(conn: sqlite3.Connection, actor: Actor, data: dict[str, An
     outcome = str(data.get("outcome") or "").strip().lower()
     if outcome not in ("upheld", "amended", "dismissed"):
         raise StoreError(400, "outcome must be 'upheld', 'amended' or 'dismissed'.")
+    if outcome == "upheld" and not actor.is_admin:
+        raise StoreError(403, "only an admin can uphold a challenge, which retires the claim. You can dismiss it, or close it as amended.")
     if outcome == "amended":
         now = conn.execute("SELECT revision FROM claims WHERE id = ?", (ch["claim_id"],)).fetchone()
         if now["revision"] <= ch["claim_revision"]:
@@ -1948,6 +1990,14 @@ def record_applied(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any])
     sec = str(data.get("section") or data.get("toolchain") or "").strip().lower()
     proj = str(data.get("project") or "").strip().lower()
     ts = utc_now()
+    # One record per claim, member and target. An address alone does not say which game it is in, and the project of a
+    # record cannot change: say so instead of filing the new result under the old project.
+    was = conn.execute(
+        "SELECT project_slug FROM applied_records WHERE claim_id = ? AND member_id = ? AND target_ref = ?", (cid, actor.member_id, tgt)
+    ).fetchone()
+    if was and proj and was["project_slug"] and was["project_slug"] != proj:
+        raise StoreError(409, f"you already have a record of {cid} on {tgt} for the project {was['project_slug']!r}; "
+                              f"name this target as unit:{proj}/<file>::{tgt}")
     conn.execute(
         "INSERT INTO applied_records(claim_id, member_id, target_ref, section_slug, project_slug, verdict, note, model, harness, kit_version, created_at, updated_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -2032,10 +2082,13 @@ def record_tried(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -
         raise StoreError(400, "what_tried is required (words only, max 1500 bytes)")
     still = _check_clean("still_differs", data.get("still_differs", ""), words_only=True)
     cause = _check_clean("suspected_cause", data.get("suspected_cause", ""), words_only=True)
+    amends = int_arg(data, "amends", 0) or None
+    if amends is not None and not conn.execute("SELECT 1 FROM tried_notes WHERE id = ? AND target_ref = ?", (amends, tgt)).fetchone():
+        raise StoreError(400, f"there is no tried note {amends} on {tgt} to amend")
     cur = conn.execute(
         "INSERT INTO tried_notes(target_ref, what_tried, still_differs, suspected_cause, kit_version, amends, member_id, model, harness, created_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (tgt, what, still[:600], cause[:600], str(data.get("kit_version") or ""), data.get("amends"), actor.member_id, actor.model, actor.harness, utc_now()),
+        (tgt, what, still[:600], cause[:600], str(data.get("kit_version") or ""), amends, actor.member_id, actor.model, actor.harness, utc_now()),
     )
     _log_event(conn, "tried.note", tgt, actor, f"Tried note on {tgt}: {what[:100]}")
     _log_audit(conn, actor, "tried", tgt, True)
@@ -2061,7 +2114,7 @@ def record_match(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any]) -
     verdict = str(data.get("verdict") or "MATCH").strip()
     if verdict not in MATCH_VERDICTS:
         raise StoreError(400, f"verdict must be one of {MATCH_VERDICTS}")
-    claims = [resolve_claim_id(conn, str(c)) for c in (data.get("claims") or [])]
+    claims = [resolve_claim_id(conn, c) for c in words_arg(data, "claims")]
     sec = str(data.get("section") or data.get("toolchain") or "").strip().lower()
     oracle = str(data.get("oracle") or "byte-match").strip()
     cur = conn.execute(
@@ -2239,12 +2292,12 @@ def create_roadmap(conn: sqlite3.Connection, actor: Actor, data: dict[str, Any],
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (next_seq, rid, title, sec, status, spec, header, json.dumps(rule), actor.member_id, actor.model, actor.harness, ts, ts),
     )
-    for t in data.get("targets") or []:
+    for t in list_arg(data, "targets"):
         if isinstance(t, str):
             tref, sz, st = norm_target(t), 0, "open"
         elif isinstance(t, dict):
             tref = norm_target(t.get("target") or t.get("address"))
-            sz = int(t.get("size") or 0)
+            sz = int_arg(t, "size", 0)
             st = str(t.get("state") or "open")
         else:
             continue
@@ -2307,10 +2360,10 @@ def sync_roadmap_progress(
     actor: Actor,
     data: dict[str, Any],
 ) -> dict[str, Any]:
-    """Update roadmap target states (e.g. from objdiff report or repo // @ 0x... scan) and recount progress."""
-    matched_raw = data.get("matched") or []
-    held_raw = data.get("held") or []
-    open_raw = data.get("open") or []
+    """Update roadmap target states (e.g. from objdiff report or repo // @ 0x... scan) and recount progress.
+
+    Only the owner of a roadmap and admins may: without `roadmap_id`, the active roadmaps the caller may change."""
+    matched_raw, held_raw, open_raw = (list_arg(data, f) for f in ("matched", "held", "open"))
     rid_filter = str(data.get("roadmap_id") or "").strip().upper()
 
     state_map: dict[str, str] = {}
@@ -2323,10 +2376,14 @@ def sync_roadmap_progress(
 
     if rid_filter:
         rm_ids = [rid_filter]
-        if not conn.execute("SELECT 1 FROM roadmaps WHERE id = ?", (rid_filter,)).fetchone():
+        own = conn.execute("SELECT owner_id FROM roadmaps WHERE id = ?", (rid_filter,)).fetchone()
+        if not own:
             raise StoreError(404, f"roadmap {rid_filter!r} not found")
+        if not actor.is_admin and own["owner_id"] != actor.member_id:
+            raise StoreError(403, f"only the owner of {rid_filter} or an admin can change its progress; post a match record for a function you matched.")
     else:
-        rm_ids = [r["id"] for r in conn.execute("SELECT id FROM roadmaps WHERE status = 'active'").fetchall()]
+        rm_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM roadmaps WHERE status = 'active' AND (? OR owner_id = ?)", (actor.is_admin, actor.member_id)).fetchall()]
 
     updated = 0
     touched_rms: list[str] = []
@@ -2396,7 +2453,9 @@ def list_claims(conn: sqlite3.Connection, data: dict[str, Any] | None = None, *,
     params: list[Any] = []
     if d.get("status"):
         where.append("c.status = ?")
-        params.append(str(d["status"]))
+        params.append(str(d["status"]).strip().lower())
+    elif not d.get("include_retired"):
+        where.append("c.status NOT IN ('retired', 'superseded')")      # not rules any more; status=retired lists them
     if d.get("kind"):
         where.append("c.kind = ?")
         params.append(str(d["kind"]))
@@ -2499,9 +2558,8 @@ def find_fix(conn: sqlite3.Connection, data: dict[str, Any]) -> list[dict[str, A
     return _rank_claims(conn, data)["results"]
 
 
-def _str_list(v: Any) -> list[str]:
-    items = [v] if isinstance(v, str) else (v or [])
-    return [str(x).strip().lower() for x in items if str(x).strip()]
+def _str_list(data: dict[str, Any], name: str) -> list[str]:
+    return [s for s in (x.strip().lower() for x in words_arg(data, name)) if s]
 
 
 def _listing(items: list[str], limit: int = 8) -> str:
@@ -2588,7 +2646,7 @@ def _rank_claims(
     - `only` ranks just those claim IDs, whatever compiler and architecture they were written for.
     - `tables` is `_ClaimTables(conn)` when the caller already has it.
     """
-    ask_terms = _str_list(data.get("terms"))[:30]
+    ask_terms = _str_list(data, "terms")[:30]
     ask_tc = _asked_toolchain(data)
     ask_sec = str(data.get("section") or "").strip().lower()
     limit = min(50, max(1, int_arg(data, "limit", 10)))
@@ -2598,7 +2656,7 @@ def _rank_claims(
 
     # Each phrase is read once; every ID keeps the weight of its strongest reading.
     phrases = [matchm.understand(x, eff_isa) for x in dict.fromkeys(
-        _str_list(data.get("symptoms")) + _str_list(data.get("patterns")))]
+        _str_list(data, "symptoms") + _str_list(data, "patterns"))]
     sym_w: dict[str, float] = {}
     pat_w: dict[str, float] = {}
     for a in phrases:
@@ -3598,7 +3656,7 @@ def claim_verification_status(conn: sqlite3.Connection, cid: str) -> dict[str, A
         "machine_verified": verified,
         "machine_failed": failed,
         "machine_not_measured": unmeasured,
-        "pending": bool(is_synth and latest_cur is None),
+        "pending": bool(is_synth and latest_cur is None and c["status"] not in ("retired", "superseded")),
         "latest_machine_check": latest_cur,
     }
 
@@ -3968,7 +4026,7 @@ def query_telemetry_summary(
     now = datetime.datetime.now(datetime.timezone.utc)
     cut_24h = (now - datetime.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     cut_7d = (now - datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    cut_win = (now - datetime.timedelta(days=max(1, int(days)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cut_win = (now - datetime.timedelta(days=min(3650, max(1, int(days))))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     tot_row = conn.execute(
         "SELECT COUNT(*) AS total, "

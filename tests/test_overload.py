@@ -131,8 +131,9 @@ class FloodTests(_Library):
         base = self.serve()
         with mock.patch.object(self.app, "render_fn", side_effect=RuntimeError("x")), mock.patch("sys.stderr"):
             for _ in range(3):
-                with self.assertRaises(Exception):
-                    _get(base + "/fn/0x140001000")
+                st, _, body = _get(base + "/fn/0x140001000")
+                self.assertEqual(st, 500)
+                self.assertNotIn(b"RuntimeError", body)
         self.assertEqual(_get(base + "/fn/0x140001000")[0], 200)
 
     def test_other_pages_have_a_limit_of_their_own(self):

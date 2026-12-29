@@ -44,7 +44,7 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
                 "tags": ["Compiler Passes"],
                 "parameters": [
                     {"name": "family", "in": "query", "schema": {"type": "string", "enum": ["msvc", "xenon", "mwcc", "ido", "agbcc", "gcc-llvm"]}},
-                    {"name": "pass", "in": "query", "schema": {"type": "string"}},
+                    {"name": "pass_id", "in": "query", "schema": {"type": "string"}},
                 ],
                 "responses": {"200": {"description": "Pass atlas JSON"}},
             }
@@ -240,7 +240,7 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
         ("confirm", "Confirm another contributor's claim with an independent reproduction."),
         ("post_cross_check", "Record how a claim's probe behaves on a compiler other than its own (checker key or admin; never changes the claim)."),
         ("challenge", "Challenge a claim with counter-evidence or narrowed scope."),
-        ("resolve_challenge", "Admin or challenger: close a challenge as upheld (retires the claim), amended (the claim was corrected) or dismissed."),
+        ("resolve_challenge", "Close a challenge: the challenger or an admin as amended (the claim was corrected) or dismissed, an admin as upheld (retires the claim)."),
         ("amend_claim", "Author or admin: correct a claim's title, body, fix, symptoms, patterns, sections or probe, with a reason."),
     ):
         read_get_paths[f"/api/v1/{wtool}"] = {

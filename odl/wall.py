@@ -48,14 +48,17 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
     for cid, slug in conn.execute("SELECT claim_id, section_slug FROM claim_sections ORDER BY section_slug"):
         secs.setdefault(cid, []).append(slug)
     agreed: set[str] = set()
-    conf_ok: collections.Counter[str] = collections.Counter()
+    conf_ok: dict[str, set[tuple[Any, ...]]] = {}      # who agrees, and for a machine with which compiler: a repeat adds nothing
     latest: dict[str, dict[str, Any]] = {}
     unmeasured: set[str] = set()
-    for cid, agrees, is_mach, kit, verdicts in conn.execute(
-        "SELECT claim_id, agrees, is_machine, kit_version, CASE WHEN agrees = 0 THEN verdicts END FROM confirmations ORDER BY id"
+    for cid, member, agrees, is_mach, kit, verdicts in conn.execute(
+        "SELECT claim_id, member_id, agrees, is_machine, kit_version, CASE WHEN agrees = 0 THEN verdicts END FROM confirmations ORDER BY id"
     ):
+        who = (member, kit or "") if is_mach else (member,)
         if agrees:
-            conf_ok[cid] += 1
+            conf_ok.setdefault(cid, set()).add(who)
+        else:
+            conf_ok.get(cid, set()).discard(who)      # the newest answer counts
         if is_mach:
             latest[cid] = {"agrees": bool(agrees), "kit_version": kit or ""}
             (unmeasured.add if store.not_measured(verdicts) else unmeasured.discard)(cid)
@@ -86,7 +89,7 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
         ch_n = cross_holds.get(cid, 0)
         ap_n = applied_tot.get(cid, 0)
         am_n = applied_match.get(cid, 0)
-        cf_n = conf_ok.get(cid, 0)
+        cf_n = len(conf_ok.get(cid, ()))
         # 4-step ODL verification depth (pending -> compiler-verified -> cross-checked -> field-proven)
         if am_n >= 1 or ch_n >= 5 or cf_n >= 3:
             lv = 4
@@ -104,7 +107,7 @@ def claim_cells(conn: sqlite3.Connection, *, detail: bool = False) -> list[dict[
             "isa_pack": r[4] or "",
             "sections": csecs,
             "symptoms": syms,
-            "verified": cid in agreed,
+            "verified": cid in agreed and (r[3] or "") not in ("retired", "superseded"),
             "check": "" if last is None or cid in unmeasured else ("ok" if last["agrees"] else "failed"),
             "kit": last["kit_version"] if last and last["agrees"] else "",
             "level": lv,
@@ -149,7 +152,7 @@ def symptom_counts(cells: list[dict[str, Any]]) -> list[tuple[str, int]]:
 def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, short_kit: Callable[[str], str] = str) -> str:
     """The home page claim wall: one small square per claim, grouped by compiler."""
     esc = ui.esc
-    total = len(cells)
+    total = sum(1 for c in cells if shown_as(c) != "x")      # a retired rule keeps its square, but is not counted
     ver = sum(1 for c in cells if c["verified"])
     disputed = sum(1 for c in cells if c["status"] == "disputed")
     groups = group_cells(cells, sections)
@@ -166,7 +169,7 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
         '</div>'
     )
 
-    chips = [f'<button type="button" class="wchip" data-wall-sym="" aria-pressed="true">All <b>{total:,}</b></button>']
+    chips = [f'<button type="button" class="wchip" data-wall-sym="" aria-pressed="true">All <b>{len(cells):,}</b></button>']
     for sym, n in symptom_counts(cells)[:TOP_SYMPTOMS]:
         chips.append(f'<button type="button" class="wchip" data-wall-sym="{esc(sym)}" aria-pressed="false">{esc(sym)} <b>{n:,}</b></button>')
 

@@ -16,8 +16,10 @@ import pathlib
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 from typing import Any
@@ -271,28 +273,47 @@ ROBOTS_TXT = b"User-agent: *\nDisallow: /fn/\nCrawl-delay: 5\n"
 _FILE_NAME_RE = re.compile(r"\.(?:css|js|mjs|map|json|xml|txt|png|jpe?g|gif|svg|ico|webp|woff2?|php|aspx?|env|git|zip|gz|sql|sqlite3?|ya?ml|ini|bak)$", re.I)
 
 
+#: Requests in one MCP batch.
+MCP_BATCH_MAX = 20
+
+
+class BadRequest(ValueError):
+    """A request that cannot be read: its sender gets a 400 with this text."""
+
+
+#: A retired or superseded claim keeps its page and its history, but it is not a rule of the library any more.
+LIVE_RULE = "c.status NOT IN ('retired', 'superseded')"
+
+
 def _library_counts(conn) -> dict[str, int]:
     """The library's headline counts: the one definition the footer, the workers page and /healthz share.
 
-    `claims` and `machine_verified` (at least one agreeing machine check) leave out claims folded onto
-    another as duplicates; `duplicates` says how many those are.
+    `claims` and `machine_verified` (at least one agreeing machine check) leave out retired claims and
+    those folded onto another as duplicates; `duplicates` says how many those are.
     """
     not_dup = "NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = {}.claim_id)"
     return {
         "claims": conn.execute(
-            "SELECT COUNT(*) FROM claims c WHERE NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)"
+            f"SELECT COUNT(*) FROM claims c WHERE {LIVE_RULE} AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id)"
         ).fetchone()[0],
         "machine_verified": conn.execute(
-            "SELECT COUNT(DISTINCT cf.claim_id) FROM confirmations cf "
-            f"WHERE cf.is_machine = 1 AND cf.agrees = 1 AND {not_dup.format('cf')}"
+            "SELECT COUNT(DISTINCT cf.claim_id) FROM confirmations cf JOIN claims c ON c.id = cf.claim_id "
+            f"WHERE {LIVE_RULE} AND cf.is_machine = 1 AND cf.agrees = 1 AND {not_dup.format('cf')}"
         ).fetchone()[0],
         "duplicates": conn.execute("SELECT COUNT(*) FROM claim_duplicates").fetchone()[0],
     }
 
 
+def _unexpected(where: str) -> str:
+    """What a caller is told about a fault of the server. The details go to the server's log alone: they can hold paths."""
+    print(f"[odl] unexpected error in {where}", file=sys.stderr)
+    traceback.print_exc()
+    return "the server failed on this request; it has been logged"
+
+
 def _claims_for_passes(conn) -> list[dict[str, Any]]:
-    """Every claim, newest first, with the fields the pass matchers read (not only the newest 500)."""
-    return list(reversed(wallm.claim_cells(conn, detail=True)))
+    """Every live claim, newest first, with the fields the pass matchers read (not only the newest 500)."""
+    return [c for c in reversed(wallm.claim_cells(conn, detail=True)) if c["status"] not in ("retired", "superseded")]
 
 
 def _short_kit(kit_version: str) -> str:
@@ -713,9 +734,9 @@ class LibraryApp:
                 except store.StoreError as e:
                     conn.execute("ROLLBACK")
                     return e.status, {"ok": False, "error": e.message, **e.extra}
-                except Exception as e:
+                except Exception:
                     conn.execute("ROLLBACK")
-                    return 500, {"ok": False, "error": str(e)}
+                    return 500, {"ok": False, "error": _unexpected(f"write {tool}")}
                 finally:
                     conn.close()
 
@@ -729,6 +750,8 @@ class LibraryApp:
             return 200, {"ok": True, **res}
         except store.StoreError as e:
             return e.status, {"ok": False, "error": e.message, **e.extra}
+        except Exception:
+            return 500, {"ok": False, "error": _unexpected(f"read {tool}")}
         finally:
             conn.close()
 
@@ -1242,6 +1265,8 @@ class LibraryApp:
     def render_search(self, query: dict[str, list[str]], theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         q_str = (query.get("q") or [""])[0].strip()
         isa_sel = (query.get("isa") or [self.profile.default_isa])[0].strip()
+        if isa_sel not in isam.list_packs():
+            isa_sel = self.profile.default_isa
         fts_hits: list[dict[str, Any]] = []
         fts_err = ""
         fts_note = ""
@@ -1409,9 +1434,10 @@ class LibraryApp:
             hit = self._pass_cache.get(key)
             if hit and now - hit[1] < PASS_CACHE_MIN_SECONDS:
                 return hit[2]
+            # Only events about claims count: a tried note or a match record does not change what is matched here.
             stamp = tuple(conn.execute(
                 "SELECT (SELECT COUNT(*) FROM claims), (SELECT COALESCE(MAX(updated_at), '') FROM claims), "
-                "(SELECT COALESCE(MAX(id), 0) FROM events), "      # (a sync that renames ids changes no date and no count)
+                "(SELECT COALESCE(MAX(id), 0) FROM events WHERE type NOT IN ('tried.note', 'match.record', 'claim.applied')), "      # (a sync that renames ids changes no date and no count)
                 "(SELECT COALESCE(MAX(id), 0) FROM confirmations), (SELECT COUNT(*) FROM claim_duplicates), "
                 "(SELECT COUNT(*) FROM claim_sections), (SELECT COUNT(*) FROM claim_tags)"
             ).fetchone())
@@ -1940,7 +1966,7 @@ class LibraryApp:
 
         conn = self._conn()
         try:
-            claims = _project_applicable_claims(pr, list(reversed(wallm.claim_cells(conn))))
+            claims = _project_applicable_claims(pr, [c for c in reversed(wallm.claim_cells(conn)) if c["status"] not in ("retired", "superseded")])
         finally:
             conn.close()
         applicable_n = len(claims)
@@ -2150,6 +2176,7 @@ class LibraryApp:
             and isinstance(pr, dict)
             and pr.get("mode") == "synthetic"
             and rev_mc is None
+            and c["status"] not in ("retired", "superseded")
         )
         tc_slug = str(pr.get("toolchain") or "compiler") if is_pending_synth else ""
         if is_pending_synth and matchm.stays_local(tc_slug):
@@ -2218,6 +2245,10 @@ class LibraryApp:
             )
             mc_banner = mc_banner.replace('<div class="verified-banner">', '<div class="verified-banner held">', 1).replace(
                 "Verified by compiler", "Compiler check passed, but challenged", 1
+            )
+        if c["status"] in ("retired", "superseded"):      # the check was right about the code, not about the claim
+            mc_banner = mc_banner.replace('<div class="verified-banner">', '<div class="verified-banner held">', 1).replace(
+                "Verified by compiler", f"Compiler check passed, but the claim is {c['status']}", 1
             )
 
         probe_html = ""
@@ -4235,6 +4266,7 @@ def make_handler(app: LibraryApp):
 
         def _send(self, status: int, body: bytes, ctype: str, extra_headers: list[tuple[str, str]] | None = None):
             self._leave_gate()      # the page is built; a slow reader must not keep others out
+            self._answered = True
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -4274,7 +4306,11 @@ def make_handler(app: LibraryApp):
                        "application/json; charset=utf-8", extra_headers)
 
         def _read_body(self) -> tuple[bytes, bool]:
-            n = int(self.headers.get("Content-Length") or 0)
+            said = (self.headers.get("Content-Length") or "0").strip()
+            if not (said.isascii() and said.isdigit()):
+                self.close_connection = True      # where this body ends is not known
+                raise BadRequest("Content-Length must be a whole number")
+            n = int(said)
             if n > 256 * 1024:
                 return b"", True
             return (self.rfile.read(n) if n > 0 else b""), False
@@ -4296,7 +4332,33 @@ def make_handler(app: LibraryApp):
                 return None, ""
             return user, tok
 
+        def handle_one_request(self):
+            self._answered = False
+            super().handle_one_request()
+
         def do_GET(self):
+            self._guarded(self._do_get)
+
+        def do_POST(self):
+            self._guarded(self._do_post)
+
+        def _guarded(self, serve) -> None:
+            """Every request gets an answer, also one that runs into a fault of ours."""
+            try:
+                serve()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True      # the client went away
+            except Exception as e:
+                if self._answered:
+                    self.close_connection = True
+                    _unexpected(f"{self.command} {self.path[:200]!r}, after the answer had begun")
+                    return
+                bad = isinstance(e, (BadRequest, RecursionError))
+                self.close_connection = True
+                self._send_json(400 if bad else 500, {"ok": False, "error": (
+                    "the request is nested too deeply" if isinstance(e, RecursionError) else str(e)) if bad else _unexpected(f"{self.command} {self.path[:200]!r}")})
+
+        def _do_get(self):
             if len(self.path) > 4096:
                 return self._send(414, b"URI too long", "text/plain; charset=utf-8")
             u = urllib.parse.urlsplit(self.path)
@@ -4548,7 +4610,7 @@ def make_handler(app: LibraryApp):
                             "passes": passm.match_claim_passes(c, max_passes=5),
                         })
                     fam_q = (query.get("family") or [""])[0].strip().lower()
-                    pid_q = (query.get("pass_id") or [""])[0].strip().lower()
+                    pid_q = (query.get("pass_id") or query.get("pass") or [""])[0].strip().lower()
                     atlas = app.pass_atlas(conn, family=fam_q, pass_id=pid_q)
                     return self._send_json(200, {"ok": True, **atlas})
                 except store.StoreError as e:
@@ -4691,7 +4753,7 @@ def make_handler(app: LibraryApp):
                         return self._redirect("/login?next=" + urllib.parse.quote(path), status=303)
                     st, body = app.render_edit_claim(parts[0], theme, density, user=user)
                     return self._send(st, body, "text/html; charset=utf-8")
-                if len(parts) == 3 and parts[1] == "rev" and parts[2].isdigit():
+                if len(parts) == 3 and parts[1] == "rev" and re.fullmatch(r"[0-9]{1,9}", parts[2]):
                     st, body = app.render_claim_rev(parts[0], int(parts[2]), theme, density, user=user)
                     return self._send(st, body, "text/html; charset=utf-8")
                 st, body = app.render_claim(rest, theme, density, user=user)
@@ -4709,7 +4771,7 @@ def make_handler(app: LibraryApp):
                 return self._send(404, app.render_not_found(path, theme, density, user=user), "text/html; charset=utf-8")
             return self._send(404, b"Not found", "text/plain; charset=utf-8")
 
-        def do_POST(self):
+        def _do_post(self):
             if len(self.path) > 4096:
                 return self._send(414, b"URI too long", "text/plain; charset=utf-8")
             u = urllib.parse.urlsplit(self.path)
@@ -4740,11 +4802,14 @@ def make_handler(app: LibraryApp):
                     return st_m, obj_m
                 note = (app.profile.policy or {}).get("forbidden_note", "")
                 if isinstance(payload, list):
+                    if not 1 <= len(payload) <= MCP_BATCH_MAX:
+                        return self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {
+                            "code": -32600, "message": f"a batch holds 1 to {MCP_BATCH_MAX} requests, this one has {len(payload)}"}})
                     outs = [
                         r for r in (
                             mcpm.handle_rpc_message(m, profile_id=app.profile.id, profile_title=app.profile.title,
                                                     forbidden_note=note, read_tools=READ_TOOLS, executor=exec_fn)
-                            for m in payload[:20]
+                            for m in payload
                         ) if r is not None
                     ]
                     if not outs:
@@ -4832,9 +4897,12 @@ def make_handler(app: LibraryApp):
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                 except (UnicodeDecodeError, ValueError):
                     data = {}
-                tcs = data.get("toolchains") if isinstance(data.get("toolchains"), list) else None
-                lim = int(data.get("limit") or 4)
-                wait_s = max(0.0, min(15.0, float(data.get("wait_seconds") or 0.0)))
+                try:
+                    tcs = data.get("toolchains") if isinstance(data.get("toolchains"), list) else None
+                    lim = int(data.get("limit") or 4)
+                    wait_s = max(0.0, min(15.0, float(data.get("wait_seconds") or 0.0)))
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    return self._send_json(400, {"ok": False, "error": "body must be a JSON object; 'limit' and 'wait_seconds' must be numbers"})
 
                 def _try_claim() -> list[dict[str, Any]]:
                     with app.write_lock:
@@ -4867,6 +4935,8 @@ def make_handler(app: LibraryApp):
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                 except (UnicodeDecodeError, ValueError) as e:
                     return self._send_json(400, {"ok": False, "error": f"invalid JSON: {e}"})
+                if not isinstance(data, dict):
+                    return self._send_json(400, {"ok": False, "error": "body must be a JSON object"})
                 jid = str(data.get("id") or "").strip()
                 res_obj = data.get("result")
                 if not jid or not isinstance(res_obj, dict):
