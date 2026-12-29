@@ -199,6 +199,20 @@ class Retired(Base):
         self.assertIn("odl-poll-banner", self.app.render_claim(keep, "blue", "cozy")[1].decode())
 
 
+class NullResults(Base):
+    def test_a_rule_that_measured_no_difference_is_tagged(self):
+        actor = store.Actor(1, "boss", True, True, False, None, "m", "h")
+        prof = profiles.load_profile("commons")
+        probe = {"mode": "synthetic", "toolchain": "x64/msvc-17.00", "flags": "/O2", "symbol": "probe_fn", "source_a": "int probe_fn(int a){return a+1;}",
+                 "source_b": "int probe_fn(int a){return 1+a;}", "oracle": "asm-contrast", "expect": {"asm_differs": False, "asm_same": True}}
+        c = store.post_claim(self.conn, prof, actor, {"title": "An invented rule: a + 1 and 1 + a give the same code", "body": "Invented.",
+                                                      "isa": "x64-msvc", "sections": ["x64/msvc-17.00"], "symptoms": [], "probe": probe})
+        self.assertIn("null-result", c["tags"])
+        self.conn.execute("DELETE FROM claim_tags WHERE claim_id = ?", (c["id"],))      # as rules posted before 0.5.36 are
+        store.init_db(self.conn, prof)
+        self.assertIn("null-result", store.get_claim(self.conn, c["id"])["tags"])
+
+
 class Search(Base):
     def setUp(self):
         super().setUp()

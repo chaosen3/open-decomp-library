@@ -11,8 +11,9 @@ Server and client fixes from an audit of the whole project. Update both.
 - **Only its owner or an admin can change a roadmap's progress.** Any key could before.
 
 ### Search
-- **`find_fix` and the search find more.** A rare word such as `bswap` now counts for more than a common one, and words of the telling ("mine", "the original") count for nothing. On 293 questions in plain words the right rule is among the first five for 85%, up from 68%.
+- **`find_fix` and the search find more.** A rare word such as `bswap` now counts for more than a common one, and words of the telling ("mine", "the original") count for nothing. On 293 questions in plain words the right rule is among the first five for 84%, up from 68%.
 - More names of compilers are understood: `17.00.61030`, `cl.exe 19.29`, `vc7.1`, `v142`, `msvc 9.0`, `GC/2.0`, `ido5.3`, `gcc2.8.1`, `C++Builder`.
+- Rules that measured "both give the same code" are all marked as null results: 188 lacked the mark, so searches did not say that they tell what does not help.
 - A rule measured on another version says so. It was called "same compiler family" before. Visual C++ 6 and 2003 no longer get x64 rules.
 
 ### Server

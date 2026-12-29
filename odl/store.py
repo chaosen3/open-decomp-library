@@ -586,6 +586,9 @@ def init_db(conn: sqlite3.Connection, profile: profm.ProjectProfile | None = Non
         raise
     conn.executescript(FTS_SCHEMA)
     # A name for this library that its exports carry, so a mirror can tell its upstream from another library.
+    # A rule whose probe says that both sides give the same code is a null result, whether its author tagged it or not.
+    conn.execute("INSERT OR IGNORE INTO claim_tags(claim_id, tag) SELECT id, 'null-result' FROM claims "
+                 "WHERE json_valid(probe) AND json_extract(probe, '$.expect.asm_same') = 1")
     if conn.execute("SELECT 1 FROM meta WHERE key = 'library_id'").fetchone() is None:
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('library_id', ?)", (secrets.token_hex(16),))
     if profile:
@@ -1440,6 +1443,8 @@ def post_claim(
         )
         conn.execute("INSERT OR IGNORE INTO claim_sections(claim_id, section_slug) VALUES(?,?)", (cid, sec))
 
+    if isinstance(probe_obj, dict) and (probe_obj.get("expect") or {}).get("asm_same") is True:
+        tags = list(dict.fromkeys([*tags, "null-result"]))
     for t in tags:
         conn.execute("INSERT OR IGNORE INTO claim_tags(claim_id, tag) VALUES(?,?)", (cid, t))
 
