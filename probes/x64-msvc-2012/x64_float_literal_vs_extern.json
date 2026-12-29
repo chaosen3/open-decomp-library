@@ -8,7 +8,7 @@
   "symptoms": ["constant-load", "register-swap"],
   "patterns": ["simd-move"],
   "fix": "Write read-only float constants as C++ literals (e.g. x * 15.0f) rather than extern float declarations.",
-  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 SSE float literal lowering (inspired by empirical f4decomp L0258 findings).",
+  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 SSE float literal lowering.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "flags": "/O2 /GS- /GR",

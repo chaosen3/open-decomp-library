@@ -2,6 +2,33 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [Unreleased]
+
+Server and client fixes from an audit of the whole project. Update both.
+
+### Rights
+- **Only an admin can uphold a challenge.** Any member could challenge a rule and then uphold the challenge, which retired the rule.
+- **Only its owner or an admin can change a roadmap's progress.** Any key could before.
+
+### Search
+- **`find_fix` and the search find more.** A rare word such as `bswap` now counts for more than a common one, and words of the telling ("mine", "the original") count for nothing. On 293 questions in plain words the right rule is among the first five for 85%, up from 68%.
+- More names of compilers are understood: `17.00.61030`, `cl.exe 19.29`, `vc7.1`, `v142`, `msvc 9.0`, `GC/2.0`, `ido5.3`, `gcc2.8.1`, `C++Builder`.
+- A rule measured on another version says so. It was called "same compiler family" before. Visual C++ 6 and 2003 no longer get x64 rules.
+
+### Server
+- A request with a wrong type or an unknown name gets a 400 with the reason. Some got no answer, and some messages named a folder of the server.
+- Retired and superseded rules are left out of the counts, the lists and the levels. A member's confirmations of one rule count once, with the last word.
+- An MCP batch holds 20 calls at most.
+
+### Client
+- **`odl diff`, `bisect` and `fingerprint` no longer drop instructions spelled in hex letters** (`fadd`, `adde`, `addc`, `dcbf`). `addc` for `adde` was called an exact match.
+- **`odl bisect` can score a disassembly.** `llvm-objdump` of our own object got 47 to 69% with the right flags, and now gets 80 to 100%. The report names what was not compared: names of called functions, and for a disassembly also jump targets, places on the stack and names of data.
+- `odl diff` reads UTF-16 and files with a byte order mark, IDA's `.text:` rows and numbers like `28h`. Input without instructions ends with exit code 1.
+- `--flags "-O2"` works, as `--flags=-O2` did. A missing source file is an error, and is no longer compiled as code. Wrong names of files, packs and profiles give a message.
+
+### Rules
+- Two bundled rules about switches name the right compares: `test`/`dec` for 3 dense cases on Visual C++ 2012, `cmplwi` on the Xbox 360.
+
 ## [0.5.35] — 2026-12-28
 
 For anyone who keeps a mirror: update `odl` there and sync once. Rules and stored results stay as they are.

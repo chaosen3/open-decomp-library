@@ -8,7 +8,7 @@
   "symptoms": ["loop-rotation", "branch-layout"],
   "patterns": [],
   "fix": "Move the skip condition into a small static bool helper called from while(...).",
-  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 loop rotation behavior (inspired by empirical f4decomp L0246 findings).",
+  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 loop rotation behavior.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "flags": "/O2 /GS- /GR",

@@ -2,13 +2,13 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "ppc-x360-14-switch-bctr-jump-table",
-  "title": "On Xbox 360 Xenon MSVC 14.00, a dense 6-case switch emits an inline dcd jump table with mtctr+bctr whereas a 3-case switch stays a cmpwi tree",
+  "title": "On Xbox 360 Xenon MSVC 14.00, a dense 6-case switch emits an inline dcd jump table with mtctr+bctr whereas a 3-case switch stays a cmplwi tree",
   "sections": ["ppc/msvc-x360-14.00", "mw/rage"],
   "isa": "ppc-mwcc",
   "symptoms": ["branch-layout"],
   "patterns": [],
   "fix": "Look for lis + slwi + lwzx + mtctr + bctr followed by inline dcd case targets when identifying Xbox 360 switch jump tables.",
-  "notes": "Clean-room Xbox 360 Xenon MSVC 14.00 switch-table lowering probe (directly relevant to X360 static recompilers such as LibertyRecomp switch_table.toml).",
+  "notes": "Clean-room Xbox 360 Xenon MSVC 14.00 switch-table lowering probe. 4 dense cases already give the jump table.",
   "probe": {
     "toolchain": "ppc/msvc-x360-14.00",
     "flags": "/O2",
@@ -20,7 +20,7 @@
       "asm_differs": true,
       "a_contains": ["\\bmtctr\\b", "\\bbctr\\b"],
       "b_absent": ["\\bbctr\\b"],
-      "summary": "6 dense switch cases lower to an indexed lwzx+mtctr+bctr jump table; 3 cases stay a cmpwi compare tree."
+      "summary": "6 dense switch cases lower to an indexed lwzx+mtctr+bctr jump table; 3 cases stay a compare tree with cmplwi (unsigned, also for a switch on int)."
     }
   }
 }

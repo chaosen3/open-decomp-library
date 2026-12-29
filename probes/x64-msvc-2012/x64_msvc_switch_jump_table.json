@@ -2,7 +2,7 @@
   "schema": "odl.probe.v1",
   "mode": "synthetic",
   "id": "x64-msvc-switch-jump-table-vs-cmp",
-  "title": "On MSVC 2012 x64, a dense 6-case switch emits an image-relative indirect jump table whereas a 3-case switch emits cmp/je chains",
+  "title": "On MSVC 2012 x64, a dense 6-case switch emits an image-relative indirect jump table whereas a dense 3-case switch emits a test/je, dec/je chain",
   "sections": [
     "x64/msvc-17.00",
     "x64/msvc"
@@ -12,8 +12,8 @@
     "branch-layout"
   ],
   "patterns": [],
-  "fix": "Match switch case density and explicit case labels to trigger FgLowerSwitches jump-table vs compare-tree lowering.",
-  "notes": "Clean-room MSVC 2012 x64 switch lowering contrast (fg.obj / lower.obj).",
+  "fix": "Jump table in the target (jmp through a register): write every dense case in one switch. A chain of dec/je: a switch with few cases that follow each other. A chain of cmp/je against constants: few cases that lie far apart.",
+  "notes": "Clean-room MSVC 2012 x64 switch lowering contrast. With the values 5, 60 and 700 the 3-case switch gives cmp ecx,5 / je, cmp ecx,60 / je, cmp ecx,700 / je.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "flags": "/O2 /GS-",
@@ -29,7 +29,7 @@
       "b_absent": [
         "\\bjmp\\s+r"
       ],
-      "summary": "6 dense switch cases lower to an indirect register jump table (jmp rN); 3 cases stay a cmp/je tree."
+      "summary": "6 dense switch cases lower to an indirect register jump table (jmp rN); 3 dense cases stay a chain: test ecx,ecx / je, then dec ecx / je for each next value."
     }
   }
 }

@@ -8,7 +8,7 @@
   "symptoms": ["eh-frame", "flags", "frame-size"],
   "patterns": [],
   "fix": "Omit /EHsc when the target function has no __CxxFrameHandler3 unwind info or -2 state slot.",
-  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 /EHsc vs no-/EHsc codegen (inspired by empirical f4decomp L0051 findings).",
+  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 /EHsc vs no-/EHsc codegen.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "flags": "/O2 /GS- /GR /EHsc",

@@ -8,7 +8,7 @@
   "symptoms": ["store-order", "dead-store"],
   "patterns": [],
   "fix": "Mark the ordered member volatile when the compiler hoists or merges stores across adjacent member writes.",
-  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 volatile store pinning (inspired by empirical f4decomp L0207 findings).",
+  "notes": "Clean-room synthetic reproducer of MSVC 2012 x64 volatile store pinning.",
   "probe": {
     "toolchain": "x64/msvc-17.00",
     "flags": "/O2 /GS- /GR",
