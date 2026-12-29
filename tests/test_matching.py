@@ -90,6 +90,8 @@ class SeededLibraryTests(unittest.TestCase):
         self.assertTrue(rep["results"])
         for c in rep["results"]:
             self.assertIn("x64/msvc", " ".join(c["sections"]), c["title"])
+            self.assertTrue(set(c["symptoms"]) & {"operand-order", "inlining"} or c["match"] == "text", c["title"])
+        for c in rep["results"][:3]:
             self.assertTrue(set(c["symptoms"]) & {"operand-order", "inlining"}, c["title"])
         self.assertIn("operand-order", rep["results"][0]["symptoms"])
         self.assertNotIn("null-result", rep["results"][0]["tags"])

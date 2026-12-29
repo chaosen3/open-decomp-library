@@ -2619,13 +2619,17 @@ class _ClaimTables:
         for r in conn.execute("SELECT claim_id, tag FROM claim_tags"):
             self.tags.setdefault(r["claim_id"], []).append(r["tag"])
         self.rows = conn.execute("SELECT * FROM claims WHERE status NOT IN ('retired','superseded')").fetchall()
-        self._stems: dict[str, set[str]] = {}
+        self._hays: dict[str, str] = {}
         self._claims: dict[str, dict[str, Any]] = {}
 
-    def stems(self, cid: str, hay: str) -> set[str]:
-        if cid not in self._stems:
-            self._stems[cid] = matchm.stems_of(hay)
-        return self._stems[cid]
+    def hay(self, row: sqlite3.Row) -> str:
+        """Every word of a rule that a question is compared with."""
+        cid = row["id"]
+        if cid not in self._hays:
+            self._hays[cid] = " ".join([
+                row["title"], row["fix"], row["body"], *self.tags.get(cid, []),
+                *json.loads(row["symptoms"] or "[]"), *json.loads(row["patterns"] or "[]")]).lower()
+        return self._hays[cid]
 
     def claim(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         """A copy the caller may add fields to."""
@@ -2679,6 +2683,10 @@ def _rank_claims(
     if only is not None:
         rows = [r for r in rows if r["id"] in only]
 
+    # What a word tells is weighed over the whole library, whatever part of it is ranked.
+    weights = matchm.word_weights(
+        (s for _a, info, _g in plain for s in info), [matchm.stems_of(tables.hay(r)) for r in row_by_id.values()]) if plain else None
+
     best_by_canon: dict[str, dict[str, Any]] = {}
     matched_phrases: set[str] = set()
     elsewhere: set[str] = set()
@@ -2693,15 +2701,18 @@ def _rank_claims(
         pat_hits = [x for x in pat_w if x in cpats]
         term_hits: list[str] = []
         text_hits: list[tuple[str, matchm.TextMatch]] = []
+        text_score = 0.0
         if ask_terms or plain:
-            hay = " ".join([r["title"], r["fix"], r["body"], *tags_by_claim.get(r["id"], []), *csyms, *cpats]).lower()
+            hay = tables.hay(r)
             term_hits = [t for t in ask_terms if t in hay]
             if plain:
-                stems = tables.stems(r["id"], hay)
+                stems = matchm.stems_of(hay)
                 for a, info, generic in plain:
-                    tm = matchm.text_match(info, generic, stems)
+                    tm = matchm.text_match(info, generic, stems, weights)
                     if tm.ok:
                         text_hits.append((a.phrase, tm))
+                        head = matchm.text_match(info, generic, matchm.stems_of(f"{r['title']} {r['fix']}"), weights)
+                        text_score += 0.8 * tm.coverage + 0.4 * head.coverage
         if asked_anything and not (sym_hits or pat_hits or term_hits or text_hits):
             continue
         eff_id = fmap.get(r["id"], r["id"])
@@ -2717,7 +2728,7 @@ def _rank_claims(
             sum(sym_w[x] for x in sym_hits)
             + sum(pat_w[x] for x in pat_hits)
             + min(0.3, 0.1 * len(term_hits))
-            + min(0.6, sum(0.4 * tm.coverage for _p, tm in text_hits))
+            + min(1.2, text_score)
         )
         why = []
         if sym_hits:
@@ -2879,12 +2890,14 @@ def _search(
     out["mode"] = "main words"
     if info:
         ranked = []
+        weights = matchm.word_weights(info, [
+            matchm.stems_of(f"{r['title']} {r['extra']} {r['body']}") for r in conn.execute("SELECT title, extra, body FROM search_index")])
         for r in conn.execute(sql, (" OR ".join(f'"{t}"' for t in matchm.fts_terms(q)),)):
             if not visible(r) or (r["kind"] == "claim" and claims.get(r["ref_id"]) is not None
                                   and claims[r["ref_id"]]["status"] in ("retired", "superseded")):
                 continue
-            head = matchm.text_match(info, generic, matchm.stems_of(r["title"] + " " + r["extra"]))
-            tm = matchm.text_match(info, generic, matchm.stems_of(f"{r['title']} {r['extra']} {r['body']}"))
+            head = matchm.text_match(info, generic, matchm.stems_of(r["title"] + " " + r["extra"]), weights)
+            tm = matchm.text_match(info, generic, matchm.stems_of(f"{r['title']} {r['extra']} {r['body']}"), weights)
             if tm.ok:
                 ranked.append((tm.coverage + 0.5 * head.coverage, hit(r, round(tm.coverage + 0.5 * head.coverage, 3), tm.matched)))
         ranked.sort(key=lambda x: -x[0])  # stable: bm25 order decides ties

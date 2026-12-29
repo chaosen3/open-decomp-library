@@ -210,7 +210,8 @@
       "id": "flags",
       "help": "optimization level, float mode, stack cookies, or compiler switch mismatch",
       "title_keywords": [
-        "\\bflags?\\b",
+        "^\\W*(?:(?:what|which|wrong|different|missing)[\\s_.-]*)?flags?\\W*$",
+        "\\bflags?[\\s_.-]*(?:mismatch|differs?)\\b",
         "compiler[\\s_.-]*(?:flag|option|switch)s?",
         "/o[12dxs]\\b",
         "-o[01234sz]\\b",

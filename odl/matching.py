@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 import os
 import re
+import sys
 from typing import Any, Iterable
 
 from . import isa as isam
@@ -18,7 +20,11 @@ from . import isa as isam
 STOP_WORDS = frozenset(
     "a an and any are as at be been but by can cannot could did do does for from get gets got had has have how i if in "
     "into is it its me my no not of off on one only or our out should so some than that the their them then there these "
-    "they this to too two up us was we were what when where which while who why will with without would you your".split()
+    "they this to too two up us was we were what when where which while who why will with without would you your "
+    # words of the telling, not of the code: "mine has ...", "the original doesn't ..."
+    "mine yours ours theirs me doesn don didn isn aren wasn won original expected somehow though although because "
+    "already always never really just like looks see seem seems write writes written matter matters help helps "
+    "thing things whether tried try trying nothing anything everything anyway".split()
 )
 # Words that appear in most codegen claims or most questions. They may support a match but never make one.
 GENERIC_WORDS = frozenset(
@@ -73,8 +79,10 @@ def raw_words(text: str) -> list[str]:
     return re.findall(r"[A-Za-z0-9_]{2,}", text or "")
 
 
-def stems_of(text: str) -> set[str]:
-    return {stem(w) for w in raw_words(text)}
+@functools.lru_cache(maxsize=8192)
+def stems_of(text: str) -> frozenset[str]:
+    """The stems of a text. Kept: every question is compared with the same few thousand rules."""
+    return frozenset(sys.intern(stem(w)) for w in raw_words(text))
 
 
 def query_stems(text: str) -> tuple[list[str], list[str]]:
@@ -117,8 +125,48 @@ class TextMatch:
     matched: tuple[str, ...]
 
 
-def text_match(info: list[str], generic: list[str], hay: set[str]) -> TextMatch:
-    """Score one phrase against a claim's stems. Generic words alone never count as a match."""
+#: A word that at most this share of the rules has is enough by itself: "bswap" names its rule.
+RARE_SHARE = 0.02
+#: The part of a question's weight that a rule must hold.
+MIN_COVERAGE = 0.4
+_GENERIC_WEIGHT = 0.05
+
+
+@dataclasses.dataclass(frozen=True)
+class WordWeights:
+    """How much each informative word of a question tells: 1 for a word of one rule, near 0 for a word of all of them."""
+    weight: dict[str, float]
+    share: dict[str, float]
+
+
+def word_weights(info: Iterable[str], hays: Iterable[frozenset[str] | set[str]]) -> WordWeights:
+    hays = list(hays)
+    n = len(hays) or 1
+    weight, share = {}, {}
+    for s in dict.fromkeys(info):
+        v = variants(s)
+        df = sum(1 for h in hays if not v.isdisjoint(h))
+        # A word no rule has may be the point of the question ("aesenc"), or a word nobody else would use.
+        weight[s] = max(0.05, math.log(n / df) / math.log(n + 1)) if df else 0.7
+        share[s] = df / n
+    return WordWeights(weight, share)
+
+
+def text_match(info: list[str], generic: list[str], hay: frozenset[str] | set[str], weights: WordWeights | None = None) -> TextMatch:
+    """Score one phrase against a claim's stems. Generic words alone never count as a match.
+
+    With `weights` a rare word counts for more than a common one, which is what a question to the library needs."""
+    if weights is not None:
+        hit = [s for s in info if variants(s) & hay]
+        g_hit = [s for s in generic if variants(s) & hay]
+        total = sum(weights.weight[s] for s in info) + _GENERIC_WEIGHT * len(generic)
+        cov = (sum(weights.weight[s] for s in hit) + _GENERIC_WEIGHT * len(g_hit)) / total if total else 0.0
+        rare = any(weights.share[s] <= RARE_SHARE for s in hit)
+        if len(info) >= 2:
+            ok = cov >= MIN_COVERAGE and (len(hit) >= 2 or rare)
+        else:
+            ok = bool(hit) and (rare or len(g_hit) == len(generic))
+        return TextMatch(ok, round(cov, 3), tuple(hit + g_hit))
     hit = [s for s in info if variants(s) & hay]
     g_hit = [s for s in generic if variants(s) & hay]
     total = len(info) + 0.25 * len(generic)
@@ -135,34 +183,34 @@ _ARCH = (
     ("aarch64", r"aarch64|arm64|switch"),
     ("x64", r"x64|amd64|x86[-_]64|win64"),
     ("x86", r"x86|i[36]86|ia32|win32"),
-    ("ppc", r"ppc|powerpc|gekko|broadway|gamecube|wii|x360|xbox ?360|xenon"),
-    ("mips", r"mips|n64|psx|ps1|ps2"),
+    ("ppc", r"ppc|powerpc|gekko|broadway|gamecube|gc(?=/\d)|wii|x360|xbox ?360|xenon"),
+    ("mips", r"mips|n64|psx|psyq|ps1|ps2"),
     ("sh4", r"sh4|sh-4|dreamcast"),
     ("m68k", r"m68k|68k|68000"),
     ("arm", r"arm|gba|nds|3ds|thumb"),
 )
 _FAMILY = (
     ("xenon", r"x360|xbox ?360|xenon"),
-    ("mwcc", r"mwcc\w*|codewarrior|metrowerks"),
+    ("mwcc", r"mwcc\w*|codewarrior|metrowerks|(?:gc|wii)/\d[\w.]*"),
     ("ido", r"ido"),
     ("old-agbcc", r"old[-_]agbcc"),
     ("agbcc", r"agbcc"),
     ("mingw", r"mingw\w*"),
-    ("borland", r"borland|bcc32"),
+    ("borland", r"borland|bcc(?:32)?|c\+\+ ?builder"),
     ("clang", r"clang|llvm"),
-    ("msvc", r"msvc\d*|cl|visual ?(?:c\+\+|studio)|vc\+\+|vc\d+|vs ?\d+"),
-    ("gcc", r"gcc|g\+\+|gnu"),
+    ("msvc", r"msvc\d*(?:\.\d)?|cl(?:\.exe)?|visual ?(?:c\+\+|studio)|vc\+\+|vc\d+(?:\.\d)?|vs ?\d+|v1[0-4][0-5]|\.net ?200[23]"),
+    ("gcc", r"gcc|g\+\+|gnu|psyq"),
 )
 _MSVC_VERSION = (
-    ("19.34", r"19\.34(?:\.\d+)*|(?:vs ?|msvc ?)?2022|vc17"),
-    ("19.29", r"19\.29(?:\.\d+)*|(?:vs ?|msvc ?)?2019|vc16|16\.11"),
-    ("19.16", r"19\.16(?:\.\d+)*|(?:vs ?|msvc ?)?2017|vc15|15\.9"),
-    ("19.00", r"19\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2015|vc14"),
-    ("17.00", r"17\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2012|vc11|11\.0"),
-    ("16.00", r"16\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2010|vc10"),
+    ("19.34", r"19\.34(?:\.\d+)*|(?:vs ?|msvc ?)?2022|vc17|v143"),
+    ("19.29", r"19\.29(?:\.\d+)*|(?:vs ?|msvc ?)?2019|vc16|16\.11|v142"),
+    ("19.16", r"19\.16(?:\.\d+)*|(?:vs ?|msvc ?)?2017|vc15|15\.9|v141"),
+    ("19.00", r"19\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2015|vc14|v140"),
+    ("17.00", r"17\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2012|vc11|11\.0|v110"),
+    ("16.00", r"16\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2010|vc10|v100"),
     ("15.00", r"15\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2008|vc9"),
     ("14.00", r"14\.0\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2005|vc8"),
-    ("13.10", r"13\.1\d*(?:\.\d+)*|(?:vs ?|msvc ?)?2003|vc7\.?1?"),
+    ("13.10", r"13\.1\d*(?:\.\d+)*|(?:vs ?|msvc ?|\.net ?)?2003|(?:ms)?vc7\.?1?"),
     ("12.00", r"12\.0\d*(?:\.\d+)*|vc6|6\.0"),
 )
 
@@ -195,14 +243,20 @@ class ToolchainId:
         return bool(self.family or self.arch)
 
 
+_CL_BUILD = re.compile(r"(?<![a-z0-9.])1[2-9]\.\d\d\.\d{4,5}(?:\.\d+)?(?![a-z0-9.])")
+
+
 @functools.lru_cache(maxsize=1024)
 def parse_toolchain(text: str) -> ToolchainId:
     """Read arch / compiler family / version from a section slug or free text ("msvc 17.00 x64", "VS2012 x64")."""
     t = _vc6_words((text or "").strip().lower())
     if not t or t.startswith("mw/"):
         return ToolchainId()
+    t = re.sub(r"(?<![a-z0-9])(ido|gcc)(?=\d+\.\d)", r"\1 ", t)      # ido5.3, gcc2.8.1
     arch = next((a for a, rx in _ARCH if re.search(_word(rx), t)), "")
     fam = next((f for f, rx in _FAMILY if re.search(_word(rx), t)), "")
+    if not fam and _CL_BUILD.search(t):
+        fam = "msvc"      # the number cl prints, alone: 17.00.61030
     if fam == "clang" and re.search(_word(r"clang-cl|msvc|win(?:32|64|dows)"), t):
         fam = "clang-msvc"      # Clang for Windows: another ABI, and other names, than Clang for Linux
     ver = ""
@@ -213,6 +267,10 @@ def parse_toolchain(text: str) -> ToolchainId:
         rest = re.sub(_word("|".join(rx for _a, rx in _ARCH)), " ", t)
         m = re.search(r"(?<![a-z0-9.])(\d{4}|\d+(?:\.\d+)+[a-z]?)(?![0-9.])", rest)
         ver = m.group(1) if m else ""
+        if fam == "msvc":      # toolset 14.29 is cl 19.29, Visual C++ 9.0 is cl 15.00
+            ver = _cl_version(ver) or ver
+    if fam == "msvc" and ver in ("12.00", "13.10"):
+        arch = arch or "x86"      # these have no other target here
     if fam == "borland":
         arch, ver = arch or "x86", "5.02" if ver == "5.2" else ver      # the compiler of Borland C++ 5.02 calls itself 5.2
     return ToolchainId(arch, fam, ver)
@@ -237,10 +295,20 @@ def stays_local(toolchain: str, driver: str = "") -> bool:
     return compiler_id(toolchain) not in {compiler_id(x) for x in os.environ.get("ODL_SHARED_COMPILERS", "").split(",")}
 
 
+def _same_product(a: ToolchainId, b: ToolchainId) -> bool:
+    if a.family != "msvc" or not (a.version.startswith("19.") and b.version.startswith("19.")):
+        return False
+    x, y = (int(v.split(".")[1]) for v in (a.version, b.version))
+    return any(lo <= x <= hi and lo <= y <= hi for lo, hi in _MSVC_RANGES.values())
+
+
 def toolchain_tier(asked: ToolchainId, sections: Iterable[str]) -> int:
-    """3 = asked version, 2 = claim filed for the whole compiler family, 1 = another version, 0 = another compiler."""
+    """3 = asked version, 2 = claim filed for the whole compiler family, or another version of the same product (19.34 and
+    19.38 are both VS2022), 1 = another version, 0 = another compiler.
+
+    Nearly every claim is filed under its version and under the plain family: then the version is what it was measured on."""
     best = 0
-    seen = False
+    seen = versioned = plain = False
     for sec in sections:
         have = parse_toolchain(sec)
         if not have:
@@ -252,7 +320,14 @@ def toolchain_tier(asked: ToolchainId, sections: Iterable[str]) -> int:
             continue
         if have.version == asked.version:
             return 3
-        best = max(best, 2 if not have.version or not asked.version else 1)
+        if not asked.version or have.version and _same_product(asked, have):
+            best = 2
+        elif have.version:
+            versioned = True
+        else:
+            plain = True
+    if not best:
+        best = 1 if versioned else 2 if plain else 0
     # Claims filed only under middleware carry no toolchain; the ISA filter decides for them.
     return best if seen else 1
 

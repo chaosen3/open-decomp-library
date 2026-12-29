@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest import mock
 
-from odl import profiles, server, store, wall
+from odl import matching, profiles, server, store, wall
 
 PROBE = {"mode": "synthetic", "toolchain": "x64/msvc-17.00", "flags": "/O2", "symbol": "f",
          "source_a": "int f(int a){return a+1;}", "source_b": "int f(int a){return a+2;}", "expect": {"asm_differs": True}}
@@ -197,6 +197,58 @@ class Retired(Base):
         self.assertNotIn("Queued for live", page)
         self.assertNotIn("Verified by compiler", self.app.render_claim(checked, "blue", "cozy")[1].decode())
         self.assertIn("odl-poll-banner", self.app.render_claim(keep, "blue", "cozy")[1].decode())
+
+
+class Search(Base):
+    def setUp(self):
+        super().setUp()
+        actor = store.Actor(1, "boss", True, True, False, None, "m", "h")
+        prof = profiles.load_profile("commons")
+
+        def add(title, sections, **over):
+            return store.post_claim(self.conn, prof, actor, {"title": title, "body": "Invented.", "isa": "x64-msvc", "sections": sections, "symptoms": [], **over})["id"]
+        both = ["x64/msvc", "x64/msvc-17.00"]
+        for i in range(60):
+            add(f"An invented loop number{i} adds two members and stores the sum", both)
+        self.rare = add("An invented byte reversal compiles to bswap", both)
+        self.newer = add("An invented rule about a mulps splat", ["x64/msvc", "x64/msvc-19.38"])
+
+    def ids(self, q, tc="x64/msvc-17.00"):
+        return [c["id"] for c in store.find_fix(self.conn, {"symptoms": [q], "toolchain": tc})]
+
+    def test_one_telling_word_is_enough_and_common_ones_are_not(self):
+        for q in ("target has bswap where mine has shifts", "mine calls a helper, the original looks like bswap"):
+            self.assertEqual(self.ids(q)[:1], [self.rare], q)
+            self.assertEqual(store.search_report(self.conn, q, 5, "x64/msvc-17.00")["hits"][0]["ref_id"], self.rare, q)
+        self.assertEqual(self.ids("target encrypts the block with aesenc and pclmulqdq"), [])
+        self.assertEqual(self.ids("the loop is somehow wrong"), [])
+
+    def test_a_rule_of_another_version_is_not_called_the_same_family(self):
+        why = store.find_fix(self.conn, {"symptoms": ["bswap"], "toolchain": "x64/msvc-19.29"})[0]["why"]
+        self.assertIn("another version", why)
+        tier = lambda tc, *secs: matching.toolchain_tier(matching.parse_toolchain(tc), secs)
+        self.assertEqual(tier("x64/msvc-19.29", "x64/msvc"), 2)
+        self.assertEqual(tier("x64/msvc-19.29", "x64/msvc", "x64/msvc-17.00"), 1)
+        self.assertEqual(tier("VS2022 x64", "x64/msvc", "x64/msvc-19.38"), 2)
+        self.assertEqual(tier("x64/msvc", "x64/msvc", "x64/msvc-19.38"), 3)
+        self.assertEqual(tier("vc6", "x64/msvc", "x64/msvc-17.00"), 0)
+        self.assertEqual(tier("x64/msvc-17.00", "x64/msvc", "x64/msvc-17.00"), 3)
+
+    def test_the_names_people_use(self):
+        for name, want in {
+            "17.00.61030": ("", "msvc", "17.00"), "cl.exe 19.29.30159 x64": ("x64", "msvc", "19.29"), "vc7.1": ("x86", "msvc", "13.10"),
+            "msvc 14.29": ("", "msvc", "19.29"), "msvc 9.0": ("", "msvc", "15.00"), "v142": ("", "msvc", "19.29"), ".NET 2003": ("x86", "msvc", "13.10"),
+            "vc6": ("x86", "msvc", "12.00"), "GC/2.0": ("ppc", "mwcc", "2.0"), "Wii/1.7": ("ppc", "mwcc", "1.7"), "ido5.3": ("", "ido", "5.3"),
+            "gcc2.8.1": ("", "gcc", "2.8.1"), "psyq": ("mips", "gcc", ""), "C++Builder 5.5": ("x86", "borland", "5.5"),
+            "msvc 17.00 x64": ("x64", "msvc", "17.00"), "banana": ("", "", ""), "17.5": ("", "", ""),
+        }.items():
+            tc = matching.parse_toolchain(name)
+            self.assertEqual((tc.arch, tc.family, tc.version), want, name)
+
+    def test_a_flag_in_data_is_not_a_compiler_switch(self):
+        self.assertNotIn("flags", matching.understand("target reads a flag with shl then sar", "x64-msvc").symptoms)
+        for q in ("flags", "compiler flags", "wrong flags", "optimisation flag mismatch"):
+            self.assertIn("flags", matching.understand(q, "x64-msvc").symptoms, q)
 
 
 if __name__ == "__main__":
