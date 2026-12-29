@@ -64,6 +64,7 @@ LF_MODIFIER = 0x1001
 LF_POINTER = 0x1002
 LF_PROCEDURE = 0x1008
 LF_MFUNCTION = 0x1009
+LF_ARGLIST = 0x1201
 LF_FIELDLIST = 0x1203
 LF_BITFIELD = 0x1205
 LF_BCLASS = 0x1400
@@ -120,6 +121,13 @@ _CV_SIMPLE_BASE: dict[int, str] = {
     0x7A: "char16_t",
     0x7B: "char32_t",
 }
+
+# The size of a pointer to a data member (kinds 1 to 4) or to a member function (5 to 8), for 32 and for 64 bits. It depends on
+# the class: one base, several, virtual ones, or not known.
+_MEMBER_POINTER_SIZES = (
+    {1: 4, 2: 4, 3: 8, 4: 12, 5: 4, 6: 8, 7: 12, 8: 16},
+    {1: 4, 2: 4, 3: 8, 4: 12, 5: 8, 6: 16, 7: 16, 8: 24},
+)
 
 _AGGREGATE_LEAVES = frozenset({
     LF_CLASS, LF_STRUCTURE, LF_UNION, LF_INTERFACE,
@@ -379,7 +387,7 @@ def is_anonymous_type_name(name: str) -> bool:
 
 
 def _is_useful_type_name(name: str) -> bool:
-    if not name or len(name) < 2:
+    if not name:
         return False
     if name[0] in ("<", "`", "$", "?"):
         return False
@@ -791,12 +799,12 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
     rec_ends = array.array("I")
     rec_leaves = array.array("H")
 
-    # Best complete definition per case-insensitive type name: name_low -> (ti, kind, size, field_ti, name)
+    # Best complete definition per type name (`Node` and `node` are two): name -> (ti, kind, size, field_ti, name)
     defs: dict[str, tuple[int, str, int, int, str]] = {}
     # Anonymous aggregate definitions (`<unnamed-tag>`, `<unnamed-type-*>`) for inline field expansion
     anon_by_ti: dict[int, tuple[str, int, int]] = {}
     anon_by_name: dict[str, int] = {}
-    # Best complete enum definition: name_low -> (ti, utype_ti, field_ti, name)
+    # Best complete enum definition: name -> (ti, utype_ti, field_ti, name)
     enum_defs: dict[str, tuple[int, int, int, str]] = {}
 
     pos = hdr_sz
@@ -827,19 +835,17 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
                     if name:
                         anon_by_name[name] = ti_cur
                 elif not is_fwd and _is_useful_type_name(name):
-                    key = name.lower()
-                    prev = defs.get(key)
+                    prev = defs.get(name)
                     if prev is None or (prev[3] == 0 and field_ti != 0) or (field_ti != 0 and sz > prev[2]):
-                        defs[key] = (ti_cur, kind, sz, field_ti, name)
+                        defs[name] = (ti_cur, kind, sz, field_ti, name)
         elif leaf == LF_ENUM and pay_start + 12 <= rec_end:
             _ecnt, eprops, utype_ti, efield_ti = struct.unpack_from("<HHII", tpi, pay_start)
             if not (eprops & 0x0080) and efield_ti:
                 ename, _ = _read_cstr_bounded(tpi, pay_start + 12, rec_end)
                 ename = ename.strip()
                 if _is_useful_type_name(ename):
-                    ekey = ename.lower()
-                    if ekey not in enum_defs:
-                        enum_defs[ekey] = (ti_cur, utype_ti, efield_ti, ename)
+                    if ename not in enum_defs:
+                        enum_defs[ename] = (ti_cur, utype_ti, efield_ti, ename)
 
         pos = rec_end
         ti_cur += 1
@@ -859,74 +865,121 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
             return (f"{base}*" if base else "void*"), ps
         return (base or "void"), _SIMPLE_SIZES.get(ti & 0xFF, 0)
 
-    def resolve_type(ti: int, depth: int = 0) -> str:
-        if ti < ti_begin:
-            nm, sz = _simple_type_info(ti)
-            size_cache.setdefault(ti, sz)
-            return nm
-        cached = name_cache.get(ti)
-        if cached is not None:
-            return cached
-        if depth > 7:
-            return f"type_0x{ti:x}"
+    def record(ti: int) -> tuple[int, int, int]:
+        """The leaf, start and end of a record; a leaf of 0 for a type index without one."""
         idx = ti - ti_begin
-        if idx < 0 or idx >= n_recs:
-            return f"type_0x{ti:x}"
-        p = rec_starts[idx]
-        end = rec_ends[idx]
-        leaf = rec_leaves[idx]
+        return (rec_leaves[idx], rec_starts[idx], rec_ends[idx]) if 0 <= idx < n_recs else (0, 0, 0)
 
-        res = f"type_0x{ti:x}"
-        if leaf == LF_MODIFIER and p + 6 <= end:
-            mod_ti, attr = struct.unpack_from("<IH", tpi, p)
-            inner = resolve_type(mod_ti, depth + 1)
-            pfx = ("const " if attr & 1 else "") + ("volatile " if attr & 2 else "")
-            res = pfx + inner
-            if mod_ti in size_cache:
-                size_cache[ti] = size_cache[mod_ti]
+    def type_size(ti: int) -> int:
+        """The size of a type in bytes; 0 when it has none or it is not known."""
+        if ti < ti_begin:
+            return _simple_type_info(ti)[1]
+        if ti in size_cache:
+            return size_cache[ti]
+        size_cache[ti] = 0      # (a damaged file may have a type that refers to itself)
+        leaf, p, end = record(ti)
+        size = 0
+        if leaf in (LF_MODIFIER, LF_BITFIELD) and p + 6 <= end:
+            size = type_size(struct.unpack_from("<I", tpi, p)[0])
         elif leaf == LF_POINTER and p + 8 <= end:
-            ref_ti, attrs = struct.unpack_from("<II", tpi, p)
-            inner = resolve_type(ref_ti, depth + 1)
-            pmode = (attrs >> 5) & 0x7
-            sym = "&" if pmode == 1 else ("&&" if pmode == 4 else "*")
-            qual = " const" if (attrs & 0x400) else ""
-            res = f"{inner}{sym}{qual}"
-            size_cache[ti] = ptr_size
+            attrs = struct.unpack_from("<I", tpi, p + 4)[0]
+            size = (attrs >> 13) & 0x3F
+            if not size and attrs >> 5 & 7 in (2, 3):       # to a member (before Visual C++ 2008 only its kind is given)
+                kind = struct.unpack_from("<H", tpi, p + 12)[0] if p + 14 <= end else 0
+                size = _MEMBER_POINTER_SIZES[ptr_size == 8].get(kind, 0)
+            elif not size:
+                size = ptr_size
         elif leaf == LF_ARRAY and p + 8 <= end:
-            elem_ti, _idx_ti = struct.unpack_from("<II", tpi, p)
-            byte_sz, _ = _read_cv_num(tpi, p + 8, end)
-            elem_nm = resolve_type(elem_ti, depth + 1)
-            esz = size_cache.get(elem_ti, 0)
-            if esz > 0 and byte_sz > 0 and byte_sz % esz == 0:
-                res = f"{elem_nm}[{byte_sz // esz}]"
-            elif byte_sz > 0:
-                res = f"{elem_nm}[{byte_sz}B]"
-            else:
-                res = f"{elem_nm}[]"
-            size_cache[ti] = int(byte_sz)
-        elif leaf == LF_BITFIELD and p + 6 <= end:
-            base_ti, blen, bpos = struct.unpack_from("<IBB", tpi, p)
-            res = f"{resolve_type(base_ti, depth + 1)}:{blen} @{bpos}"
-        elif leaf in (LF_PROCEDURE, LF_MFUNCTION) and p + 4 <= end:
-            rv_ti = struct.unpack_from("<I", tpi, p)[0]
-            res = f"{resolve_type(rv_ti, depth + 1)}(*)"
+            size = int(_read_cv_num(tpi, p + 8, end)[0])
         elif leaf == LF_ENUM and p + 12 <= end:
-            _cnt, _props, utype, _fl = struct.unpack_from("<HHII", tpi, p)
-            ename, _ = _read_cstr_bounded(tpi, p + 12, end)
-            res = ename.strip() or f"enum_0x{ti:x}"
-            resolve_type(utype, depth + 1)
-            if utype in size_cache:
-                size_cache[ti] = size_cache[utype]
-        elif leaf in _AGGREGATE_LEAVES:
-            parsed = _parse_aggregate_header(tpi, leaf, p, end)
-            if parsed is not None:
-                _props, _fl, sz, nm = parsed
-                res = nm or f"struct_0x{ti:x}"
-                if sz > 0:
-                    size_cache[ti] = sz
-                elif nm and nm.lower() in defs and defs[nm.lower()][2] > 0:
-                    size_cache[ti] = defs[nm.lower()][2]
-        name_cache[ti] = res
+            size = type_size(struct.unpack_from("<I", tpi, p + 4)[0])
+        elif leaf in _AGGREGATE_LEAVES and (parsed := _parse_aggregate_header(tpi, leaf, p, end)) is not None:
+            size = parsed[2] if parsed[2] > 0 else defs.get(parsed[3], (0, "", 0))[2]
+        size_cache[ti] = size
+        return size
+
+    spelling: set[int] = set()
+
+    def behind_modifiers(ti: int) -> int:
+        """The leaf of a type without its const and volatile."""
+        for _ in range(8):
+            leaf, p, end = record(ti)
+            if leaf != LF_MODIFIER or p + 6 > end:
+                return leaf
+            ti = struct.unpack_from("<I", tpi, p)[0]
+        return 0
+
+    def parameters(ti: int) -> str:
+        leaf, p, end = record(ti)
+        if leaf != LF_ARGLIST or p + 4 > end:
+            return f"type_0x{ti:x}"
+        count = min(struct.unpack_from("<I", tpi, p)[0], (end - p - 4) // 4)
+        args = struct.unpack_from(f"<{count}I", tpi, p + 4)
+        return ", ".join(resolve_type(a) if a else "..." for a in args)
+
+    def resolve_type(ti: int, inner: str = "") -> str:
+        """The type as C++ writes it, around `inner`: `int[2][3]`, `int(*)(float)`, `int(*)[3]`, `int Box::*`.
+
+        The calling convention of a function is not in it."""
+        if ti < ti_begin:
+            return _simple_type_info(ti)[0] + inner
+        if not inner and ti in name_cache:
+            return name_cache[ti]
+        unknown = f"type_0x{ti:x}{inner}"
+        if ti in spelling or len(spelling) > 32:
+            return unknown
+        leaf, p, end = record(ti)
+        res = unknown
+        spelling.add(ti)
+        try:
+            if leaf == LF_MODIFIER and p + 6 <= end:
+                mod_ti, attr = struct.unpack_from("<IH", tpi, p)
+                words = [w for bit, w in ((1, "const"), (2, "volatile")) if attr & bit]
+                if behind_modifiers(mod_ti) == LF_POINTER or mod_ti < ti_begin and mod_ti >> 8 & 0xF:
+                    res = resolve_type(mod_ti, "".join(f" {w}" for w in words) + inner)
+                else:
+                    res = "".join(f"{w} " for w in words) + resolve_type(mod_ti, inner)
+            elif leaf == LF_POINTER and p + 8 <= end:
+                ref_ti, attrs = struct.unpack_from("<II", tpi, p)
+                pmode = (attrs >> 5) & 0x7
+                sym = "&" if pmode == 1 else ("&&" if pmode == 4 else "*")
+                grouped = behind_modifiers(ref_ti) in (LF_ARRAY, LF_PROCEDURE, LF_MFUNCTION)
+                if pmode in (2, 3) and p + 12 <= end:       # to a member
+                    sym = f"{'' if grouped else ' '}{resolve_type(struct.unpack_from('<I', tpi, p + 8)[0])}::*"
+                sym += (" const" if attrs & 0x400 else "") + inner
+                res = resolve_type(ref_ti, f"({sym})" if grouped else sym)
+            elif leaf == LF_ARRAY and p + 8 <= end:
+                elem_ti = struct.unpack_from("<I", tpi, p)[0]
+                byte_sz, esz = type_size(ti), type_size(elem_ti)
+                if esz > 0 and byte_sz > 0 and byte_sz % esz == 0:
+                    dim = f"[{byte_sz // esz}]"
+                else:
+                    dim = f"[{byte_sz}B]" if byte_sz > 0 else "[]"
+                res = resolve_type(elem_ti, inner + dim)
+            elif leaf == LF_BITFIELD and p + 6 <= end:
+                base_ti, blen, bpos = struct.unpack_from("<IBB", tpi, p)
+                res = f"{resolve_type(base_ti)}:{blen} @{bpos}"
+            elif leaf == LF_PROCEDURE and p + 12 <= end:
+                res = resolve_type(struct.unpack_from("<I", tpi, p)[0], f"{inner}({parameters(struct.unpack_from('<I', tpi, p + 8)[0])})")
+            elif leaf == LF_MFUNCTION and p + 20 <= end:
+                rv_ti, _class, this_ti = struct.unpack_from("<III", tpi, p)
+                tleaf, tp, tend = record(this_ti)
+                of = record(struct.unpack_from("<I", tpi, tp)[0]) if tleaf == LF_POINTER and tp + 8 <= tend else (0, 0, 0)
+                const = of[0] == LF_MODIFIER and of[1] + 6 <= of[2] and struct.unpack_from("<H", tpi, of[1] + 4)[0] & 1
+                res = resolve_type(rv_ti, f"{inner}({parameters(struct.unpack_from('<I', tpi, p + 16)[0])}){' const' if const else ''}")
+            elif leaf == LF_ENUM and p + 12 <= end:
+                ename, _ = _read_cstr_bounded(tpi, p + 12, end)
+                res = (ename.strip() or f"enum_0x{ti:x}") + inner
+            elif leaf in _AGGREGATE_LEAVES:
+                parsed = _parse_aggregate_header(tpi, leaf, p, end)
+                if parsed is not None:
+                    res = (parsed[3] or f"struct_0x{ti:x}") + inner
+        finally:
+            spelling.discard(ti)
+        if len(res) > 4000:     # (nor may one grow without end)
+            res = unknown
+        if not inner:
+            name_cache[ti] = res
         return res
 
     def _resolve_anon_aggregate(ti: int) -> tuple[str, int, int] | None:
@@ -1024,7 +1077,10 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
                             continue
                     if mname:
                         mtype = resolve_type(mem_ti)
-                        fields.append((int(off), order, {"offset": f"0x{int(off):x}", "type": mtype, "name": mname}))
+                        entry = {"offset": f"0x{int(off):x}", "type": mtype, "name": mname}
+                        if "::*" in mtype and type_size(mem_ti) > 0:
+                            entry["size"] = type_size(mem_ti)       # its type does not say it
+                        fields.append((int(off), order, entry))
                         order += 1
                 elif sub == LF_STMEMBER and p + 6 <= end:
                     _, p = _read_cstr_bounded(tpi, p + 6, end)
@@ -1052,7 +1108,7 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
         fields.sort(key=lambda item: (item[0], item[1]))
         return bases, [f[2] for f in fields], method_count
 
-    def parse_enum_fieldlist(root_ti: int, *, max_items: int = 512) -> list[dict[str, Any]]:
+    def parse_enum_fieldlist(root_ti: int, *, max_items: int = 65536) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         visited: set[int] = set()
 
@@ -1090,7 +1146,7 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
         return items
 
     out: list[dict[str, Any]] = []
-    for _ti, kind, sz, field_ti, name in sorted(defs.values(), key=lambda x: x[4].lower()):
+    for _ti, kind, sz, field_ti, name in sorted(defs.values(), key=lambda x: (x[4].lower(), x[4])):
         bases, fields, mcnt = parse_fieldlist(field_ti) if field_ti else ([], [], 0)
         # Keep structs/classes that carry real layout info (fields, bases, or non-zero size)
         if not fields and not bases and sz <= 0:
@@ -1103,14 +1159,14 @@ def read_pdb_types(msf: MsfFile, *, ptr_size: int = 4) -> list[dict[str, Any]]:
             "fields": fields,
             "method_count": mcnt or None,
         })
-    for _ti, utype_ti, efield_ti, ename in sorted(enum_defs.values(), key=lambda x: x[3].lower()):
-        if ename.lower() in defs:
+    for _ti, utype_ti, efield_ti, ename in sorted(enum_defs.values(), key=lambda x: (x[3].lower(), x[3])):
+        if ename in defs:
             continue
         enumerators = parse_enum_fieldlist(efield_ti)
         if not enumerators:
             continue
         uname = resolve_type(utype_ti)
-        usz = size_cache.get(utype_ti, 4) or 4
+        usz = type_size(utype_ti) or 4
         out.append({
             "name": ename,
             "kind": "enum",
