@@ -395,7 +395,8 @@ _GNU_LABEL = re.compile(r"^(\"[^\"\\]+\"|[A-Za-z_.$][A-Za-z0-9_.$@]*):\s*(?:(?:/
 _GNU_COMMENT_AFTER_QUOTES = re.compile(r'((?:[^"]|"(?:[^"\\]|\\.)*")*?)\s[#@](?:\s.*)?$')
 _GNU_SECTION = re.compile(r"^\.(?:(?:push)?section\s+(\"[^\"]*\"|[^\s,]+)(.*)|(text|data|bss|rodata)\b.*|(previous|popsection)\b.*)$")
 # GNU objdump / llvm-objdump `-d -r` parser
-_OBJDUMP_FUNC = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+_OBJDUMP_FUNC = re.compile(r"^[0-9a-fA-F]+\s+<(.+)>:\s*$")        # (<??R<lambda_0>@@QEBAHH@Z>: is one name)
+_OBJDUMP_SECTION = re.compile(r"^Disassembly of section (.+):\s*$")
 _OBJDUMP_INSN = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*|[0-9a-fA-F]{4}(?:\s+[0-9a-fA-F]{4})*|[0-9a-fA-F]{8})\s+([a-zA-Z_.].+?)\s*$"
 )
@@ -421,6 +422,11 @@ class CompiledAsm:
     compare: list[str] | None = None    # the rows `same_code` compares: the function, its handlers and their tables
     uncompared: str = ""                # a part that belongs to the function but is not in `compare`
     ignored: tuple[str, ...] = ()       # flags that matter and that the compiler dropped (see `_lost_flags`)
+    # Of a disassembly only: the rows of the function itself in the form `compare` has, those of the other functions in the
+    # file (what a call to one of them means), and the data of the file when these refer to data without a name.
+    code: list[str] | None = None
+    near: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    data: list[str] | None = None
 
 
 @dataclasses.dataclass
@@ -619,16 +625,104 @@ def _symbol_matches(proc_name: str, wanted: str) -> bool:
     return False
 
 
+def _itanium_path(name: str) -> tuple[list[str], bool] | None:
+    """`["Box", "get"]` for `_ZN3Box3getEv`, and whether the function itself is a template. None: not read."""
+    m = re.match(r"_?_Z(L?)(N[rVK]*[RO]?)?", name)
+    if not m:
+        return None
+    at, path, args = m.end(), [], False
+
+    def word(at: int) -> tuple[str, int] | None:
+        d = re.compile(r"\d+").match(name, at)
+        return (name[d.end():d.end() + int(d[0])], d.end() + int(d[0])) if d else None
+
+    while at < len(name):
+        if name[at] == "L":
+            at += 1
+        elif w := word(at):
+            path.append(w[0])
+            at, args = w[1], False
+        elif name[at] == "I" and path:       # template arguments, up to their E
+            depth, at, args = 1, at + 1, True
+            while depth and at < len(name):
+                if w := re.compile(r"L[a-z]n?\d+E").match(name, at):       # a number
+                    at = w.end()
+                    continue
+                if w := word(at):
+                    at = w[1]
+                    continue
+                depth += {"I": 1, "N": 1, "X": 1, "J": 1, "F": 1, "L": 1, "E": -1}.get(name[at], 0)
+                at += 1
+            if not m[2]:
+                break
+        elif m[2] and name[at] == "E":
+            break
+        elif m[2]:
+            return None         # a constructor, an operator, a shortened name
+        else:
+            break
+        if not m[2] and path and name[at:at + 1] != "I":
+            break
+    return (path, args) if path else None
+
+
+def _codewarrior_path(name: str) -> tuple[list[str], bool] | None:
+    """`["Box", "get"]` for CodeWarrior's `get__3BoxFv`, `["f"]` for `f__Fi`."""
+    for cut in re.finditer(r"(?<=[^_])__(?=[FQ\d])", name):
+        at, path = cut.end(), []
+        if q := re.compile(r"Q(\d)").match(name, at):
+            at = q.end()
+        while d := re.compile(r"\d+").match(name, at):
+            path.append(name[d.end():d.end() + int(d[0])])
+            at = d.end() + int(d[0])
+        if len(path) == (int(q[1]) if q else min(len(path), 1)) and re.compile(r"[CV]*F").match(name, at):
+            own = name[:cut.start()]
+            return [*path, re.sub(r"<.*>$", "", own)], own.endswith(">")
+    return None
+
+
+def _path_of(name: str) -> tuple[list[str], bool] | None:
+    """The namespaces and classes a mangled function name stands in and its own name, and whether it is a template."""
+    if name.startswith("?"):
+        parts = name[1:].split("@@", 1)[0].split("@")
+        if parts[0].startswith("?$"):       # (what follows are its arguments, and then perhaps a class)
+            return [parts[0][2:]], True
+        path, args = parts[::-1], False
+    else:
+        found = _itanium_path(name) or _codewarrior_path(name)
+        if not found:
+            return None
+        path, args = found
+    return [p for p in path if not re.match(r"\?A0x|_GLOBAL__N_|@unnamed@", p)], args
+
+
+def _only(symbol: str, fits: list[str]) -> str:
+    """The one of `fits`; the parts GCC and Clang split off a function (`f.cold`, `f.part.0`) do not count beside it."""
+    fits = list(dict.fromkeys(fits))
+    if len(fits) > 1:
+        fits = [n for n in fits if not re.search(r"\.cold(?:\.\d+)?$", n)] or fits
+        fits = [n for n in fits if not any(n.startswith(f"{o}.") for o in fits)]
+    if len(fits) > 1:
+        raise ProbeError(f"symbol {symbol!r} could be any of {len(fits)} functions here: {', '.join(fits[:10])}. "
+                         "Give the full name of one of them as the symbol, or rename the others")
+    return fits[0] if fits else ""
+
+
 def _name_of(symbol: str, names: Iterable[str]) -> str:
-    """The one of `names` that means `symbol`; "" for none. An exact name comes first and a part of a name last, so that
-    `f` is not taken for `_Z4halff` or `__real@3fc00000` when there is an `f`. A handler is only meant by its full name."""
-    known = [n for n in names if n == symbol or not _HANDLER.match(n)]
-    itanium = re.compile(rf"_Z(?:N\w*?)?(?<!\d){len(symbol)}{re.escape(symbol)}")
-    for fits in (lambda n: n == symbol, lambda n: _symbol_matches(n, symbol), lambda n: bool(itanium.match(n)),
-                 lambda n: symbol in n and not re.match(r"__(?:real|xmm|ymm|zmm)@|\?\?_C@", n)):
-        if hit := next((n for n in known if fits(n)), ""):
-            return hit
-    return ""
+    """The one of `names` that means `symbol`; "" for none. An exact name comes first, then a function outside every class
+    and namespace, then one inside or a template, and a part of a name last: `f` is not taken for `_Z4halff`,
+    `__real@3fc00000` or `Box::f` when there is an `f`. A handler is only meant by its full name.
+
+    When several fit equally well, nobody can say which was meant, and it is a ProbeError that names them."""
+    known = [n for n in names if n == symbol or not (_HANDLER.match(n) or _MSVC_FUNCLET.match(n))]
+    if symbol in known:
+        return symbol
+    want = symbol.split("::")
+    paths = {n: _path_of(n) for n in known}
+    itanium = re.compile(rf"_?_Z(?:N\w*?)?(?<!\d){len(symbol)}{re.escape(symbol)}")
+    return (_only(symbol, [n for n in known if (paths[n] == (want, False) if paths[n] else _symbol_matches(n, symbol))])
+            or _only(symbol, [n for n in known if paths[n] and paths[n][0][-len(want):] == want or not paths[n] and itanium.match(n)])
+            or _only(symbol, [n for n in known if symbol in n and not re.match(r"__(?:real|xmm|ymm|zmm)@|\?\?_C@", n)]))
 
 
 def _neutral(rows: list[str], symbol: str) -> list[str]:
@@ -652,6 +746,8 @@ _ROW_NAME = re.compile(r'"((?:[^"\\]|\\.)*)"|' + _NAME_TOKEN.pattern.replace("#'
 # Inline assembly in a listing stands between #APP and #NO_APP. A label there starts no function.
 _GNU_APP = re.compile(r"^(?:#|//|@|;)\s*(NO_)?APP$")
 _MSVC_EQUATE = re.compile(r"^(\S+)\s*=\s*(-?\d+)$")
+# The Xbox 360 compilers write a parameter as `stw r3,a$+4(r1)  ; 136 (88h)` and give its place in the comment only.
+_XENON_HOME = re.compile(r"(?<![^\s,])([^\s,;()+]+\$)(?:\+([0-9a-f]+)(h?))?\(r\d+\)\s*;\s*(\d+) \([0-9a-f]+h\)", re.I)
 _MSVC_COMPARED_DIRECTIVE = re.compile(r"^NPAD\b", re.I)
 _MSVC_CODE_PART = re.compile(r"(?:'[^']*'|[^;'])*")     # up to a comment; a string may hold a semicolon
 _MSVC_SEGMENT = re.compile(r"^(\S+)\s+(SEGMENT|ENDS)\b")
@@ -710,6 +806,11 @@ _BYTE_CONSTANT = re.compile(
 )
 
 
+#: The same for two bytes, but only of instructions that have a single form for it: `cmp` and `add` also have a short one
+#: for a small number, so there -1 and 65535 need not be the same bytes.
+_WORD_CONSTANT = re.compile(r"^((?:mov|test)\s+(?:word ptr\s[^,]+|[abcd]x|[sd]i|[sb]p|r(?:8|9|1[0-5])w)\s*,\s*)(-?\d{1,5})$", re.I)
+
+
 def _compare_form(rows: list[str], labels: dict[str, int]) -> list[str]:
     """Rewrite listing rows so that equal rows mean equal code: a label becomes the number of the row it stands before."""
     return [_NAME_TOKEN.sub(lambda m: f"@{labels[m.group(0)]}" if m.group(0) in labels else m.group(0), r) for r in rows]
@@ -734,16 +835,20 @@ def _msvc_blocks(lines: list[str]) -> list[_Block]:
     in_proc = False
     segment = ""
     equates: dict[str, str] = {}
+    listed: set[str] = set()
     for raw in lines:
         m = _MSVC_CODE_PART.match(raw)
         end = m.end() if m else 0
         code = (raw if raw[end:end + 1] == "'" else raw[:end]).strip()
         if not code:
             continue
+        if in_proc and cur and (m := _XENON_HOME.search(raw)) and m[1] not in listed:
+            value = str(int(m[4]) - int(m[2] or "0", 16 if m[3] else 10))
+            cur.equates[m[1]] = value if cur.equates.get(m[1], value) == value else ""
         if m := _MSVC_PROC.match(code):
             cur, in_proc = _Block(m.group(1), segment, True, equates=equates), True
             out.append(cur)
-            equates = {}
+            equates, listed = {}, set(equates)
         elif _MSVC_ENDP.match(code):
             in_proc = False     # the Xbox 360 compilers write handler code after it, so the block stays open
         elif m := _MSVC_SEGMENT.match(code):
@@ -903,7 +1008,8 @@ def extract_msvc_proc(asm_text: str, symbol: str) -> CompiledAsm:
     asm_text = _new_spelling(asm_text)
     lines = asm_text.replace("\r\n", "\n").splitlines()
     in_proc = False
-    found_name = ""
+    available = [m.group(1) for ln in lines if (m := _MSVC_PROC.match(ln.strip()))]
+    found_name = _name_of(symbol, available)
     raw_block: list[str] = []
     instrs: list[str] = []
 
@@ -911,9 +1017,8 @@ def extract_msvc_proc(asm_text: str, symbol: str) -> CompiledAsm:
         stripped = raw.strip()
         if not in_proc:
             m = _MSVC_PROC.match(stripped)
-            if m and _symbol_matches(m.group(1), symbol):
+            if m and m.group(1) == found_name:
                 in_proc = True
-                found_name = m.group(1)
                 raw_block.append(raw)
             continue
 
@@ -935,7 +1040,6 @@ def extract_msvc_proc(asm_text: str, symbol: str) -> CompiledAsm:
         instrs.append(_norm_row(code).lower())
 
     if not found_name:
-        available = [m.group(1) for ln in lines if (m := _MSVC_PROC.match(ln.strip()))]
         raise ProbeError(f"symbol {symbol!r} not found in MSVC /FA listing (found: {available[:10]})")
 
     return CompiledAsm(found_name, instrs, "\n".join(raw_block), asm_text, *_msvc_compare(lines, found_name))
@@ -1008,8 +1112,8 @@ def _gnu_compare(lines: list[str], symbol: str) -> tuple[list[str], str]:
     return _neutral(out, symbol), f"`{missing[0]}`" if missing else ""
 
 
-def _gnu_functions(lines: list[str]) -> list[str]:
-    """The labels of a GCC/Clang `-S` listing that stand in a section with code, first those outside inline assembly."""
+def _gnu_functions(lines: list[str]) -> tuple[list[str], list[str]]:
+    """The labels of a GCC/Clang `-S` listing that stand in a section with code: those outside inline assembly, and the others."""
     out: list[str] = []
     inline: list[str] = []
     code, before, stack, app = True, True, [], False
@@ -1030,7 +1134,7 @@ def _gnu_functions(lines: list[str]) -> list[str]:
             before = now
         elif code and (m := _GNU_LABEL.match(line)):
             (inline if app else out).append(m[1].strip('"'))
-    return out + inline
+    return out, inline
 
 
 def extract_gnu_proc(asm_text: str, symbol: str) -> CompiledAsm:
@@ -1039,7 +1143,8 @@ def extract_gnu_proc(asm_text: str, symbol: str) -> CompiledAsm:
     in_proc = False
     raw_block: list[str] = []
     instrs: list[str] = []
-    found_name = _name_of(symbol, _gnu_functions(lines))
+    outside, inline = _gnu_functions(lines)
+    found_name = _name_of(symbol, outside) or _name_of(symbol, inline)
     if not found_name:      # inline assembly may leave the section another one than the listing shows
         found_name = _name_of(symbol, [m[1].strip('"') for ln in lines if (m := _GNU_LABEL.match(ln.strip()))])
     app = False
@@ -1074,76 +1179,184 @@ def extract_gnu_proc(asm_text: str, symbol: str) -> CompiledAsm:
     return CompiledAsm(found_name, instrs, "\n".join(raw_block), asm_text, *_gnu_compare(lines, found_name))
 
 
-def extract_objdump_proc(asm_text: str, symbol: str, labels: Iterable[str] = ()) -> CompiledAsm:
+# In the compared rows of a disassembly: a place in another function of the file, `call <<_ZL2f1i>>`.
+_NEAR = re.compile(r"<<(.+?)>>(?!>)")
+_OBJDUMP_PLACE = re.compile(r"^(.*?[\s,])(?:0x)?([0-9a-f]+)\s+<(.+?)(?:\+0x([0-9a-f]+))?>$", re.I)
+# Relocations of a field that counts from its own place. What such an instruction shows is that place, until it is linked.
+_PC_RELATIVE = re.compile(r"PC\d|PCREL|PLT|REL(?:32|24|14)|CALL|JUMP|BR\d|DISP|WPN|IND12W|PREL_LO", re.I)
+_PAGE_RELATIVE = re.compile(r"PG_HI21")
+_PADDING_ROW = re.compile(r"^(?:(?:data16 |cs )*nop[wl]?\b.*|xchg ax, ax|int3|udf #0x0|udf #0|\.(?:long|word|short|byte) (?:0x)?0+)$", re.I)
+_NO_WAY_ON = re.compile(r"^(?:ret[nq]?\b|jmp\b|ud2\b|b(?:\.n)?(?=\s)|br\b|blr\b|bctr\b|bx lr\b|rfi\b)", re.I)
+
+
+@dataclasses.dataclass
+class _Disassembled:
+    """A function of a disassembly: an address, the text shown, and the relocations for each instruction."""
+
+    name: str
+    start: int
+    section: int
+    raw: list[str] = dataclasses.field(default_factory=list)
+    insns: list[tuple[int, str, list[tuple[int, str, str]]]] = dataclasses.field(default_factory=list)
+    end: int = 1 << 64
+    rip: dict[int, str] = dataclasses.field(default_factory=dict)       # the place `[rip + 0x9]` means, by instruction
+
+
+def _disassembled(lines: list[str], inside: set[str]) -> tuple[list[_Disassembled], list[str]]:
+    """The functions of a disassembly in their order, and the names of its sections by number."""
+    out: list[_Disassembled] = []
+    sections: list[str] = [""]
+    open_ = False
+    for raw in lines:
+        line = raw.strip()
+        if m := _OBJDUMP_SECTION.match(line):
+            sections.append(m[1])
+            open_ = False
+        elif m := _OBJDUMP_FUNC.match(line):
+            if not (open_ and (m[1].startswith("$") or m[1] in inside)):       # $ehgcr_0_1: a place in a function with handlers
+                at = int(line.split(None, 1)[0], 16)
+                if out and out[-1].section == len(sections) - 1:
+                    out[-1].end = at if at >= out[-1].start else out[-1].end
+                out.append(_Disassembled(m[1], at, len(sections) - 1))
+                open_ = True
+            out[-1].raw.append(raw)
+        elif open_ and line:
+            out[-1].raw.append(raw)
+            if (m := _OBJDUMP_RELOC.match(raw)) and out[-1].insns:
+                out[-1].insns[-1][2].append((int(line.split(":", 1)[0], 16), m[1].upper(), m[2].strip()))
+            elif not m and (m := _OBJDUMP_INSN.match(raw)):
+                body = m[1].split(";", 1)[0]
+                body = re.sub(r"\s+(?://|@\s|#\s|!\s).*$", "", body).strip()
+                if re.sub(r"\s+<.+>$", "", body).strip():
+                    if "[rip" in body and (place := re.search(r"#\s+(?:0x)?[0-9a-f]+ <(.+)>\s*$", m[1])):
+                        out[-1].rip[len(out[-1].insns)] = place[1]
+                    out[-1].insns.append((int(line.split(":", 1)[0], 16), body, []))
+    return out, sections
+
+
+def _code_rows(f: _Disassembled, functions: list[_Disassembled], sections: list[str], size: int) -> tuple[list[str], dict[int, str], str]:
+    """The rows of `f` so that equal rows mean equal code wherever the function stands in its section: a place in it counts
+    from its start, one in another function has that function's name, and what fills the room after it is left out.
+
+    Also the names of the functions that instructions without a name of their own refer to, by the number of the
+    instruction, and what could not be told."""
+    def home(section: int, at: int) -> str:
+        """The function that holds an address, and the place in it."""
+        g = next((g for g in functions if g.section == section and g.start <= at < g.end), None)
+        return "" if g is None else g.name + (f"+{at - g.start:#x}" if at > g.start else "")
+
+    rows: list[str] = []
+    near: dict[int, str] = {}
+    unknown = ""
+    reached = {0}
+    for i, (at, body, relocs) in enumerate(f.insns):
+        m = _OBJDUMP_PLACE.match(body)
+        following = f.insns[i + 1][0] if i + 1 < len(f.insns) else f.end
+        if m is None:
+            row = re.sub(r"\s+<.+>$", "", body)
+            to = f.rip.get(i, "")
+            if to and not relocs and to.split("+0x")[0] != f.name and any(g.name == to.split("+0x")[0] for g in functions):
+                near[i] = to
+                row = re.sub(r"\[rip[^\]]*\]", lambda _m, to=to: f"[rip <<{to}>>]", row)
+        elif any(_PAGE_RELATIVE.search(kind) for _at, kind, _to in relocs):
+            row = m[1].rstrip(" ,")
+        elif relocs and not any(_PC_RELATIVE.search(kind) for _at, kind, _to in relocs):
+            row = m[1] + m[2]
+            if any(to in sections for _at, _kind, to in relocs) and m[3] != f.name:      # MIPS `jal` to a static function
+                near[i] = m[3] + (f"+0x{m[4]}" if m[4] else "")
+                row = f"{m[1]}<<{near[i]}>>"
+        else:
+            place = int(m[2], 16)
+            if relocs or f.start <= place < f.end:
+                row = f"{m[1]}@{place - f.start:+#x}"
+                if not relocs:
+                    reached.add(place - f.start)
+            elif any(g.name == m[3] for g in functions):
+                near[i] = m[3] + (f"+0x{m[4]}" if m[4] else "")
+                row = f"{m[1]}<<{near[i]}>>"
+            else:
+                row = m[1] + m[2]
+        row = _norm_row(row)
+        for where, kind, to in relocs:
+            to = _MSVC_ANON_NAMESPACE.sub("?A0x", to)
+            s = re.match(r"^(.+?)([+-]0x[0-9a-f]+)?$", to)
+            homes = [n for n, name in enumerate(sections) if n and s and name == s[1]]
+            if homes and not (m and i in near):       # a place in a section of code: what stands there?
+                place = int(s[2] or "0", 16) + (following - where if re.fullmatch(r"R_X86_64_(?:PC|PLT)32", kind) else 0)
+                name = home(homes[0], place) if len(homes) == 1 else ""
+                if len(homes) > 1:
+                    unknown = "the address of a function"
+                elif name:
+                    near[i] = name
+                    to = f"<<{name}>>" if name.split("+0x")[0] != f.name else f"@{place - f.start:+#x}"
+            row += f" {kind} {to}"
+        rows.append(row)
+
+    offsets = [at - f.start for at, _body, _relocs in f.insns]
+    last = len(rows)
+    while last and not f.insns[last - 1][2] and _PADDING_ROW.match(rows[last - 1]) and offsets[last - 1] not in reached - {0}:
+        if size and offsets[last - 1] < size:
+            break
+        last -= 1
+    if not size and last < len(rows) and not (f.end < 1 << 64 and last and _NO_WAY_ON.match(rows[last - 1])):
+        last = len(rows)        # nobody says where it ends, and it may go on into these
+    return rows[:last], near, unknown
+
+
+def extract_objdump_proc(asm_text: str, symbol: str, labels: Iterable[str] = (), sizes: dict[str, int] | None = None) -> CompiledAsm:
     """Extract normalized instructions for `symbol` from GNU `objdump -d -r` or `llvm-objdump -d -r`.
 
-    The disassembly does not tell a label in inline assembly from the next function; `labels` are the known ones."""
+    The disassembly does not tell a label in inline assembly from the next function; `labels` are the known ones. Nor does it
+    tell the end of a function from what fills the room after it; `sizes` are the known sizes of functions."""
     lines = asm_text.replace("\r\n", "\n").splitlines()
-    in_proc = False
-    raw_block: list[str] = []
-    instrs: list[str] = []
-    rows: list[str] = []
-    targets: list[str] = []
     names = [m.group(1) for ln in lines if (m := _OBJDUMP_FUNC.match(ln.strip()))]
     inside = set(labels)
     found_name = _name_of(symbol, [n for n in names if n not in inside]) or _name_of(symbol, names)
-
-    for raw in lines:
-        fm = _OBJDUMP_FUNC.match(raw.strip())
-        if fm:
-            if in_proc and not fm.group(1).startswith("$") and fm.group(1) not in inside:       # $ehgcr_0_1: a place in a function with handlers
-                break
-            if in_proc or (found_name and fm.group(1) == found_name):
-                in_proc = True
-                raw_block.append(raw)
-            continue
-        if not in_proc:
-            continue
-        if not raw.strip():
-            continue
-        raw_block.append(raw)
-        rm = _OBJDUMP_RELOC.match(raw)
-        if rm and instrs:
-            rtype, target = rm.group(1).upper(), _MSVC_ANON_NAMESPACE.sub("?A0x", rm.group(2).strip())
-            rows[-1] += f" {rtype} {target}"
-            targets.append(target)
-            if "SDA21" in rtype and "@sda21(r2)" not in instrs[-1]:
-                instrs[-1] = f"{instrs[-1]} {target}@sda21(r2)".strip()
-            elif "GPREL" in rtype and "$gp" not in instrs[-1]:
-                instrs[-1] = f"{instrs[-1]} {target}($gp)".strip()
-            elif target and target.lower() not in instrs[-1]:
-                instrs[-1] = f"{instrs[-1]} {target.lower()}".strip()
-            continue
-        im = _OBJDUMP_INSN.match(raw)
-        if im:
-            body = im.group(1).split(";", 1)[0]
-            body = re.sub(r"\s+(?://|@\s|#\s|!\s).*$", "", body).strip()
-            body = re.sub(r"\s+<[^>]+>$", "", body).strip()
-            if not body:
-                continue
-            rows.append(_norm_row(body))
-            instrs.append(rows[-1].lower())
-
     if not found_name:
         raise ProbeError(f"symbol {symbol!r} not found in objdump output (found: {names[:10]})")
-    # Jump targets are already addresses here, so there are no labels to place.
-    asm = CompiledAsm(found_name, instrs, "\n".join(raw_block), asm_text, rows)
+    functions, sections = _disassembled(lines, inside - {found_name})
+    f = next(g for g in functions if g.name == found_name)
+    rows, near, unknown = _code_rows(f, functions, sections, (sizes or {}).get(found_name, 0))
+
+    instrs: list[str] = []
+    for i, (_at, body, relocs) in enumerate(f.insns):
+        text = _norm_row(re.sub(r"\s+<.+>$", "", body)).lower()
+        for _at, rtype, to in relocs:
+            target = _MSVC_ANON_NAMESPACE.sub("?A0x", to)
+            if "SDA21" in rtype and "@sda21(r2)" not in text:
+                text = f"{text} {target}@sda21(r2)".strip()
+            elif "GPREL" in rtype and "$gp" not in text:
+                text = f"{text} {target}($gp)".strip()
+            elif target and target.lower() not in text:
+                text = f"{text} {target.lower()}".strip()
+        if near.get(i, f.name).split("+0x")[0] != f.name:
+            text = f"{text} {near[i].lower()}"
+        instrs.append(text)
+    targets = [_MSVC_ANON_NAMESPACE.sub("?A0x", to) for _at, _body, relocs in f.insns for _r, _kind, to in relocs]
+
+    asm = CompiledAsm(found_name, instrs, "\n".join(f.raw), asm_text, rows)
+    asm.uncompared = unknown
     if any(_TABLE_JUMP.match(r) for r in rows):
         asm.uncompared = "a jump table"
     elif any(_UNNAMED_DATA.match(t) for t in targets):
         asm.uncompared = "a constant"
     if not found_name.endswith(".cold") and any(t.startswith((f"{found_name}.cold", ".text.unlikely")) for t in targets):
         if f"<{found_name}.cold>:" in asm_text:
-            cold = extract_objdump_proc(asm_text, f"{found_name}.cold")
+            cold = extract_objdump_proc(asm_text, f"{found_name}.cold", (), sizes)
             asm.compare = [*rows, "-- cold", *(cold.compare or [])]
             asm.uncompared = asm.uncompared or cold.uncompared
         else:
             asm.uncompared = "a part of the function in another section"
+    # (the constants of a function are named .LCPI<number of the function>_0, .LCPI.._1 and so on)
+    asm.code = [re.sub(r"\.LCPI\d+_", ".LCPI_", r) for r in _neutral(rows, found_name)]
+    for g in functions:
+        if g.name not in (found_name, *asm.near):
+            asm.near[g.name] = _code_rows(g, functions, sections, (sizes or {}).get(g.name, 0))[0]
     # A handler has the name of the function it was written in, and that may be one inlined here. So as with the data of
     # the file, all of them are compared.
     for name in dict.fromkeys(names) if not _HANDLER.match(found_name) else ():
         if _HANDLER.match(name):
-            part = extract_objdump_proc(asm_text, name, labels)
+            part = extract_objdump_proc(asm_text, name, labels, sizes)
             asm.compare = [*(asm.compare or []), "-- handler", *(part.compare or [])]
             asm.uncompared = asm.uncompared or part.uncompared
     asm.compare = _neutral(asm.compare or [], found_name)
@@ -1154,7 +1367,7 @@ def extract_mwcc_proc(asm_text: str, symbol: str) -> CompiledAsm:
     """Extract normalized instructions from CodeWarrior PPC (`mwcceppc -S` or `-dis`) output."""
     lines = asm_text.replace("\r\n", "\n").splitlines()
     in_proc = False
-    found_name = ""
+    found_name = _name_of(symbol, [m[1] or m[2] for ln in lines if (m := _MWCC_FUNC.match(ln.strip())) and (m[1] or m[2])[0] != "."])
     raw_block: list[str] = []
     instrs: list[str] = []
     rows: list[str] = []
@@ -1167,9 +1380,8 @@ def extract_mwcc_proc(asm_text: str, symbol: str) -> CompiledAsm:
             cand = fm.group(1) or fm.group(2) or ""
             if in_proc and not cand.startswith("."):
                 break
-            if not in_proc and (_symbol_matches(cand, symbol) or symbol in cand):
+            if not in_proc and found_name and cand == found_name:
                 in_proc = True
-                found_name = cand
                 raw_block.append(raw)
             elif in_proc:
                 labels[cand] = len(rows)
@@ -1253,9 +1465,9 @@ def extract_borland_proc(asm_text: str, symbol: str) -> CompiledAsm:
             cur.rows.append(code)
 
     procs = {b.name: _borland_name(b.name) for b in blocks.values() if b.is_code}
-    found = (next((p for p, name in procs.items() if symbol in (p, name)), "")
-             or next((p for p, name in procs.items() if f"::{name}".endswith(f"::{symbol}")), "")
-             or next((p for p, name in procs.items() if name == symbol.upper()), ""))      # __pascal
+    found = (symbol if symbol in procs else _only(symbol, [p for p, name in procs.items() if name == symbol])
+             or _only(symbol, [p for p, name in procs.items() if f"::{name}".endswith(f"::{symbol}")])
+             or _only(symbol, [p for p, name in procs.items() if name == symbol.upper()]))      # __pascal
     if not found:
         raise ProbeError(f"symbol {symbol!r} not found in Borland C++ -S listing (found: {list(procs.values())[:10]})")
 
@@ -1349,9 +1561,48 @@ def _objdump_extra_args(dis_cmd: list[str], tc: tcm.Toolchain) -> list[str]:
     return ["-M", "intel"]
 
 
-def _elf_data_rows(data: bytes) -> tuple[list[str], bool, set[str]]:
+def _elf_functions(data: bytes) -> dict[str, tuple[int, int, int]]:
+    """The section, start and size of each function of an ELF object. One whose name stands for two is left out."""
+    wide, end = data[4] == 2, "<" if data[5] == 1 else ">"
+    shoff, = struct.unpack_from(end + ("Q" if wide else "I"), data, 40 if wide else 32)
+    shsize, count = struct.unpack_from(end + "2H", data, 58 if wide else 46)
+    heads = [struct.unpack_from(end + ("2I4Q2I2Q" if wide else "10I"), data, shoff + i * shsize) for i in range(count)]
+    out: dict[str, tuple[int, int, int]] = {}
+    twice: set[str] = set()
+    for h in heads:
+        for at in range(h[4], h[4] + h[5], h[9]) if h[1] == 2 else ():
+            if wide:
+                name, info, _other, home, value, size = struct.unpack_from(end + "IBBHQQ", data, at)
+            else:
+                name, value, size, info, _other, home = struct.unpack_from(end + "3I2BH", data, at)
+            if name and info & 15 == 2 and home < count:
+                start = heads[h[6]][4] + name
+                text = data[start:data.index(b"\0", start)].decode("utf-8", "replace")
+                if text in out:
+                    twice.add(text)
+                out[text] = (home, value, size)
+    return {n: v for n, v in out.items() if n not in twice}
+
+
+def _function_sizes(obj_path: pathlib.Path) -> dict[str, int]:
+    """What an ELF object says about the size of its functions. (COFF says nothing.)"""
+    try:
+        data = obj_path.read_bytes()
+        return {n: size for n, (_home, _at, size) in _elf_functions(data).items()} if data[:4] == b"\x7fELF" else {}
+    except (OSError, struct.error, LookupError, ValueError):
+        return {}       # `_add_object_data` says that the file cannot be read
+
+
+# Relocations with an addend, by machine: those of an address, and those of a distance from their own place.
+_ELF_ADDRESS = {62: ((1, 10, 11), (2, 4, 24)), 183: ((257, 258), (260, 261)), 20: ((1,), (26,))}      # x64, ARM64, PowerPC
+
+
+def _elf_data_rows(data: bytes, symbol: str = "", const_apart: bool = True) -> tuple[list[str], bool, set[str]]:
     """The data sections of an ELF object with their relocations and symbols, whether it holds exception tables, and the names
-    of its constants. The first value of a variable is no part of the code of a function that uses it; a constant is."""
+    of its constants. The first value of a variable is no part of the code of a function that uses it; a constant is.
+
+    `const_apart`: whether the compiler puts constants in sections of their own. If not, nobody can tell them from variables,
+    and all that has a value counts. A place in the code is given by the function it is in, or from the start of `symbol`."""
     wide, end = data[4] == 2, "<" if data[5] == 1 else ">"
     shoff, = struct.unpack_from(end + ("Q" if wide else "I"), data, 40 if wide else 32)
     shsize, count, names_at = struct.unpack_from(end + "3H", data, 58 if wide else 46)
@@ -1368,6 +1619,20 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool, set[str]]:
     kept = {i for i, h in enumerate(heads) if h[1] in (1, 8) and h[2] & 2 and not h[2] & 4}     # loaded, not code
     rows = [f"{names[i]} {heads[i][5]} {body(heads[i]).hex()}" for i in sorted(kept)]
     constants: set[str] = set()
+    functions = _elf_functions(data)
+    address, distance = _ELF_ADDRESS.get(struct.unpack_from(end + "H", data, 18)[0], ((), ()))
+
+    def in_code(home: int, kind: int, value: int, addend: int) -> str:
+        """Which code an entry of a table points to, if it says so with the place in a section."""
+        at = value + addend
+        if kind in distance and functions.get(symbol, (-1,))[0] == home:
+            return f"@{at - functions[symbol][1]:+#x}"
+        if kind in address:
+            for name, (where, start, size) in functions.items():
+                if where == home and start <= at < start + max(size, 1):
+                    return f"<<{name}{f'+{at - start:#x}' if at > start else ''}>>"
+        return ""
+
     for h in heads:
         if h[1] == 2:       # symbols
             for at in range(0, h[5], h[9]):
@@ -1377,7 +1642,7 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool, set[str]]:
                     name, value, _size, _info, _other, home = struct.unpack_from(end + "IIIBBH", body(h), at)
                 if home in kept:
                     rows.append(f"{text(h[6], name)} = {names[home]}+{value}")
-                    if name and (not heads[home][2] & 1 or names[home].startswith(".data.rel.ro")):     # read-only
+                    if name and (not heads[home][2] & 1 or names[home].startswith(".data.rel.ro") or not const_apart and heads[home][1] == 1):
                         constants.add(text(h[6], name))
         elif h[1] in (4, 9) and h[7] in kept:       # relocations of a kept section
             symtab = heads[h[6]]
@@ -1387,7 +1652,14 @@ def _elf_data_rows(data: bytes) -> tuple[list[str], bool, set[str]]:
                 sym_name, = struct.unpack_from(end + "I", body(symtab), sym * symtab[9])
                 kind = entry[1] & (0xFFFFFFFF if wide else 0xFF)
                 home, = struct.unpack_from(end + "H", body(symtab), sym * symtab[9] + (6 if wide else 14))
-                label = text(symtab[6], sym_name) or (names[home] if home < count else str(home))
+                label = text(symtab[6], sym_name)
+                if not label and len(entry) > 2 and home < count and heads[home][2] & 4:       # code
+                    value, = struct.unpack_from(end + ("Q" if wide else "I"), body(symtab), sym * symtab[9] + (8 if wide else 4))
+                    signed = entry[2] - (1 << (64 if wide else 32)) if entry[2] >> (63 if wide else 31) else entry[2]
+                    if place := in_code(home, kind, value, signed):
+                        rows.append(f"{names[h[7]]}+{entry[0]} {kind} {place}")
+                        continue
+                label = label or (names[home] if home < count else str(home))
                 rows.append(f"{names[h[7]]}+{entry[0]} {kind} {label} {entry[2:]}")
     return rows, any(re.match(r"^(?:extab|\.gcc_except_table)", n) for n in names), constants
 
@@ -1484,15 +1756,16 @@ def _named_in(rows: list[str]) -> set[str]:
     return words | {re.sub(r"(?:[-+]0x[0-9a-f]+)?(?:@(?:ha|h|l|sda21))?(?:[-+]0x[0-9a-f]+)?$", "", w) for w in words}
 
 
-def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
+def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path, const_apart: bool = True) -> CompiledAsm:
     """Complete a disassembly, which shows code only, with the data of the object file it was made from.
 
     Which bytes belong to this function is not worked out: when it needs any, all of the file's data is compared.
+    `const_apart`: see `_elf_data_rows`.
     """
     try:
         data = obj_path.read_bytes()
         if data[:4] == b"\x7fELF":
-            rows, has_handlers, constants = _elf_data_rows(data)
+            rows, has_handlers, constants = _elf_data_rows(data, asm.symbol, const_apart)
         elif data[:2] in (b"\x64\x86", b"\x4c\x01"):      # x64 and x86
             rows, has_handlers, constants = _coff_data_rows(data)
         elif (data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") and b"__gcc_except_tab" not in data and not asm.uncompared
@@ -1503,7 +1776,7 @@ def _add_object_data(asm: CompiledAsm, obj_path: pathlib.Path) -> CompiledAsm:
     except (OSError, struct.error, LookupError, ValueError, ZeroDivisionError):
         asm.uncompared = "the data of the object file"
         return asm
-    rows = _neutral(rows, asm.symbol)
+    rows = asm.data = _neutral(rows, asm.symbol)
     if (has_handlers or asm.uncompared in ("a jump table", "a constant")
             or not _named_in(asm.compare or []).isdisjoint(_neutral(sorted(constants), asm.symbol))):
         asm.compare = [*(asm.compare or []), "-- data", *rows]
@@ -1684,7 +1957,7 @@ def _compile_side(
                 dp = subprocess.run([*dis, "-d", "-r", *dargs, obj_path.name], **run_kw)
                 if dp.returncode != 0 or not dp.stdout.strip():
                     raise ProbeError(f"{tc.driver} disassemble failed for {tag}: {_sanitize_error(dp.stderr or dp.stdout, work)[:400]}")
-                return _add_object_data(extract_objdump_proc(dp.stdout, symbol, _inline_labels(obj_path)), obj_path)
+                return _add_object_data(extract_objdump_proc(dp.stdout, symbol, _inline_labels(obj_path), _function_sizes(obj_path)), obj_path)
         cmd = [*wrap, tc.compiler, "-S", "-o", str(asm_path), *flag_tokens, str(src_path)]
         p = subprocess.run(cmd, **run_kw)
         if p.returncode != 0 or not asm_path.is_file():
@@ -1700,16 +1973,18 @@ def _compile_side(
         if p.returncode != 0 or not obj_path.is_file():
             msg = _sanitize_error((p.stdout or "") + "\n" + (p.stderr or ""), work)
             raise ProbeError(f"MWCC compile failed for {tag} (exit {p.returncode}): {msg}")
+        # The GameCube compilers put `extern const int t[]` in .data, among the variables. Those for the Wii do not.
+        const_apart = "wii" in tc.id
         dis = _find_disassembler(tc)
         if dis:
             dp = subprocess.run([*dis, "-d", "-r", obj_path.name], **run_kw)
             if dp.returncode == 0 and dp.stdout.strip():
-                return _add_object_data(extract_objdump_proc(dp.stdout, symbol), obj_path)
+                return _add_object_data(extract_objdump_proc(dp.stdout, symbol, (), _function_sizes(obj_path)), obj_path, const_apart)
         # Fallback: CodeWarrior built-in disassembler `-dis`
         dp = subprocess.run([*wrap, tc.compiler, "-dis", obj_path.name], **run_kw)
         if dp.returncode != 0:
             raise ProbeError(f"MWCC disassemble failed for {tag}: {_sanitize_error(dp.stderr or dp.stdout, work)[:400]}")
-        return _add_object_data(extract_mwcc_proc(dp.stdout, symbol), obj_path)
+        return _add_object_data(extract_mwcc_proc(dp.stdout, symbol), obj_path, const_apart)
 
     if tc.driver == "agbcc":
         # GBA pret/agbcc (GCC 2.95 Thumb C compiler): optional cpp -> agbcc -> arm-none-eabi-as -> objdump
@@ -1736,7 +2011,7 @@ def _compile_side(
             dp = subprocess.run([*dis, "-d", "-r", obj_path.name], **run_kw)
             if dp.returncode != 0 or not dp.stdout.strip():
                 raise ProbeError(f"agbcc disassemble failed for {tag}: {_sanitize_error(dp.stderr or dp.stdout, work)[:400]}")
-            return _add_object_data(extract_objdump_proc(dp.stdout, symbol), obj_path)
+            return _add_object_data(extract_objdump_proc(dp.stdout, symbol, (), _function_sizes(obj_path)), obj_path)
         return extract_gnu_proc(asm_path.read_text(encoding="utf-8", errors="replace"), symbol)
 
     if tc.driver == "ido":
@@ -1752,7 +2027,7 @@ def _compile_side(
         dp = subprocess.run([*dis, "-d", "-r", obj_path.name], **run_kw)
         if dp.returncode != 0 or not dp.stdout.strip():
             raise ProbeError(f"IDO disassemble failed for {tag}: {_sanitize_error(dp.stderr or dp.stdout, work)[:400]}")
-        return _add_object_data(extract_objdump_proc(dp.stdout, symbol), obj_path)
+        return _add_object_data(extract_objdump_proc(dp.stdout, symbol, (), _function_sizes(obj_path)), obj_path)
 
     if tc.driver == "borland":
         cmd = [*wrap, tc.compiler, "-S", *(f"-I{d}" for d in tc.include_dirs), *flag_tokens, f"-o{asm_path.name}", src_path.name]
@@ -1801,7 +2076,9 @@ def _neutral_labels(instructions: list[str]) -> list[str]:
 
 
 def _unsigned_bytes(rows: list[str]) -> list[str]:
-    return [_BYTE_CONSTANT.sub(lambda m: m[1] + (str(int(m[2]) % 256) if -128 <= int(m[2]) <= 255 else m[2]), r) for r in rows]
+    """The constants of one and of two bytes without a sign."""
+    rows = [_BYTE_CONSTANT.sub(lambda m: m[1] + (str(int(m[2]) % 256) if -128 <= int(m[2]) <= 255 else m[2]), r) for r in rows]
+    return [_WORD_CONSTANT.sub(lambda m: m[1] + (str(int(m[2]) % 65536) if -32768 <= int(m[2]) <= 65535 else m[2]), r) for r in rows]
 
 
 def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
@@ -1817,20 +2094,83 @@ def same_code(a_asm: CompiledAsm, b_asm: CompiledAsm) -> bool:
 
     Not compared:
     - the first value of a variable. It is no part of the code that uses it. (Where it has no name in the compiler's output
-      it is compared all the same.) Borland C++ does not say which data is constant, so there no data with a name is compared;
-    - other functions, also those it calls or whose address it takes, in the same source or not;
+      it is compared all the same, and the GameCube compilers put constants among the variables, so there both are.) Borland
+      C++ does not say which data is constant, so there no data with a name is compared;
+    - other functions, also those it calls or whose address it takes, in the same source or not. Which function that is does
+      count, by its name. In a disassembly a static function may have another name if its code is the same (`_same_rows`);
+    - where the function stands in the file, and what fills the room after it;
     - names of labels and of locals on the stack, and numbers the compiler puts in names. These may differ;
-    - the sign of a constant stored in one byte: MSVC prints `-1` for one source and `255` for another.
+    - the sign of a constant stored in one or two bytes: MSVC prints `-1` for one source and `255` for another.
 
     False means "not shown to be the same", not "different". It is also the answer when a part listed above is not in the
     compiler's output (`CompiledAsm.uncompared` names it), or when an argument was not made from a compiler's output.
     """
     if a_asm.compare is None or b_asm.compare is None or a_asm.uncompared or b_asm.uncompared:
         return False
-    return a_asm.compare == b_asm.compare or _unsigned_bytes(a_asm.compare) == _unsigned_bytes(b_asm.compare)
+    return bool(_same_rows(a_asm.compare, b_asm.compare, a_asm, b_asm))
 
 
 _same_code = same_code      # the name before it was public
+
+
+def _same_rows(a_rows: list[str], b_rows: list[str], a: CompiledAsm, b: CompiledAsm) -> bool | None:
+    """Whether two lists of compared rows are the same code. None: it cannot be told.
+
+    They are when they read the same. In a disassembly the name of another function of the file may differ too, if that
+    function was only renamed: neither file has one of the other name, and both have the same code. (A function of the same
+    name on both sides is taken for the same one, as everywhere: other functions are not compared.)"""
+    a_rows, b_rows = _unsigned_bytes(a_rows), _unsigned_bytes(b_rows)
+    if a_rows == b_rows:
+        return True
+    renamed: dict[str, str] = {}
+
+    def renames(x_rows: list[str], y_rows: list[str]) -> list[tuple[str, str]] | None:
+        if len(x_rows) != len(y_rows):
+            return None
+        out = []
+        for x, y in zip(x_rows, y_rows):
+            if x != y:
+                if _NEAR.sub("", x) != _NEAR.sub("", y):
+                    return None
+                for one, two in zip(_NEAR.findall(x), _NEAR.findall(y)):
+                    (one, _, at), (two, _, there) = one.partition("+0x"), two.partition("+0x")
+                    if at != there:
+                        return None
+                    out.append((one, two))
+            else:
+                out += [(n, n) for n in (t.partition("+0x")[0] for t in _NEAR.findall(x))]
+        return out
+
+    todo = renames(a_rows, b_rows)
+    known = True
+    while todo:
+        one, two = todo.pop()
+        if renamed.get(one, two) != two or any(v == two and k != one for k, v in renamed.items()):
+            return False
+        if one in renamed or one == two:
+            renamed[one] = two
+            continue
+        renamed[one] = two
+        if one in b.near or two in a.near or one not in a.near or two not in b.near:
+            return False
+        more = renames(_unsigned_bytes(a.near[one]), _unsigned_bytes(b.near[two]))
+        if more is None:
+            return False
+        todo += more
+        if any(_TABLE_JUMP.match(r) or re.search(r" (?:R|IMAGE_REL)_\w+ [.@$]", r) for r in a.near[one]):
+            known = known and a.data is not None and a.data == b.data       # its constants have no name
+    if todo is None:
+        return False
+    return True if known else None
+
+
+def code_differs(a: CompiledAsm, b: CompiledAsm) -> bool:
+    """Whether the instructions of A and B differ, and are shown to. Neither this nor `same_code` holds where it cannot be told.
+
+    The rows of a disassembly show addresses, which change when something before the function does. Those are no difference."""
+    if a.code is None or b.code is None:
+        return a.instructions != b.instructions and not same_code(a, b)
+    return a.instructions != b.instructions and _same_rows(a.code, b.code, a, b) is False
 
 
 _LIMIT = threading.local()
@@ -1874,6 +2214,11 @@ def _time_limit(seconds: float):
         signal.signal(signal.SIGALRM, old)
 
 
+def _reads_differently(a: CompiledAsm, b: CompiledAsm) -> bool:
+    """Whether the instructions shown differ in more than the addresses of a disassembly."""
+    return a.instructions != b.instructions if a.code is None or b.code is None else code_differs(a, b)
+
+
 def tells_apart(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> bool:
     """Whether a test that passed for A and B fails with the two sides swapped.
 
@@ -1895,7 +2240,7 @@ def _eval_expect(expect: dict[str, Any], a: CompiledAsm, b: CompiledAsm) -> tupl
         ))
     elif expect.get("asm_differs", True):
         # Rows that read differently are no difference when they are shown to be the same code (label numbers, -1 for 255).
-        passed = a.instructions != b.instructions and not same_code(a, b)
+        passed = code_differs(a, b)
         if not passed and expect.get("allow_metadata_diff"):
             passed = asm_differs
         checks.append(CheckResult(
@@ -2031,7 +2376,7 @@ def verify_probe(doc: dict[str, Any], registry: dict[str, tcm.Toolchain]) -> Pro
             apart = all_ok and tells_apart(pr["expect"], a_asm, b_asm)
     except ProbeError as e:
         return ProbeRun(ok=False, probe_id=doc["id"], title=doc["title"], toolchain=tc.id, compiler_version=tc.version, symbol=symbol,
-                        asm_differs=(a_asm.instructions != b_asm.instructions), a_instructions=a_asm.instructions,
+                        asm_differs=_reads_differently(a_asm, b_asm), a_instructions=a_asm.instructions,
                         b_instructions=b_asm.instructions, checks=[], error=str(e), a_asm=a_asm, b_asm=b_asm)
     return ProbeRun(
         ok=all_ok,
@@ -2041,7 +2386,7 @@ def verify_probe(doc: dict[str, Any], registry: dict[str, tcm.Toolchain]) -> Pro
         toolchain=tc.id,
         compiler_version=tc.version,
         symbol=symbol,
-        asm_differs=(a_asm.instructions != b_asm.instructions),
+        asm_differs=_reads_differently(a_asm, b_asm),
         a_instructions=a_asm.instructions,
         b_instructions=b_asm.instructions,
         checks=checks,
@@ -2132,7 +2477,7 @@ def compile_ab_preview(
         "driver": tc.driver,
         "compiler_version": tc.version,
         "symbol": symbol,
-        "asm_differs": (a_asm.instructions != b_asm.instructions),
+        "asm_differs": _reads_differently(a_asm, b_asm),
         "asm_same": same_code(a_asm, b_asm),
         "a_instructions": a_clean,
         "b_instructions": b_clean,
