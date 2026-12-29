@@ -30,7 +30,7 @@ Server and client fixes from an audit of the whole project. Update both. Rules a
 ### Comparing compiled code
 - **The function you named is the one compared.** Where the file had another function with a similar name (`half` for `f`, `Box::get` for `get`, an overload), that one could be taken. An exact name now comes first, and several equal fits are an error that lists them. `Box::get` works as a symbol.
 - **Where a function stands in the file no longer counts.** Branch targets in a disassembly are counted from its start, so code added in front of it is no difference.
-- Calls to another static function are a difference on Clang and GCC too; a static function that was only renamed is not.
+- Calls to another static function are a difference on Clang and GCC too; a static function that was only renamed is not, where there is a disassembler for the target.
 - A changed constant table is seen on CodeWarrior for the GameCube. It puts constants among the variables, so a changed first value of a variable is no longer called the same code there.
 - 16-bit constants: `-1` and `65535` are the same for `mov` and `test`. Lambdas and the parameters of Xbox 360 `/Od` code are read correctly.
 

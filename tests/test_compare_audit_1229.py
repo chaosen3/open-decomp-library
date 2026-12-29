@@ -1,8 +1,10 @@
 """Faults an audit of the A/B comparison and of the PDB reader found on 29 December 2026. Every listing here is made up."""
+import contextlib
 import pathlib
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from odl import pdb_reader, probe, toolchains
 
@@ -347,15 +349,20 @@ class WithACompiler(unittest.TestCase):
         found = [t for t in toolchains.discover_toolchains().values() if t.id in ("x64/clang", "aarch64/clang")]
         if not found:
             self.skipTest("no clang here")
-        for tc in found:
-            with self.subTest(tc.id), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        # Without a disassembler for the target the listing is compared. It has no code of the other functions, so there a
+        # renamed static function is not shown to be the same.
+        for tc, listing in [(tc, listing) for tc in found for listing in (False, True)]:
+            if not listing and (tc.parser != "objdump" or not probe._find_disassembler(tc)):
+                continue
+            with (self.subTest(tc.id, listing=listing), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td,
+                  mock.patch.object(probe, "_find_disassembler", return_value=[]) if listing else contextlib.nullcontext()):
                 def one(source, tag, tc=tc, td=td):
                     return probe._compile_side(tc, source, "-O2", "probe_fn", tag, pathlib.Path(td), lang="cpp")
                 a = one(self.HELPERS.format("one") + "int probe_fn(int a) { return one(a) + two(a); }", "side_a")
                 renamed = one(self.HELPERS.format("uno") + "int probe_fn(int a) { return uno(a) + two(a); }", "side_b")
                 other = one(self.HELPERS.format("one") + "int probe_fn(int a) { return two(a) + two(a + 1); }", "side_b")
                 moved = one("int before(int a) { return a / 7; } " + self.HELPERS.format("one") + "int probe_fn(int a) { return one(a) + two(a); }", "side_b")
-                self.assertTrue(probe.same_code(a, renamed))
+                self.assertEqual(probe.same_code(a, renamed), not listing)
                 self.assertFalse(probe.same_code(a, other))
                 self.assertFalse(probe.code_differs(a, moved))
 
