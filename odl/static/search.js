@@ -1,7 +1,8 @@
 /* Client-side zero-leak multi-ISA diff analyzer for The Open Decompilation Library (/search).
    Strict CSP (script-src 'self'), zero external dependencies, strict DOM construction (textContent only).
-   The pasted diff NEVER leaves the browser: only fixed ISA vocabulary words and identifiers
-   that already exist in /api/v1/search_terms are posted to /api/v1/find_fix. */
+   The pasted diff NEVER leaves the browser: only fixed ISA vocabulary words, identifiers that already
+   exist in /api/v1/search_terms, and ids of library rules are posted to /api/v1/find_fix. Those rules are
+   found here: they name the instructions that differ (nearByInstructions). */
 (function () {
   "use strict";
 
@@ -23,9 +24,12 @@
 
   var MAX_PATTERNS_SENT = 4;
   var MAX_TERMS_SENT = 30;
+  var MAX_NEAR_SENT = 60;
 
-  var RE_ADDR = /^\s*(?:(?:0x)?[0-9a-f]{1,16}h?:|(?:0x)?[0-9a-f]{4,16}h?)\s+/i;
-  var RE_BYTES = /^(?:[0-9a-f]{2}\s+){1,15}(?=[a-z])/i;
+  // Keep in step with _ADDR, _BYTES and _HEX_H in odl/diff.py: `fadd` and `adde` are instructions, not addresses
+  var RE_ADDR = /^\s*(?:(?:0x)?[0-9a-f]{1,16}h?:|[.\w$]+:(?:0x)?[0-9a-f]{8,16}h?|(?=\S*\d|\S{8})(?:0x)?[0-9a-f]{4,16}h?)\s+/i;
+  var RE_BYTES = /^(?!b[acf]\s+[^\s]{3})(?:(?:[0-9a-f]{2}\s+){1,15}|(?=\S*\d)[0-9a-f]{8}\s+|(?=\S*\d)[0-9a-f]{4}\s+(?:[0-9a-f]{4}\s+)?)(?=[a-z])/i;
+  var RE_HEX_H = /(^|[^\w$?@.])0*([0-9][0-9a-f]*|0[a-f][0-9a-f]*)h\b/gi; // no lookbehind: older Safari cannot read it
   var RE_MNEM = /^[a-z][a-z0-9._]{1,13}\b/;
   var RE_ORIG = /^\s*(?:orig(?:inal)?|expected|target|game|exe|left)\s*[:|]\s*/i;
   var RE_NEW = /^\s*(?:comp(?:iled)?|yours?|ours?|mine|actual|base|obj|right)\s*[:|]\s*/i;
@@ -138,6 +142,9 @@
   var autoPats = new Set();
   var lastReasons = {};
   var lastTerms = [];
+  var lastInstructions = [];
+  var wordTables = {};      // /api/v1/instruction_words, by ISA pack and toolchain
+  var querySeq = 0;
   var debounceTimer = null;
 
   function compileRe(pat, flags) {
@@ -148,11 +155,15 @@
     }
   }
 
-  function hydratePack(raw) {
+  function hydratePack(raw, mnemonics) {
     var a = raw.asm || {};
+    var m = mnemonics || { names: {}, alias: {}, same: {} };
+    var arch = raw.arch || "any";
     return {
       id: raw.id,
-      arch: raw.arch || "any",
+      arch: arch,
+      mnemonics: new Set((m.names[m.alias[arch] || arch] || "").split(" ").filter(Boolean)),
+      sameMnemonic: m.same,
       description: raw.description || "",
       symptoms: raw.symptoms || [],
       patterns: raw.patterns || [],
@@ -184,7 +195,8 @@
     if (!raw || /^[#;@]|^\/\//.test(raw)) return null;
     var t = raw.split(";")[0].replace(/\s+(?:#\s|\/\/|@\s).*$/, "").trim();
     if (!t) return null;
-    t = t.replace(RE_ADDR, "").replace(RE_BYTES, "").trim().toLowerCase().replace(/\s+/g, " ");
+    t = t.replace(RE_ADDR, "").replace(RE_BYTES, "").trim().toLowerCase();
+    t = t.replace(RE_HEX_H, function (_all, before, hex) { return before + "0x" + hex.replace(/^0+(?=.)/, ""); }).replace(/\s+/g, " ");
     var m = RE_MNEM.exec(t);
     if (!m) return null;
     var mn = m[0];
@@ -481,7 +493,7 @@
       if (mn) {
         if (Array.isArray(args)) {
           text = (mn + " " + args.map(function (a) {
-            return (a && typeof a === "object") ? (a.formatted || a.value || a.text || "") : String(a || "");
+            return (a && typeof a === "object") ? String(a.formatted || a.value || a.text || "") : String(a == null ? "" : a);
           }).filter(Boolean).join(", ")).trim();
         } else if (args) {
           text = (mn + " " + args).trim();
@@ -729,6 +741,53 @@
     });
     if (layout) addSym("branch-layout", "conditional jumps differ in order or direction", 1);
     if (rot) addSym("loop-rotation", "a loop is entered or closed with a different jump", 1);
+  }
+
+  // Keep in step with mnemonic() in odl/mnemonics.py
+  function mnemonic(word, pack) {
+    var known = pack.mnemonics, w = word.toLowerCase();
+    if ((pack.arch === "x86" || pack.arch === "x64") && Object.prototype.hasOwnProperty.call(pack.sameMnemonic, w)) w = pack.sameMnemonic[w];
+    if (known.has(w)) return w;
+    var bare = w.replace(/[.+-]+$/, "");
+    if (["ppc", "sh4", "m68k", "mips", "arm64"].indexOf(pack.arch) !== -1 && known.has(bare)) return bare;
+    var head = w.split(".")[0];
+    return ["m68k", "mips", "arm"].indexOf(pack.arch) !== -1 && known.has(head) ? head : "";
+  }
+
+  // Keep in step with _instructions_that_differ in odl/diff.py
+  function instructionsThatDiffer(orig, new_, pack) {
+    var count = new Map();
+    [[orig, 1], [new_, -1]].forEach(function (side) {
+      side[0].forEach(function (r) {
+        var m = mnemonic(r.split(" ")[0], pack);
+        if (m) count.set(m, (count.get(m) || 0) + side[1]);
+      });
+    });
+    return Array.from(count.keys()).filter(function (m) { return count.get(m) !== 0; }).sort();
+  }
+
+  // Keep in step with near_by_instructions in odl/diff.py: the rules whose text names the instructions that differ.
+  // Worked out here, so that the names of the instructions need not be sent.
+  function nearByInstructions(ops, index) {
+    var words = function (s) { return new Set(String(s).split(" ")); };
+    var texts = ((index && index.rules) || []).map(function (r) { return { id: String(r[0]), head: words(r[1]), body: words(r[2]) }; });
+    var n = texts.length, weight = {}, total = 0, best = {};
+    ops.forEach(function (op) {
+      var df = texts.filter(function (t) { return t.head.has(op) || t.body.has(op); }).length;
+      if (df) total += weight[op] = Math.max(0.05, Math.log(n / df) / Math.log(n + 1));
+    });
+    texts.forEach(function (t) {
+      var got = 0;
+      Object.keys(weight).forEach(function (op) {
+        if (t.head.has(op)) got += weight[op];
+        else if (t.body.has(op)) got += 0.5 * weight[op];
+      });
+      if (got) best[t.id] = Math.max(best[t.id] || 0, Math.round(1000 * got / total) / 1000);
+    });
+    var out = {};
+    Object.keys(best).sort(function (a, b) { return (best[b] - best[a]) || (a < b ? -1 : 1); })
+      .slice(0, MAX_NEAR_SENT).forEach(function (id) { out[id] = best[id]; });
+    return out;
   }
 
   function analyseDiff(text, pack) {
@@ -1207,12 +1266,31 @@
       symptoms: orderedSyms,
       patterns: orderedPats,
       reasons: Object.assign({}, symWhy, patWhy),
+      instructions: instructionsThatDiffer(orig, new_, pack),
       identifiers: extractIdentifiers(text)
     };
   }
 
   function currentPack() {
     return packsById[elIsa.value] || packsById["x64-msvc"] || Object.values(packsById)[0];
+  }
+
+  function tableKey(q) {
+    return q.isa + "|" + (q.toolchain || "");
+  }
+
+  // Loads which instructions each rule names, once for each ISA pack and toolchain. Without it the search goes on as before.
+  function loadWordTable(q) {
+    var key = tableKey(q);
+    if (!lastInstructions.length || wordTables[key]) return Promise.resolve();
+    return fetch("/api/v1/instruction_words", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isa: q.isa, toolchain: q.toolchain || "" })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (data) { if (data.ok) wordTables[key] = data; })
+      .catch(function () {});
   }
 
   function buildWireQuery() {
@@ -1234,6 +1312,8 @@
       limit: 12
     };
     if (elSec && elSec.value) q.toolchain = elSec.value;
+    var near = nearByInstructions(lastInstructions, wordTables[tableKey(q)]);
+    if (Object.keys(near).length) q.near = near;
     return q;
   }
 
@@ -1275,6 +1355,12 @@
   function renderReasons(feats) {
     elReasons.textContent = "";
     var keys = Object.keys(lastReasons);
+    if (lastInstructions.length) {
+      var ins = document.createElement("div");
+      ins.className = "small muted";
+      ins.textContent = "Instructions that differ: " + lastInstructions.join(", ") + ". Your browser looks up which rules name them; the names are not sent.";
+      elReasons.appendChild(ins);
+    }
     if (!keys.length) {
       if (elTxt.value.trim()) {
         var p = document.createElement("div");
@@ -1309,8 +1395,8 @@
     if (!items.length) {
       var empty = document.createElement("div");
       empty.className = "muted small";
-      empty.textContent = (q.symptoms.length || q.patterns.length || q.terms.length)
-        ? "No library claims matched those symptoms yet."
+      empty.textContent = asksSomething(q)
+        ? "No library claims matched this yet."
         : "Paste a diff or toggle symptoms above to find matching compiler fixes.";
       elResults.appendChild(empty);
       return;
@@ -1372,14 +1458,26 @@
     });
   }
 
+  function asksSomething(q) {
+    return !!(q.symptoms.length || q.patterns.length || q.terms.length || q.near);
+  }
+
   function runQuery() {
+    var seq = ++querySeq;
+    if (lastInstructions.length) elStatus.textContent = "Comparing your diff with the rules in this browser…";
+    loadWordTable(buildWireQuery()).then(function () {
+      if (seq === querySeq) sendQuery(seq);
+    });
+  }
+
+  function sendQuery(seq) {
     var q = updateWirePreview();
-    if (!q.symptoms.length && !q.patterns.length && !q.terms.length) {
-      elStatus.textContent = "Waiting for diff or symptom selection.";
+    if (!asksSomething(q)) {
+      elStatus.textContent = elTxt.value.trim() ? "Nothing in this diff to search for. Pick a symptom above." : "Waiting for diff or symptom selection.";
       renderResults([], q);
       return;
     }
-    elStatus.textContent = "Querying /api/v1/find_fix with vocabulary words only…";
+    elStatus.textContent = "Asking /api/v1/find_fix; your diff is not sent…";
     fetch("/api/v1/find_fix", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1387,16 +1485,17 @@
     })
       .then(function (r) { return r.json(); })
       .then(function (data) {
+        if (seq !== querySeq) return; // a newer question is on its way
         if (!data.ok) {
           elStatus.textContent = "Error: " + (data.error || "request failed");
           return;
         }
         var res = data.results || [];
-        elStatus.textContent = res.length + " matching claim" + (res.length === 1 ? "" : "s") + " (zero bytes transmitted).";
+        elStatus.textContent = res.length + " matching claim" + (res.length === 1 ? "" : "s") + ". Your diff was not sent.";
         renderResults(res, q);
       })
       .catch(function (err) {
-        elStatus.textContent = "Network error: " + err.message;
+        if (seq === querySeq) elStatus.textContent = "Network error: " + err.message;
       });
   }
 
@@ -1408,12 +1507,14 @@
     autoPats = new Set();
     lastReasons = {};
     lastTerms = [];
+    lastInstructions = [];
 
     if (text.trim()) {
       var feats = analyseDiff(text, pack);
       feats.symptoms.forEach(function (s) { autoSyms.add(s); });
       feats.patterns.forEach(function (p) { autoPats.add(p); });
       lastReasons = feats.reasons;
+      lastInstructions = feats.instructions;
       if (knownTerms) {
         lastTerms = Object.keys(feats.identifiers)
           .filter(function (k) { return knownTerms.has(k); })
@@ -1436,7 +1537,7 @@
 
   if (!isDom) {
     if (typeof module !== "undefined" && module.exports) {
-      module.exports = { hydratePack: hydratePack, analyseDiff: analyseDiff, DEMOS: DEMOS };
+      module.exports = { hydratePack: hydratePack, parseDiff: parseDiff, analyseDiff: analyseDiff, nearByInstructions: nearByInstructions, DEMOS: DEMOS };
     }
     return;
   }
@@ -1476,7 +1577,7 @@
       .then(function (r) { return r.json(); }).catch(function () { return { ok: false }; })
   ]).then(function (both) {
     var packsResp = both[0], termsResp = both[1];
-    (packsResp.packs || []).forEach(function (p) { packsById[p.id] = hydratePack(p); });
+    (packsResp.packs || []).forEach(function (p) { packsById[p.id] = hydratePack(p, packsResp.mnemonics); });
     if (termsResp && termsResp.ok && Array.isArray(termsResp.terms)) {
       knownTerms = new Set(termsResp.terms.map(function (t) { return t.term; }));
     } else {

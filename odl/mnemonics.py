@@ -135,6 +135,11 @@ def mnemonic(word: str, arch: str) -> str:
     return head if arch in ("m68k", "mips", "arm") and head in known else ""
 
 
+def table() -> dict[str, dict[str, str]]:
+    """What `mnemonic` knows, for the diff page, which compares instructions in the browser."""
+    return {"names": {arch: " ".join(sorted(known)) for arch, known in _NAMES.items() if arch != "x64"}, "alias": {**_ALIAS, "x64": "x86"}, "same": _SAME}
+
+
 _WORD = re.compile(r"(?<![\w?@$])[a-z][a-z0-9_.]*[a-z0-9](?![\w@$])")
 
 

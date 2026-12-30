@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 from typing import Any, Callable
 
-from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, datadir, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
+from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, datadir, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, mnemonics as mnem, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
@@ -1262,7 +1262,7 @@ class LibraryApp:
                     "extra_detectors": list(p.asm.extra_detectors),
                 },
             })
-        return {"packs": packs}
+        return {"packs": packs, "mnemonics": mnem.table()}
 
     def render_search(self, query: dict[str, list[str]], theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         q_str = (query.get("q") or [""])[0].strip()
@@ -1333,8 +1333,9 @@ class LibraryApp:
             '<section id="odl-diff-app" class="stack">'
             '<div class="zero-leak-bar">'
             '<span><strong>Zero-leak local diff analyzer:</strong> your pasted diff is parsed strictly in browser memory. '
-            'The textarea has no form <code class="mono">name</code> and never crosses the network — only ticked vocabulary words and known library terms are sent to <code class="mono">/api/v1/find_fix</code>.</span>'
-            '<span class="pill ok">0 bytes uploaded</span></div>'
+            'The textarea has no form <code class="mono">name</code> and never crosses the network. Only ticked vocabulary words, known library terms and ids of library rules are sent to <code class="mono">/api/v1/find_fix</code>. '
+            'Your browser picks those rules itself: they are the ones that name the instructions that differ in your diff.</span>'
+            '<span class="pill ok">diff not uploaded</span></div>'
             '<div class="split"><div class="stack">'
             '<div class="card"><header><h2>Paste a Diff (objdiff JSON, f4check, or unified ASM)</h2></header><div class="body">'
             '<div class="diff-controls">'
@@ -1363,7 +1364,8 @@ class LibraryApp:
             '<div class="body"><div id="odl-diff-results" class="res-list"><div class="muted small">Paste a diff or click a symptom chip above to rank matching claims.</div></div></div></div>'
             '</div><div class="stack">'
             '<div class="card"><header><h3>Exact Wire Query Audit</h3><span class="pill ok">clean-room</span></header><div class="body">'
-            '<p class="small muted">This exact JSON is the ONLY payload ever sent to <code class="mono">POST /api/v1/find_fix</code>:</p>'
+            '<p class="small muted">This exact JSON is the only thing about your diff that is sent, to <code class="mono">POST /api/v1/find_fix</code>. '
+            '<code class="mono">near</code> holds the rules your browser picked, with how much of the difference each one names (0 to 1).</p>'
             '<pre id="odl-wire-preview" class="wire-box">{}</pre>'
             '</div></div>'
             '<div class="card"><header><h3>Prefer the CLI?</h3></header><div class="body">'

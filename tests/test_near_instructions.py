@@ -2,6 +2,8 @@
 import io
 import json
 import pathlib
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -130,6 +132,51 @@ class NameTests(unittest.TestCase):
         near = diff.near_by_instructions(["bswap", "mov"], {"rules": rules})
         self.assertEqual(next(iter(near)), "L0001")
         self.assertLess(near["L0002"], 0.1)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class DiffPageTests(unittest.TestCase):
+    """The website's diff page works the same out in the browser."""
+
+    def node(self, code, data):
+        js = "const m=require(process.argv[1]);const i=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(JSON.stringify(" + code + "));"
+        run = subprocess.run(["node", "-e", js, str(pathlib.Path(server.__file__).parent / "static" / "search.js")],
+                             input=json.dumps(data), capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    # Rows as listings, disassemblers and IDA write them; the left side is compared with a `nop`.
+    ROWS = [
+        ("x86-msvc", "fadd st, st(1)"), ("x86-msvc", "00401000 fadd st, st(1)"), ("x86-msvc", "401000: 8b 44 24 04 mov eax, [esp+4]"),
+        ("x86-msvc", ".text:00401000 mov eax, 28h"), ("x86-msvc", "mov eax, 0FFFFFFFEh"), ("x86-msvc", "mov [esp+0A0h], 00h"),
+        ("x86-msvc", "and eax, 0FFh, 1h"), ("x86-msvc", "call sub_10h"), ("x86-msvc", "mov ah, bh"), ("x86-msvc", "setnz al"),
+        ("ppc-mwcc", "adde r3, r4, r5"), ("ppc-mwcc", "80001234 7c0802a6 mflr r0"), ("ppc-mwcc", "rlwinm. r3, r3, 0, 1, 1"), ("ppc-mwcc", "dcbf r3, r4"),
+        ("sh4-gcc", "bf .L12"), ("m68k-gcc", "abcd d0, d1"), ("m68k-gcc", "4e75 move.l d0, d1"), ("arm-gcc", "f000 f801 bl foo"), ("arm64-gcc", "b.eq .L1"),
+    ]
+
+    def test_the_same_instructions_differ(self):
+        packs = server.LibraryApp.build_isa_packs_json(None)
+        known = {p["id"] for p in packs["packs"]}
+        rows = [(p, f"- {row}\n+ nop\n") for p, row in self.ROWS if p in known]
+        self.assertGreater(len(rows), 15)
+        got = self.node("i.rows.map(([p,d])=>{const k=m.hydratePack(i.packs.packs.find(x=>x.id===p),i.packs.mnemonics);"
+                        "return [m.parseDiff(d,k).orig,m.analyseDiff(d,k).instructions]})", {"packs": packs, "rows": rows})
+        for (pack_id, text), answer in zip(rows, got):
+            pack = isa.load_pack(pack_id)
+            self.assertEqual(answer, [diff.parse_diff(text, pack).orig, diff.analyse_diff(text, pack)["instructions"]], text)
+
+    def test_the_same_rules_are_near(self):
+        rules = [["L0003", "mov bswap", ""], ["L0001", "mov", "bswap"], ["L0002", "movsx", "mov"], ["L0002", "mov", ""],
+                 *([f"L{i:04}", "mov", ""] for i in range(4, 90))]
+        asks = [["bswap", "mov"], ["mov"], ["movsx"], ["fld"], []]
+        got = self.node("i.asks.map(a=>Object.entries(m.nearByInstructions(a,{rules:i.rules})))", {"asks": asks, "rules": rules})
+        self.assertEqual([[tuple(x) for x in g] for g in got], [list(diff.near_by_instructions(a, {"rules": rules}).items()) for a in asks])
+        self.assertEqual(self.node("m.nearByInstructions(['mov'],undefined)", {}), {})      # the table did not load
+
+    def test_without_the_names_nothing_is_guessed(self):
+        """A browser can hold an /isa_packs.json from before the names were in it, for an hour."""
+        packs = server.LibraryApp.build_isa_packs_json(None)
+        self.assertEqual(self.node("m.analyseDiff(i.d,m.hydratePack(i.p)).instructions", {"d": DIFF, "p": packs["packs"][-1]}), [])
 
 
 if __name__ == "__main__":
