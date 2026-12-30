@@ -4,6 +4,8 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.40] — 2026-12-30
+
 ### Website
 - **The numbers on the home page agree.** Its project list, compiler groups and symptom chips also counted retired claims (2,400 against 2,397). They now count what the catalog and the footer count; a retired claim keeps its square on the wall.
 - The claim wall's number of compilers is labelled "compilers with rules". It is not the number of compilers online, which the menu shows.
