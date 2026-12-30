@@ -87,6 +87,22 @@ class NearTests(unittest.TestCase):
         self.assertEqual(store.find_fix(self.conn, {"near": {self.sign: 1}, "toolchain": "x64/msvc-17.00"}), [])
 
 
+class DetectorTests(unittest.TestCase):
+    def tags(self, a, b):
+        r = diff.analyse_diff("--- a\n+++ b\n" + "\n".join([f"- {x}" for x in a] + [f"+ {x}" for x in b]), isa.load_pack("x64-msvc"))
+        return r["symptoms"], r["patterns"]
+
+    def test_another_width_is_no_register_swap(self):
+        self.assertEqual(self.tags(["test al, al"], ["test eax, eax"]), ([], ["width-extend"]))
+        self.assertEqual(self.tags(["dec rdi"], ["dec edi"]), ([], ["width-extend"]))
+        self.assertEqual(self.tags(["test ebx, ebx"], ["test edi, edi"])[0], ["register-swap"])
+
+    def test_minus_two(self):
+        self.assertNotIn("eh-frame", self.tags(["test rdx, -2"], ["sar rdx, 1"])[0])
+        self.assertIn("eh-frame", self.tags(["mov qword ptr $t1[rsp], -2"], ["nop"])[0])
+        self.assertIn("eh-frame", self.tags(["mov qword ptr [rsp+32], -2"], ["nop"])[0])
+
+
 class NameTests(unittest.TestCase):
     def test_names(self):
         for word, arch, name in (

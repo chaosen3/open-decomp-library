@@ -651,6 +651,12 @@ def _reg_family(reg: str) -> str:
     return m.group(1) if m else reg
 
 
+def _same_registers(l: str, r: str, pack: isam.IsaPack) -> bool:
+    """Whether two rows name the same registers, at most at another width (`test al, al` and `test eax, eax`)."""
+    fams = [[_reg_family(m.group(0).lower()) for m in pack.asm.registers.finditer(x)] for x in (l, r)]
+    return fams[0] == fams[1]
+
+
 def _unaligned_reg_trades(orig: list[str], new: list[str], pack: isam.IsaPack) -> int:
     """Rows in which two registers trade places (x -> y and y -> x), for two listings of different length.
 
@@ -834,9 +840,13 @@ def _det_home_slot(ctx: dict[str, Any]) -> None:
                 break
 
 
+# `mov qword ptr [rsp+32], -2`: the state is stored in the frame. A `test rdx, -2` is no such thing.
+_EH_STATE = re.compile(r"\bmov\s[^\n|]*\]\s*,\s*-2\b")
+
+
 def _det_eh_x64(ctx: dict[str, Any]) -> None:
     low = ctx["low"]
-    if "0xfffffffffffffffe" in low or "cxxframehandler" in low or "unwind" in low or re.search(r",\s*-2(?:\b|$)", low):
+    if "0xfffffffffffffffe" in low or "cxxframehandler" in low or "unwind" in low or _EH_STATE.search(low):
         ctx["add_sym"]("eh-frame", "Win64 exception-handling frame state or handler differs", 2)
 
 
@@ -926,8 +936,10 @@ def _det_x86_common_patterns(ctx: dict[str, Any]) -> None:
     add_pat("return-shape", abs(ro - rn) + pair_rj, "return count or ret versus jump-to-shared-epilogue differs")
     add_pat("lock-prefix", cnt(orig, _LOCKED_X.match) + cnt(new, _LOCKED_X.match) + (1 if re.search(r"interlocked|spinlock", raw) else 0),
             "locked or atomic instructions are among the differing rows")
-    add_pat("width-extend", abs(cnt(orig, _EXT_X.match) - cnt(new, _EXT_X.match)) + _width_changes(orig, new, pack),
-            "movzx / movsx differs, or one address is used at a different width (byte/word/dword/qword ptr)")
+    add_pat("width-extend", abs(cnt(orig, _EXT_X.match) - cnt(new, _EXT_X.match)) + _width_changes(orig, new, pack)
+            + sum(1 for l, r in pairs if l != r and l.split(" ")[0] == r.split(" ")[0]
+                  and _norm_regs(l, pack) == _norm_regs(r, pack) and _same_registers(l, r, pack)),
+            "movzx / movsx differs, or one address or register is used at a different width")
 
     def _calls_before_loads(rs: list[str]) -> list[int]:
         out, calls = [], 0
@@ -1349,6 +1361,7 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
     rswaps = sum(
         1 for l, r in pairs
         if l != r and l.split(" ")[0] == r.split(" ")[0] and _norm_regs(l, pack) == _norm_regs(r, pack)
+        and not _same_registers(l, r, pack)
     )
     full_o = [canon(l, pack) for _o, l, _r in rows if l is not None] if rows else orig
     full_n = [canon(r, pack) for _o, _l, r in rows if r is not None] if rows else new

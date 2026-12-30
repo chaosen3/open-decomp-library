@@ -7,7 +7,7 @@ Drop-in, zero-dependency companion scripts that connect **Ghidra**, **IDA Pro**,
 Every integration enforces the same strict clean-room invariant as `odl diff`:
 - Instruction inspection and symptom extraction run **100% locally** inside your disassembler or terminal.
 - **Zero disassembly lines, zero binary bytes, zero decompiler C code, and zero raw addresses** ever leave your machine.
-- Only abstract ISA symptom/pattern vocabulary words (e.g. `x87-fpu-stack`, `ebp-frame`, `delay-slot`, `sdata2-reloc`) and optional normalized middleware class names (`NiNode`, `hkReferencedObject`, `Scaleform::String`) are sent to the library.
+- Only abstract ISA symptom/pattern vocabulary words (e.g. `x87-fpu-stack`, `ebp-frame`, `delay-slot`, `sdata2-reloc`) and optional normalized middleware class names (`NiNode`, `hkReferencedObject`, `Scaleform::String`) are sent to the library, and with `--query` up to 60 ids of rules that name the instructions in which your diff differs. That comparison runs on your machine; the ids give a rough idea of which instructions differ, the instructions themselves are not sent.
 
 ---
 

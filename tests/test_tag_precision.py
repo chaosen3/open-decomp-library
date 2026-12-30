@@ -27,6 +27,10 @@ def _ab(a: str, b: str) -> str:
 
 # name: (pack, listing, tags that must be there, tags that must not)
 CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "same_register_at_another_width": ("x64-msvc", _ab("test al, al\nret 0", "test eax, eax\nret 0"), {"width-extend"}, {"register-swap"}),
+    "another_register_at_another_width": ("x64-msvc", _ab("test bl, bl\nret 0", "test edi, edi\nret 0"), {"register-swap"}, set()),
+    "minus_two_as_a_mask": ("x64-msvc", _ab("test rdx, -2", "sar rdx, 1"), set(), {"eh-frame"}),
+    "minus_two_as_the_state": ("x64-msvc", _ab("mov qword ptr $t1[rsp], -2\nret 0", "ret 0"), {"eh-frame"}, set()),
     "named_global_store_moves": ("x64-msvc", _ab(
         """mov dword ptr ?total@@3ha, edx
            mov dword ptr [rcx], 7

@@ -396,6 +396,14 @@
     return n;
   }
 
+  // Whether two rows name the same registers, at most at another width (`test al, al` and `test eax, eax`).
+  function sameRegisters(l, r, pack) {
+    var fams = [l, r].map(function (x) { return (x.match(pack.asm.registers) || []).map(function (m) { return regFamily(m.toLowerCase()); }).join(" "); });
+    return fams[0] === fams[1];
+  }
+  function widthOnly(pr, pack) {
+    return pr[0] !== pr[1] && pr[0].split(" ")[0] === pr[1].split(" ")[0] && normRegs(pr[0], pack) === normRegs(pr[1], pack) && sameRegisters(pr[0], pr[1], pack);
+  }
   function regFamily(reg) {
     var m = /^[re]?([abcd])[xlh]$/.exec(reg);
     if (m) return "r" + m[1] + "x";
@@ -781,7 +789,7 @@
 
     // 2. Register swap & commutative operand order
     var rswaps = pairs.filter(function (pr) {
-      return pr[0] !== pr[1] && pr[0].split(" ")[0] === pr[1].split(" ")[0] && normRegs(pr[0], pack) === normRegs(pr[1], pack);
+      return pr[0] !== pr[1] && pr[0].split(" ")[0] === pr[1].split(" ")[0] && normRegs(pr[0], pack) === normRegs(pr[1], pack) && !sameRegisters(pr[0], pr[1], pack);
     }).length;
     var fullO = rows.length ? rows.filter(function (rw) { return rw[1] != null; }).map(function (rw) { return canon(rw[1], pack); }) : orig;
     var fullN = rows.length ? rows.filter(function (rw) { return rw[2] != null; }).map(function (rw) { return canon(rw[2], pack); }) : new_;
@@ -912,7 +920,7 @@
       }
     }
     if (dets.has("eh-frame-x64")) {
-      if (low.indexOf("0xfffffffffffffffe") !== -1 || low.indexOf("cxxframehandler") !== -1 || low.indexOf("unwind") !== -1 || /,\s*-2(?:\b|$)/.test(low)) {
+      if (low.indexOf("0xfffffffffffffffe") !== -1 || low.indexOf("cxxframehandler") !== -1 || low.indexOf("unwind") !== -1 || /\bmov\s[^\n|]*\]\s*,\s*-2\b/.test(low)) {
         addSym("eh-frame", "Win64 exception-handling frame state or handler differs", 2);
       }
     }
@@ -1024,7 +1032,7 @@
       var fcompMinmax = ((fcO > fcN && fmN > fmO) || (fcN > fcO && fmO > fmN)) ? Math.abs(fcO - fcN) : 0;
       addPat("compare-form", cmpSwap + fcompMinmax + (testD * cmpD < 0 ? Math.min(Math.abs(testD), Math.abs(cmpD)) : 0), "test versus cmp, comiss/ucomiss vs minss/maxss, or compare operands swapped");
       addPat("lock-prefix", cnt(both, function (r) { return RE_LOCKED.test(r); }) + (/interlocked|spinlock/.test(raw) ? 1 : 0), "locked/atomic instructions differ");
-      addPat("width-extend", Math.abs(cnt(orig, function (r) { return RE_EXT.test(r); }) - cnt(new_, function (r) { return RE_EXT.test(r); })) + widthChanges(orig, new_, pack), "movzx/movsx differs, or one address is used at a different width (byte/word/dword/qword ptr)");
+      addPat("width-extend", Math.abs(cnt(orig, function (r) { return RE_EXT.test(r); }) - cnt(new_, function (r) { return RE_EXT.test(r); })) + widthChanges(orig, new_, pack) + pairs.filter(function (pr) { return widthOnly(pr, pack); }).length, "movzx/movsx differs, or one address or register is used at a different width");
       var callsBeforeLoads = function (rs) {
         var out = [], calls = 0;
         rs.forEach(function (r) {
