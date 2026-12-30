@@ -1422,16 +1422,20 @@
       sc.className = "pill sec";
       sc.textContent = "score " + c.overlap;
       pills.appendChild(sc);
-      if (c.latest_machine_check && c.latest_machine_check.agrees) {
+      var checked = !!(c.latest_machine_check && c.latest_machine_check.agrees);
+      if (checked) {
         var mc = document.createElement("span");
         mc.className = "pill cert";
         mc.textContent = "Verified · " + (c.latest_machine_check.kit_version || "compiler");
         pills.appendChild(mc);
       }
-      var st = document.createElement("span");
-      st.className = "pill " + (c.status === "confirmed" ? "ok" : (c.status === "disputed" ? "bad" : "warn"));
-      st.textContent = c.status;
-      pills.appendChild(st);
+      // "proposed" only says that no other member has confirmed the rule yet: nothing to add to "Verified".
+      if (c.status !== "proposed" || !checked) {
+        var st = document.createElement("span");
+        st.className = "pill " + (c.status === "confirmed" ? "ok" : (c.status === "disputed" ? "bad" : "warn"));
+        st.textContent = c.status === "proposed" ? "not verified yet" : c.status;
+        pills.appendChild(st);
+      }
       top.appendChild(pills);
       box.appendChild(top);
 

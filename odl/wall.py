@@ -144,32 +144,41 @@ def shown_as(cell: dict[str, Any]) -> str:
     return {"ok": "v", "failed": "f"}.get(cell["check"], "")
 
 
+def live_cells(cells: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The cells that count: a retired rule keeps its square on the wall, but no number includes it."""
+    return [c for c in cells if shown_as(c) != "x"]
+
+
 def symptom_counts(cells: list[dict[str, Any]]) -> list[tuple[str, int]]:
-    cnt: collections.Counter[str] = collections.Counter(s for c in cells for s in c["symptoms"])
+    """How many live claims name each symptom, most common first."""
+    cnt: collections.Counter[str] = collections.Counter(s for c in live_cells(cells) for s in c["symptoms"])
     return sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, short_kit: Callable[[str], str] = str) -> str:
     """The home page claim wall: one small square per claim, grouped by compiler."""
     esc = ui.esc
-    total = sum(1 for c in cells if shown_as(c) != "x")      # a retired rule keeps its square, but is not counted
+    live = live_cells(cells)
+    total = len(live)
     ver = sum(1 for c in cells if c["verified"])
     disputed = sum(1 for c in cells if c["status"] == "disputed")
     groups = group_cells(cells, sections)
     pct = f"{100.0 * ver / total:.1f}%" if total else "0%"
     # Groups that name a compiler. (A claim without one is grouped by its ISA, or by a section somebody made up.)
-    compilers = sum(1 for s in sections if s["slug"] in {g[0] for g in groups} and s["kind"] == "toolchain" and s.get("compiler"))
+    # This is not the number of compilers online, which the menu shows: not every compiler online has a rule yet.
+    with_rules = {g[0] for g in group_cells(live, sections)}
+    compilers = sum(1 for s in sections if s["slug"] in with_rules and s["kind"] == "toolchain" and s.get("compiler"))
 
     kpis = (
         '<div class="wall-kpis">'
         f'<a class="kpi" href="/catalog"><span class="k">CLAIMS</span><span class="n">{total:,}</span></a>'
         f'<div class="kpi cert"><span class="k">COMPILER-VERIFIED</span><span class="n">{ver:,}</span><span class="f">{pct}</span></div>'
-        f'<a class="kpi" href="/sections"><span class="k">COMPILERS</span><span class="n">{compilers}</span></a>'
+        f'<a class="kpi" href="/sections"><span class="k">COMPILERS WITH RULES</span><span class="n">{compilers}</span></a>'
         f'<div class="kpi{" bad" if disputed else ""}"><span class="k">DISPUTED</span><span class="n">{disputed}</span></div>'
         '</div>'
     )
 
-    chips = [f'<button type="button" class="wchip" data-wall-sym="" aria-pressed="true">All <b>{len(cells):,}</b></button>']
+    chips = [f'<button type="button" class="wchip" data-wall-sym="" aria-pressed="true">All <b>{total:,}</b></button>']
     for sym, n in symptom_counts(cells)[:TOP_SYMPTOMS]:
         chips.append(f'<button type="button" class="wchip" data-wall-sym="{esc(sym)}" aria-pressed="false">{esc(sym)} <b>{n:,}</b></button>')
 
@@ -226,7 +235,7 @@ def render_wall(cells: list[dict[str, Any]], sections: list[dict[str, Any]], *, 
         blocks.append(
             f'<div class="{g_cls}" data-wall-group="{esc(slug)}">'
             f'<div class="wg-head">{name}<span class="wg-slug">{esc(slug)}</span>'
-            f'<span class="wg-ct"><b>{len(cs):,}</b></span></div>'
+            f'<span class="wg-ct"><b>{len(live_cells(cs)):,}</b></span></div>'
             f'<div class="wg-cells">{"".join(links)}</div></div>'
         )
 

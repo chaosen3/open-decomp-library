@@ -204,6 +204,46 @@ class ShownStateTests(unittest.TestCase):
         # The number stays the footer's: claims with an agreeing check.
         self.assertEqual(sum(1 for c in wall.claim_cells(self.conn) if c["verified"]), server._library_counts(self.conn)["machine_verified"])
 
+    def test_no_number_on_the_home_page_includes_a_retired_claim(self):
+        kept, gone = self.claim("Invented rule one"), self.claim("Invented rule two")
+        only = self.claim("Invented rule three", sections=["x86/msvc-13.10"], symptoms=["stack-layout"])
+        for cid in (kept, gone, only):
+            self.check(cid, True)
+        for cid in (gone, only):
+            store.retire_claim(self.conn, self.boss, {"id": cid, "reason": "no longer true"})
+        home = self.app.render_shelves("blue", "cozy").decode("utf-8")
+        self.assertEqual(self.squares(), {kept: "v", gone: "x", only: "x"})      # the squares stay
+        self.assertIn('data-total="1"', home)
+        self.assertIn(">All <b>1</b>", home)
+        self.assertRegex(home, r'data-wall-sym="register-swap"[^>]*>register-swap <b>1</b>')
+        self.assertNotIn('data-wall-sym="stack-layout"', home)
+        self.assertEqual(sorted(re.findall(r'class="wg-ct"><b>(\d+)</b>', home)), ["0", "1"])
+        self.assertIn('COMPILERS WITH RULES</span><span class="n">1<', home)
+        self.assertRegex(home, r'id="odl-dos-claims">\d+ OF 1 CLAIMS')
+        self.assertNotRegex(home, r'data-claims="[2-9]"')
+
+    def test_a_checked_claim_does_not_also_read_proposed(self):
+        never, good, broke, void, agreed, disputed, retired = (self.claim(f"Invented rule {w}") for w in ("one", "two", "three", "four", "five", "six", "seven"))
+        for cid in (good, agreed, disputed, retired):
+            self.check(cid, True)
+        self.check(broke, False)
+        store.confirm_claim(self.conn, self.bot, {"id": void, "agrees": False, "kit_version": "k", "verdicts": {"not_measured": "a flag is ignored"}}, is_machine=True)
+        store.confirm_claim(self.conn, self.bot, {"id": agreed, "agrees": True})
+        store.challenge_claim(self.conn, self.bot, {"id": disputed, "reason": "Does not hold."})
+        store.retire_claim(self.conn, self.boss, {"id": retired, "reason": "no longer true"})
+        want = {never: ("warn", "not verified yet"), good: ("cert", "verified"), broke: ("bad", "check failed"), void: ("warn", "not measured"),
+                agreed: ("ok", "confirmed"), disputed: ("bad", "disputed"), retired: ("warn", "retired")}
+        subs = {i["href"][7:]: i["sub"] for i in self.app.build_jump_index()["items"] if i["kind"] == "claim"}
+        for cid, (cls, words) in want.items():
+            with self.subTest(words=words):
+                page = self.app.render_claim(cid, "blue", "cozy")[1].decode("utf-8")
+                self.assertRegex(page, rf'<span class="pill sec">{cid}</span><span class="pill {cls}"[^>]*>{words}</span>')
+                self.assertEqual(subs[cid], "not verified yet" if cid == void else words)
+                self.assertEqual(store.get_claim(self.conn, never)["status"], "proposed")      # the API's word stays
+        catalog = self.app.render_catalog({}, "blue", "cozy").decode("utf-8")
+        self.assertIn(">Not verified yet<", catalog)
+        self.assertNotIn(">Proposed<", catalog)
+
     def test_one_post_counts_a_symptom_once(self):
         cid = self.claim("Invented rule that repeats itself", symptoms=["register-swap"] * 40)
         self.claim("Invented rule", symptoms=["stack-layout"])
@@ -279,7 +319,7 @@ class ShownStateTests(unittest.TestCase):
 
     def test_the_number_of_compilers_counts_compilers(self):
         self.claim("Invented rule one")
-        n = lambda: int(re.search(r'COMPILERS</span><span class="n">(\d+)<', self.app.render_shelves("blue", "cozy").decode("utf-8"))[1])
+        n = lambda: int(re.search(r'COMPILERS WITH RULES</span><span class="n">(\d+)<', self.app.render_shelves("blue", "cozy").decode("utf-8"))[1])
         self.assertEqual(n(), 1)
         self.claim("Invented rule two", sections=["abi"])
         self.claim("Invented rule three", sections=["x64/made-up.9"])

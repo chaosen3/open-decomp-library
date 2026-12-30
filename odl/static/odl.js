@@ -276,8 +276,16 @@
       };
     });
     var wallCells = [];
+    var wallTotal = 0;      // a retired rule keeps its square, but no number includes it
     wallGroups.forEach(function (g) {
-      g.cells.forEach(function (a) { a._g = g; wallCells.push(a); });
+      g.total = 0;
+      g.cells.forEach(function (a) {
+        a._g = g;
+        a._counts = !a.classList.contains("x");
+        if (a._counts) g.total++;
+        wallCells.push(a);
+      });
+      wallTotal += g.total;
     });
     var wallData = null;      // id -> [title, fix, isa, kit, sections], from /wall.json on first use
     var wallLoading = false;
@@ -364,25 +372,27 @@
       var lit = 0;
       wallGroups.forEach(function (g) {
         var gn = 0;
+        var any = false;
         g.cells.forEach(function (a) {
           var ok = active;
           if (ok && litSym) ok = (" " + (a.getAttribute("data-s") || "") + " ").indexOf(" " + litSym + " ") !== -1;
           if (ok && litText) ok = cellHay(a).indexOf(litText) !== -1;
           a.classList.toggle("on", ok);
-          if (ok) gn++;
+          if (ok) any = true;
+          if (ok && a._counts) gn++;
         });
         if (g.ct) {
           g.ct.textContent = "";
           var b = doc.createElement("b");
-          b.textContent = fmtN(active ? gn : g.cells.length);
+          b.textContent = fmtN(active ? gn : g.total);
           g.ct.appendChild(b);
-          if (active) g.ct.appendChild(doc.createTextNode(" / " + fmtN(g.cells.length)));
+          if (active) g.ct.appendChild(doc.createTextNode(" / " + fmtN(g.total)));
         }
-        g.el.classList.toggle("dim", active && gn === 0);
+        g.el.classList.toggle("dim", active && !any);
         lit += gn;
       });
       wallBody.classList.toggle("lit", active);
-      if (wallCount) wallCount.textContent = active ? fmtN(lit) + " of " + fmtN(wallCells.length) + " lit" : "";
+      if (wallCount) wallCount.textContent = active ? fmtN(lit) + " of " + fmtN(wallTotal) + " lit" : "";
     };
 
     // Left/Right and the readout's arrows walk the lit claims while a filter is on, else every claim.
@@ -1097,6 +1107,11 @@
       if (held) headTxt = headTxt.replace("Verified by compiler", "Compiler check passed, but challenged");
       if (pollHead) pollHead.textContent = headTxt;
       if (pollDetail) pollDetail.textContent = detailTxt;
+      var standing = doc.getElementById("odl-claim-standing");      // there while the claim waits for its check
+      if (standing) {
+        standing.className = "pill " + (ok ? "cert" : ok === null ? "warn" : "bad");
+        standing.textContent = ok ? "verified" : ok === null ? "not measured" : "check failed";
+      }
       if (pollState) {
         pollState.textContent = "";
         var sp = doc.createElement("span");

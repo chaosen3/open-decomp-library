@@ -316,6 +316,21 @@ def _claims_for_passes(conn) -> list[dict[str, Any]]:
     return [c for c in reversed(wallm.claim_cells(conn, detail=True)) if c["status"] not in ("retired", "superseded")]
 
 
+def _standing(status: str, mc: dict[str, Any] | None) -> tuple[str, str]:
+    """How a page names where a claim stands: (pill class, words), from its status and its machine check.
+
+    The status "proposed" only says that no other member has confirmed the claim yet. Next to a passed compiler
+    check that reads as a contradiction, so the pages name what the check said instead. The API keeps the status.
+    """
+    if status != "proposed":
+        return ("ok" if status == "confirmed" else "bad" if status == "disputed" else "warn"), status
+    if not mc:
+        return "warn", "not verified yet"
+    if mc["agrees"]:
+        return "cert", "verified"
+    return ("warn", "not measured") if store.not_measured(mc.get("verdicts")) else ("bad", "check failed")
+
+
 def _short_kit(kit_version: str) -> str:
     s = (kit_version or "").strip()
     if len(s) > 26:
@@ -1204,7 +1219,7 @@ class LibraryApp:
       <div class="pip-stats">
         <span class="tmux-badge">ODL v{ui.esc(__version__)}</span>
         <a class="pip-cell" href="/catalog"><span>CLAIMS</span><strong>{c_cnt:,}</strong></a>
-        <a class="pip-cell cert" href="/catalog"><span>VERIFIED</span><strong>{mc_cnt}/{c_cnt}</strong></a>
+        <a class="pip-cell cert" href="/catalog"><span>VERIFIED</span><strong>{mc_cnt:,}/{c_cnt:,}</strong></a>
         <a class="pip-cell" href="/roadmaps"><span>ROADMAPS</span><strong>{r_cnt}</strong></a>
         {f'<a class="pip-cell good" href="/facts"><span>SYMBOLS</span><strong>{facts_cnt:,}</strong></a>' if facts_cnt is not None else f'<a class="pip-cell" href="/sections"><span>SECTIONS</span><strong>{s_cnt}</strong></a>'}
       </div>
@@ -1422,8 +1437,9 @@ class LibraryApp:
             items.append({"kind": s["kind"], "title": f"{s['slug']} — {s['title']}", "sub": f"{s['claim_count']} claims", "href": f"/catalog?section={s['slug']}"})
         for rm in rms:
             items.append({"kind": "roadmap", "title": f"{rm['id']}: {rm['title']}", "sub": f"{rm['progress_pct']}%", "href": f"/roadmap/{rm['id']}"})
+        said = {"ok": {"agrees": True}, "failed": {"agrees": False}}
         for c in claims:
-            items.append({"kind": "claim", "title": f"{c['id']}: {c['title']}", "sub": c["status"], "href": f"/claim/{c['id']}"})
+            items.append({"kind": "claim", "title": f"{c['id']}: {c['title']}", "sub": _standing(c["status"], said.get(c["check"]))[1], "href": f"/claim/{c['id']}"})
         return {"items": items}
 
     def _cached_passes(self, conn, key: str, build) -> dict[str, Any]:
@@ -1529,10 +1545,11 @@ class LibraryApp:
     def render_shelves(self, theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         conn = self._conn()
         try:
-            claims = wallm.claim_cells(conn)
+            cells = wallm.claim_cells(conn)
             secs = store.list_sections(conn)
         finally:
             conn.close()
+        claims = wallm.live_cells(cells)      # what the numbers count; the wall also draws the retired ones
 
         tc_secs = [s for s in secs if s["kind"] == "toolchain"]
         mw_secs = [s for s in secs if s["kind"] == "middleware"]
@@ -1702,7 +1719,7 @@ class LibraryApp:
         )
 
         # 2. Claim wall: every claim as one square, grouped by compiler (odl/wall.py)
-        bookcase_html = wallm.render_wall(claims, secs, short_kit=_short_kit)
+        bookcase_html = wallm.render_wall(cells, secs, short_kit=_short_kit)
 
         # 3. Compact Tabbed "Browse by stack" Supporting Card (Compilers | Middleware)
         tc_rows = []
@@ -1915,7 +1932,7 @@ class LibraryApp:
                 ver_html = '<span class="status-dot bad">Check failed</span>'
                 ver_sub = _short_kit(mc["kit_version"]) or (c["probe_mode"] or c["kind"])
             else:
-                ver_html = f'<span class="status-dot muted">{ui.esc(c["status"].title())}</span>'
+                ver_html = f'<span class="status-dot muted">{ui.esc(_standing(c["status"], None)[1].capitalize())}</span>'
                 ver_sub = c["probe_mode"] or c["kind"]
             rows_html.append(
                 f"<tr>"
@@ -2170,7 +2187,6 @@ class LibraryApp:
 
         sec_pills = "".join(f'<a class="pill sec" href="/catalog?section={ui.esc(s)}">{ui.esc(s)}</a>' for s in c["sections"])
         sym_pills = "".join(f'<span class="pill">{ui.esc(s)}</span>' for s in c["symptoms"])
-        st_cls = "ok" if c["status"] == "confirmed" else ("bad" if c["status"] == "disputed" else "warn")
 
         # Verified Machine-Check Banner (or live auto-polling queue banner for pending synthetic probes)
         mc_banner = ""
@@ -2185,6 +2201,8 @@ class LibraryApp:
             and rev_mc is None
             and c["status"] not in ("retired", "superseded")
         )
+        st_cls, st_txt = _standing(c["status"], None if is_pending_synth else mc)
+        st_id = ' id="odl-claim-standing"' if is_pending_synth and c["status"] == "proposed" else ""      # odl.js updates it with the banner
         tc_slug = str(pr.get("toolchain") or "compiler") if is_pending_synth else ""
         if is_pending_synth and matchm.stays_local(tc_slug):
             mc_banner = (
@@ -2495,7 +2513,7 @@ class LibraryApp:
         body = (
             '<div class="head"><div>'
             f'<div class="head-eyebrow"><span class="pill sec">{ui.esc(c["id"])}</span>'
-            f'<span class="pill {st_cls}">{ui.esc(c["status"])}</span>'
+            f'<span class="pill {st_cls}"{st_id}>{ui.esc(st_txt)}</span>'
             f'<span class="pill">{ui.esc(c["kind"])}</span>'
             f'<span class="pill">{ui.esc(c["isa_pack"])}</span></div>'
             f'<h1>{ui.esc(c["title"])}</h1></div>'
