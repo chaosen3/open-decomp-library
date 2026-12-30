@@ -4,6 +4,8 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.41] — 2026-12-30
+
 ### Command line
 - **`odl diff --query`, `odl watch` and `odl decompme` show what the compiler check said**, in the words of the website: verified, check failed, not measured or not verified yet. `odl diff --query` printed `[proposed]` for a rule that had passed its check. `odl watch` and `odl decompme` printed `[CERT]` for a rule that had ever passed one, also when the latest check failed. The JSON output is unchanged.
 
