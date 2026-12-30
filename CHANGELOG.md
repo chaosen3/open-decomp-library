@@ -4,6 +4,8 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.38] — 2026-12-30
+
 ### Search
 - **The website's diff page also finds rules by the instructions that differ**, as `odl diff --query` does since 0.5.37. The browser compares the diff with a table of the library; the names of the instructions are not sent, only the ids of the rules that name them. The page shows exactly what it sends. On the diffs of 1,888 rules the page and `odl diff` pick the same rules in the same order.
 - The diff page reads rows as `odl diff` does: `fadd`, `adde` and `abcd` are instructions, not addresses, `28h` is `0x28`, and `.text:00401000` and code bytes written as words are taken off. It dropped every `fadd` row before.
