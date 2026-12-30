@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import __version__, bisect as bisectm, diff as diffm, fingerprint as fpm, isa as isam, matching as matchm, playground as pgm
+from . import __version__, bisect as bisectm, diff as diffm, fingerprint as fpm, isa as isam, matching as matchm, playground as pgm, store as storem
 
 DEFAULT_ODL_URL = "https://odl.hashemlabs.com"
 DEFAULT_DECOMPME_API = "https://decomp.me/api"
@@ -357,8 +357,7 @@ def format_decompme_report(res: dict[str, Any], *, explain: bool = False) -> str
         lines.append(f"\nTop ODL matches ({len(res['matches'])} from {base}, zero-leak wire query):")
         for c in res["matches"]:
             cid = c.get("id", "?")
-            cert = " [CERT]" if (c.get("machine_checks") or 0) > 0 else ""
-            lines.append(f"  {cid}{cert}  overlap={c.get('overlap', 0)}  {c.get('title', '')}")
+            lines.append(f"  {cid} [{storem.claim_standing(c)}]  overlap={c.get('overlap', 0)}  {c.get('title', '')}")
             if c.get("fix"):
                 lines.append(f"    fix: {c['fix']}")
             lines.append(f"    url: {base}/claim/{cid}")
@@ -559,8 +558,7 @@ class WatchSession:
             lines.append(f"  odl ({tag}, top {len(cyc['matches'])}):")
             for c in cyc["matches"]:
                 cid = c.get("id", "?")
-                cert = " [CERT]" if (c.get("machine_checks") or 0) > 0 else ""
-                lines.append(f"    {cid}{cert}  {c.get('title', '')}")
+                lines.append(f"    {cid} [{storem.claim_standing(c)}]  {c.get('title', '')}")
                 if c.get("fix"):
                     lines.append(f"      fix: {c['fix']}")
                 lines.append(f"      url: {base}/claim/{cid}")

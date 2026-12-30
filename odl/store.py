@@ -1469,6 +1469,28 @@ def post_claim(
     return _hydrate_claim(conn, row, full=True)
 
 
+def standing(status: str, mc: dict[str, Any] | None) -> str:
+    """Where a claim stands, in the words the site and the command line show, from its status and its machine check.
+
+    The status "proposed" only says that no other member has confirmed the claim yet. Next to a passed compiler check
+    that reads as a contradiction, so readers get what the check said instead. The API keeps the status.
+    """
+    if status != "proposed":
+        return status
+    if not mc:
+        return "not verified yet"
+    return "verified" if mc["agrees"] else "not measured" if not_measured(mc.get("verdicts")) else "check failed"
+
+
+def claim_standing(claim: dict[str, Any]) -> str:
+    """`standing` of a claim as the API sends it. A check of an older revision does not speak for a test that can run again."""
+    mc = claim.get("latest_machine_check") or None
+    if (mc and claim.get("kind") == "measured" and claim.get("probe_mode") == "synthetic"
+            and int(mc.get("claim_revision") or 0) < int(claim.get("revision") or 1)):
+        mc = None
+    return standing(str(claim.get("status") or "proposed"), mc)
+
+
 def not_measured(verdicts: Any) -> str:
     """Why a machine check measured nothing, from its verdicts (an object or its JSON); "" for a pass or a failure.
 

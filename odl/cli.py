@@ -192,7 +192,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     for c in res.get("results") or []:
         r = c.get("results") or {}
         diag = " [diagnostic-only]" if "diagnostic-only" in (c.get("tags") or []) else ""
-        print(f"  {c.get('id')}  overlap={c.get('overlap')}  match={r.get('matched', 0)}  [{c.get('status')}]{diag}  {c.get('title')}")
+        print(f"  {c.get('id')}  overlap={c.get('overlap')}  match={r.get('matched', 0)}  [{store.claim_standing(c)}]{diag}  {c.get('title')}")
         if c.get("fix"):
             print(f"    fix: {c['fix']}")
     others = [c for c in res.get("cross_checked") or [] if not c.get("also_in_results")]

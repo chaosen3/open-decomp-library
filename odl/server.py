@@ -317,18 +317,9 @@ def _claims_for_passes(conn) -> list[dict[str, Any]]:
 
 
 def _standing(status: str, mc: dict[str, Any] | None) -> tuple[str, str]:
-    """How a page names where a claim stands: (pill class, words), from its status and its machine check.
-
-    The status "proposed" only says that no other member has confirmed the claim yet. Next to a passed compiler
-    check that reads as a contradiction, so the pages name what the check said instead. The API keeps the status.
-    """
-    if status != "proposed":
-        return ("ok" if status == "confirmed" else "bad" if status == "disputed" else "warn"), status
-    if not mc:
-        return "warn", "not verified yet"
-    if mc["agrees"]:
-        return "cert", "verified"
-    return ("warn", "not measured") if store.not_measured(mc.get("verdicts")) else ("bad", "check failed")
+    """How a page names where a claim stands: (pill class, words). See `store.standing`."""
+    words = store.standing(status, mc)
+    return {"confirmed": "ok", "verified": "cert", "disputed": "bad", "check failed": "bad"}.get(words, "warn"), words
 
 
 def _short_kit(kit_version: str) -> str:
