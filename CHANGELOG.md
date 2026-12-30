@@ -4,8 +4,13 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.39] — 2026-12-30
+
 ### Search
 - The diff page loads the instruction table under an address of its own for each version. A browser that had the page open shortly before 0.5.38 kept the old table for up to an hour, and found no rules by instruction.
+
+### Documentation
+- The README is about a third of its old length, with screenshots of the current site. The details are in `docs/cli.md`, `docs/compilers.md` and `docs/self-hosting.md`.
 
 ## [0.5.38] — 2026-12-30
 
