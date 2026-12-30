@@ -1131,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("--toolchain", default="", help="Optional toolchain section slug to attach to query")
     p_diff.add_argument("--explain", action="store_true", help="Print local reasons for each symptom and pattern")
     p_diff.add_argument("--json", action="store_true", help="Print machine-readable JSON")
-    p_diff.add_argument("--query", action="store_true", help="Send ONLY vocabulary words to a library's find_fix")
+    p_diff.add_argument("--query", action="store_true", help="Send ONLY vocabulary words, known library terms and ids of library rules to a library's find_fix")
     p_diff.add_argument("--url", default="", help="Library base URL (or ODL_URL)")
 
     p_dm = sub.add_parser("decompme", help="Analyze a public decomp.me scratch zero-leak and fetch ranked ODL fixes")

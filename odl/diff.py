@@ -2,26 +2,30 @@
 
 Reads objdiff JSON, f4check aligned diffs, or unified/side-by-side ASM diffs strictly on the
 contributor's machine and emits ONLY fixed symptom/pattern vocabulary words (from the active
-ISA pack) plus identifiers that already exist in the library's own `search_terms` list.
+ISA pack), identifiers that already exist in the library's own `search_terms` list, and ids of library rules
+that name the instructions that differ (that comparison is made here).
 No binary bytes, addresses, or disassembly lines ever leave the machine.
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import difflib
 import json
+import math
 import os
 import re
 import urllib.error
 import urllib.request
 from typing import Any
 
-from . import guard, isa as isam
+from . import guard, isa as isam, mnemonics as mnem
 
 USER_AGENT = "open-decomp-library-cli/0.1"
 MAX_INPUT = 16 * 1024 * 1024
 MAX_PATTERNS_SENT = 4
 MAX_TERMS_SENT = 30
+MAX_NEAR_SENT = 60
 
 # Generic line-parsing regexes (work across x86, x64, PPC, MIPS, ARM)
 # `fadd`, `adde`, `addc`, `dcbf` and `abcd` are instructions, not addresses: without a colon an address has a digit or 8 characters.
@@ -1492,8 +1496,37 @@ def analyse_diff(text: str, pack: isam.IsaPack, symbol: str = "") -> dict[str, A
         "symptom_reasons": {s: sym_why[s] for s in ordered_syms},
         "patterns": ordered_pats,
         "pattern_reasons": {p: pat_why[p] for p in ordered_pats},
+        "instructions": _instructions_that_differ(orig, new, pack),
         "identifiers": identifiers_of(text),
     }
+
+
+def _instructions_that_differ(orig: list[str], new: list[str], pack: isam.IsaPack) -> list[str]:
+    """Names of the instructions one side has more of than the other."""
+    count = [collections.Counter(m for r in side for m in [mnem.mnemonic(r.split(" ", 1)[0], pack.arch)] if m) for side in (orig, new)]
+    return sorted((count[0] - count[1]).keys() | (count[1] - count[0]).keys())
+
+
+def near_by_instructions(ops: list[str], index: dict[str, Any]) -> dict[str, float]:
+    """The rules whose text names the instructions that differ, best first: id and how much of the difference it names, 0 to 1.
+
+    Worked out here, so that the names of the instructions need not be sent. `index` is what the library's
+    `instruction_words` gives. A rare instruction counts for more than `mov`."""
+    rules = [r for r in index.get("rules") or [] if isinstance(r, list) and len(r) == 3]
+    texts = [(str(i), set(str(head).split()), set(str(body).split())) for i, head, body in rules]
+    n = len(texts)
+    weight = {}
+    for op in ops:
+        df = sum(1 for _i, head, body in texts if op in head or op in body)
+        if df:
+            weight[op] = max(0.05, math.log(n / df) / math.log(n + 1))
+    total = sum(weight.values())
+    out: dict[str, float] = {}
+    for i, head, body in texts:
+        got = sum(w if op in head else 0.5 * w for op, w in weight.items() if op in head or op in body)
+        if got:
+            out[i] = max(out.get(i, 0.0), round(got / total, 3))
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_NEAR_SENT])
 
 
 def build_wire_query(
@@ -1553,12 +1586,20 @@ def query_library(
     use_terms: bool = True,
     opener=None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Query a Library server's `find_fix` using strictly zero-leak vocabulary + intersected terms."""
+    """Query a Library server's `find_fix` using strictly zero-leak vocabulary + intersected terms.
+
+    The instructions that differ are compared with the rules on this machine (`near_by_instructions`); what is sent of
+    that is the ids of the rules that name them."""
     known: set[str] | None = None
     if use_terms:
         tr = _post_json(url, "search_terms", {}, key, opener=opener)
         if tr.get("ok"):
             known = {t["term"] for t in tr.get("terms") or [] if isinstance(t, dict) and isinstance(t.get("term"), str)}
     q = build_wire_query(features, pack, known_terms=known, toolchain=toolchain)
+    if features.get("instructions"):
+        ix = _post_json(url, "instruction_words", {"isa": pack.id, "toolchain": toolchain}, key, opener=opener)
+        near = near_by_instructions(features["instructions"], ix) if ix.get("ok") else {}      # an older library has no such table
+        if near:
+            q["near"] = near
     q["limit"] = 10
     return _post_json(url, "find_fix", q, key, opener=opener), q

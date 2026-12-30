@@ -241,7 +241,7 @@ def analyze_decompme(
     query_err = ""
     sent_wire = wire
 
-    if query and odl_url and (feats["symptoms"] or feats["patterns"]):
+    if query and odl_url and (feats["symptoms"] or feats["patterns"] or feats["instructions"]):
         res, sent_wire = diffm.query_library(
             feats, pack, odl_url, key=odl_key, toolchain=eff_tc, opener=odl_opener
         )
@@ -478,8 +478,8 @@ class WatchSession:
         matches: list[dict[str, Any]] = []
         query_err = ""
         cache_hit = False
-        if self.query and self.url and (syms or pats):
-            ck = (self.pack.id, self.toolchain, tuple(syms), tuple(pats))
+        if self.query and self.url and (syms or pats or feats["instructions"]):
+            ck = (self.pack.id, self.toolchain, tuple(syms), tuple(pats), tuple(feats["instructions"]))
             if ck in self._query_cache:
                 matches, query_err = self._query_cache[ck]
                 cache_hit = True

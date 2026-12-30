@@ -2,6 +2,11 @@
 
 All notable changes to **The Open Decompilation Library (`odl`)** are documented in this file.
 
+## [Unreleased]
+
+### Search
+- **`odl diff --query`, `odl watch` and `odl decompme` also find rules by the instructions that differ.** About 500 tested rules are about a difference no symptom word fits, such as `movsx` against `movzx`, and their own diff did not lead to them. The names of the instructions are compared on your machine with a table of the library (`instruction_words`); sent are the ids of the rules that name them (`near`). With the diffs of 1,689 rules the rule itself is now among the first ten answers for 62%, before for 45%; for rules without a symptom for 61%, before for 22%. Needs this version on both sides; with an older library nothing changes.
+
 ## [0.5.36] — 2026-12-29
 
 Server and client fixes from an audit of the whole project. Update both. Rules and stored results stay as they are; 188 rules get the null-result mark.

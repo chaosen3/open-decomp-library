@@ -28,7 +28,7 @@ from . import __version__, backup as backupm, bisect as bisectm, brief as briefm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
-    "search_library", "search_terms", "brief", "brief_many",
+    "search_library", "search_terms", "instruction_words", "brief", "brief_many",
     "facts_function", "facts_type", "facts_type_diff", "facts_header", "facts_unit", "facts_search", "facts_twins",
     "list_roadmaps", "get_roadmap", "tried_list", "my_records", "get_rubric",
     "pending_checks", "list_workers", "list_c2_passes", "list_compiler_passes",
@@ -782,6 +782,8 @@ class LibraryApp:
                 conn, str(data.get("q") or ""), store.int_arg(data, "limit", 20), toolchain=str(data.get("toolchain") or ""))
         if tool == "search_terms":
             return {"terms": store.search_terms(conn)}
+        if tool == "instruction_words":
+            return store.instruction_words(conn, data)
         if tool == "brief":
             return briefm.brief_one(conn, self.facts_path or None, self.profile, str(data.get("target") or data.get("address") or ""), project=str(data.get("project") or ""), rank=self.ranked_for_brief)
         if tool == "brief_many":
