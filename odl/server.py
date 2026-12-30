@@ -1339,7 +1339,7 @@ class LibraryApp:
             '<div class="split"><div class="stack">'
             '<div class="card"><header><h2>Paste a Diff (objdiff JSON, f4check, or unified ASM)</h2></header><div class="body">'
             '<div class="diff-controls">'
-            f'<label class="fld">ISA pack<select id="odl-diff-isa">{isa_opts}</select></label>'
+            f'<label class="fld">ISA pack<select id="odl-diff-isa" data-packs="/isa_packs.json?v={ui.esc(__version__)}">{isa_opts}</select></label>'
             f'<label class="fld">Toolchain / section boost<select id="odl-diff-sec">{sec_opts}</select></label>'
             '<button type="button" id="odl-diff-run" class="btn primary">Analyze &amp; Find Fixes</button>'
             '<button type="button" id="odl-diff-clear" class="btn">Clear</button>'

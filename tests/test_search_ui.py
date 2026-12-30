@@ -58,7 +58,11 @@ class SearchAndDiffPageTests(unittest.TestCase):
                 self.assertIn("EHsc", fts_html)
 
                 # 3. /isa_packs.json exposes all 5 declarative ISA packs with regex grammar
-                st, _, packs_s = _get(f"{base}/isa_packs.json")
+                #    under an address of its own for each version, so that no browser keeps the last version's
+                packs_url = re.search(r'data-packs="([^"]+)"', html).group(1)
+                self.assertEqual(packs_url, f"/isa_packs.json?v={server.__version__}")
+                self.assertIn('getAttribute("data-packs")', (pathlib.Path(server.__file__).parent / "static" / "search.js").read_text(encoding="utf-8"))
+                st, _, packs_s = _get(base + packs_url)
                 self.assertEqual(st, 200)
                 packs = {p["id"]: p for p in json.loads(packs_s)["packs"]}
                 for pid in ("base", "x64-msvc", "x86-msvc", "ppc-mwcc", "mips-ido"):

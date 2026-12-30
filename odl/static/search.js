@@ -1572,7 +1572,7 @@
 
   // Bootstrap: load ISA packs + public library search_terms once
   Promise.all([
-    fetch("/isa_packs.json").then(function (r) { return r.json(); }),
+    fetch((elIsa && elIsa.getAttribute("data-packs")) || "/isa_packs.json").then(function (r) { return r.json(); }),
     fetch("/api/v1/search_terms", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
       .then(function (r) { return r.json(); }).catch(function () { return { ok: false }; })
   ]).then(function (both) {
