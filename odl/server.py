@@ -22,7 +22,7 @@ import time
 import traceback
 import urllib.error
 import urllib.parse
-from typing import Any
+from typing import Any, Callable
 
 from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, datadir, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
 
@@ -783,7 +783,7 @@ class LibraryApp:
         if tool == "search_terms":
             return {"terms": store.search_terms(conn)}
         if tool == "instruction_words":
-            return store.instruction_words(conn, data)
+            return self._ranked("instruction_words", store.instruction_words, conn, {k: str(data.get(k) or "") for k in ("toolchain", "isa")})
         if tool == "brief":
             return briefm.brief_one(conn, self.facts_path or None, self.profile, str(data.get("target") or data.get("address") or ""), project=str(data.get("project") or ""), rank=self.ranked_for_brief)
         if tool == "brief_many":
@@ -1455,13 +1455,16 @@ class LibraryApp:
         The answer is kept while `store.rank_stamp` stays the same, for at most RANK_CACHE_SECONDS. The result is
         the caller's own copy.
         """
-        key = tuple(sorted((k, str(v)) for k, v in ask.items()))
+        return self._ranked("find_fix", store.find_fix_report, conn, ask)
+
+    def _ranked(self, name: str, build: Callable[..., dict[str, Any]], conn, ask: dict[str, Any]) -> dict[str, Any]:
+        key = (name, *sorted((k, str(v)) for k, v in ask.items()))
         stamp = store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old
         now = time.monotonic()
         with self._rank_lock:
             hit = self._rank_cache.get(key)
         if hit is None or hit[0] != stamp or now - hit[1] >= RANK_CACHE_SECONDS:
-            hit = (stamp, now, store.find_fix_report(conn, ask))
+            hit = (stamp, now, build(conn, ask))
             with self._rank_lock:
                 self._rank_cache.pop(key, None)
                 while len(self._rank_cache) >= RANK_CACHE_ENTRIES:

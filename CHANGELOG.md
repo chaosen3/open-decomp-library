@@ -4,6 +4,8 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.37] — 2026-12-30
+
 ### Search
 - **`odl diff --query`, `odl watch` and `odl decompme` also find rules by the instructions that differ.** About 500 tested rules are about a difference no symptom word fits, such as `movsx` against `movzx`, and their own diff did not lead to them. The names of the instructions are compared on your machine with a table of the library (`instruction_words`); sent are the ids of the rules that name them (`near`). With the diffs of 1,689 rules the rule itself is now among the first ten answers for 62%, before for 45%; for rules without a symptom for 61%, before for 22%. Needs this version on both sides; with an older library nothing changes.
 - **`test al, al` against `test eax, eax` is no register swap.** The same register at another width is now reported as `width-extend`. And a `-2` counts as exception state only where it is stored in the frame, not in `test rdx, -2`.

@@ -4,8 +4,9 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
-from odl import diff, isa, mnemonics, profiles, store
+from odl import diff, isa, mnemonics, profiles, server, store
 
 DIFF = """--- target
 +++ mine
@@ -85,6 +86,16 @@ class NearTests(unittest.TestCase):
         self.assertEqual([r[0] for r in store.instruction_words(self.conn, {"toolchain": "x86/msvc-17.00"})["rules"]], [self.sign, self.other])
         self.assertEqual(store.instruction_words(self.conn, {"toolchain": "x64/msvc-17.00"})["rules"], [])
         self.assertEqual(store.find_fix(self.conn, {"near": {self.sign: 1}, "toolchain": "x64/msvc-17.00"}), [])
+
+    def test_the_server_keeps_the_table_until_a_rule_changes(self):
+        app = server.LibraryApp(self.conn.execute("PRAGMA database_list").fetchone()["file"], profiles.load_profile("commons"))
+        ask = lambda: app._dispatch_read(self.conn, None, "instruction_words", {"toolchain": "x86/msvc-17.00"})["rules"]
+        with mock.patch.object(store, "instruction_words", wraps=store.instruction_words) as built:
+            first = ask()
+            self.assertEqual(ask(), first)
+            self.assertEqual(built.call_count, 1)
+            store.amend_claim(self.conn, self.actor, {"id": self.other, "fix": "Copy the struct with movq.", "reason": "test"})
+            self.assertNotEqual(ask(), first)
 
 
 class DetectorTests(unittest.TestCase):
