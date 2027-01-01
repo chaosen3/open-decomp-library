@@ -6,8 +6,10 @@ from __future__ import annotations
 import os
 import pathlib
 import random
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -129,6 +131,56 @@ class AnswerTest(Base):
             facts._lookup_function_single(str(path), "game", "0x140001010")
         self.assertEqual(self.ask("0x00401010"), ("in", "Old::a", "+0x10"))
 
+    def test_file_replaced_just_before_it_is_opened(self):
+        """What is kept of the old file must not be used for the new one that the connection reads."""
+        path = build(self.dir, "game", [fn("0x00401000", 0x40, "Old::a")])
+        self.assertEqual(self.ask("0x140001010"), ["no", "symbol"])         # keeps what the old file has
+        other = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+        new = build(other, "game", [fn("0x140001000", 0x40, "New::a")])
+        real = facts.open_readonly
+
+        def swapped(p):
+            if new.exists():
+                os.replace(new, path)
+                os.utime(path, ns=(2, 2))
+            return real(p)
+        with mock.patch.object(facts, "open_readonly", swapped):
+            _, inside = facts._lookup_function_single(str(path), "game", "0x140001010")
+        self.assertEqual((inside or {}).get("name"), "New::a")
+
+    def test_address_that_is_not_text(self):
+        """`build_facts_db` cannot write one, but a file made elsewhere can hold a blob."""
+        path = build(self.dir, "game", [fn("0x00401000", 0x40, "A"), fn("0x140001000", 0x40, "B")])
+        conn = sqlite3.connect(path)
+        conn.execute("INSERT INTO facts_functions(target_ref, address, name, size) VALUES('sym:x', x'30783132333435363738', 'X', 8)")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.ask("0x00402000"), ["no", "symbol"])
+        self.assertEqual(self.ask("0x00401010"), ("in", "A", "+0x10"))
+        self.assertEqual(self.ask("0x140001010"), ("in", "B", "+0x10"))
+
+    def test_threads_that_come_together_read_a_file_once(self):
+        path = build(self.dir, "game", [fn("0x00401000", 0x40, "A")])
+        real, reads, got = facts._read_address_runs, [], []
+        gate = threading.Barrier(8)
+
+        def slow(conn):
+            reads.append(1)
+            time.sleep(0.3)
+            return real(conn)
+
+        def work():
+            gate.wait()
+            got.append(self.ask("0x00401010", path))
+        with mock.patch.object(facts, "_read_address_runs", slow):
+            threads = [threading.Thread(target=work) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(got, [("in", "A", "+0x10")] * 8)
+        self.assertEqual(len(reads), 1)
+
     def test_threads(self):
         rows = [fn(f"0x{0x1000 + i * 0x10:x}", 0x10, f"T{i}") for i in range(0x2000)]        # 4 and 5 digits
         build(self.dir, "game", rows)
@@ -184,6 +236,16 @@ class CostTest(Base):
         for target in ("0x1fffffff", "0x1000000f", "0xffffffff", "0x1ffffffff", "0x7100000000"):
             with self.subTest(target):
                 self.assertLess(self.steps(target), MANY // 4)
+
+    def test_first_read_of_a_file(self):
+        """A few addresses of another length must not make the one-off read of a file fetch every address."""
+        path = build(self.dir, "both", [fn("sym:other", 1, "X"), fn("0x10000000", 0x10, "Lone")]
+                     + [fn(f"0x{0x140000000 + i * 0x20:x}", 0x10, f"W{i}") for i in range(MANY)])
+        conn = facts.open_readonly(path)
+        self.addCleanup(conn.close)
+        with mock.patch.object(facts.itertools, "groupby", side_effect=AssertionError("read row by row")):
+            runs = facts._read_address_runs(conn)
+        self.assertEqual({n: len(r) for n, r in runs.items()}, {0: 1, 10: 1, 11: 1})
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import bisect
 import itertools
 import json
 import math
+import operator
 import os
 import pathlib
 import re
@@ -388,7 +389,9 @@ def takedown(path: str | pathlib.Path) -> bool:
 _AddressRuns = dict[int, list[tuple[str, str | None]]]
 
 _KNOWN_RUNS = 256
+_JUMPS = 64             # runs looked up one by one before the rest of the file is read in one pass
 _runs: dict[str, tuple[tuple[int, ...], _AddressRuns]] = {}     # file -> its stamp, what it held
+_reading: dict[str, threading.Lock] = {}        # file being read -> held by the thread that reads it
 _runs_lock = threading.Lock()
 
 
@@ -403,23 +406,40 @@ def _address_runs(conn: sqlite3.Connection, path: str, stamp: tuple[int, ...] | 
     """The address runs of the file behind `conn`, read once for each file. Shared between threads: never change one."""
     with _runs_lock:
         known = _runs.get(path)
-    if known is not None and known[0] == stamp:
-        return known[1]
-    runs: _AddressRuns = {}
-    lengths = [r[0] for r in conn.execute("SELECT DISTINCT length(address) FROM facts_functions")]
-    if len(lengths) == 1:
-        runs[lengths[0]] = [("", None)]
-    elif lengths:
-        rows = conn.execute("SELECT address, length(address) FROM facts_functions ORDER BY address")
-        starts = [next(group) for _, group in itertools.groupby(rows, key=lambda r: r[1])]
-        for (first, length), after in itertools.zip_longest(starts, starts[1:]):
-            runs.setdefault(length, []).append((first, after[0] if after else None))
-    if stamp is not None:
+        if known is not None and known[0] == stamp:
+            return known[1]
+        reading = _reading.setdefault(path, threading.Lock())
+    with reading:       # threads that come together for a new file wait for one of them to read it
         with _runs_lock:
-            _runs.pop(path, None)
-            _runs[path] = (stamp, runs)
-            while len(_runs) > _KNOWN_RUNS:
-                del _runs[next(iter(_runs))]
+            known = _runs.get(path)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        runs = _read_address_runs(conn)
+        with _runs_lock:
+            _reading.pop(path, None)
+            if stamp is not None:
+                _runs.pop(path, None)
+                _runs[path] = (stamp, runs)
+                while len(_runs) > _KNOWN_RUNS:
+                    del _runs[next(iter(_runs))]
+    return runs
+
+
+def _read_address_runs(conn: sqlite3.Connection) -> _AddressRuns:
+    cur = conn.cursor()
+    cur.row_factory = None
+    sql = "SELECT address, length(address) FROM facts_functions WHERE address < x''"       # text only: a blob sorts after it
+    starts: list[tuple[str, int]] = []
+    start = cur.execute(f"{sql} ORDER BY address LIMIT 1").fetchone()
+    while start and len(starts) < _JUMPS:
+        starts.append(start)
+        start = cur.execute(f"{sql} AND address > ? AND length(address) <> ? ORDER BY address LIMIT 1", start).fetchone()
+    if start:
+        rows = cur.execute(f"{sql} AND address >= ? ORDER BY address", start[:1])
+        starts += [next(group) for _, group in itertools.groupby(rows, key=operator.itemgetter(1))]
+    runs: _AddressRuns = {}
+    for (first, length), after in itertools.zip_longest(starts, starts[1:]):
+        runs.setdefault(length, []).append((first, after[0] if after else None))
     return runs
 
 
