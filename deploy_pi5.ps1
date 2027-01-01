@@ -4,6 +4,7 @@ param(
     [int]$Port = 8096,
     [string]$BaseUrl = 'https://odl.hashemlabs.com',
     [string]$ContextTar = '',
+    [ValidateSet('', '0', '1')][string]$RequestLog = '',
     [switch]$BuildOnly
 )
 # Deploy The Open Decompilation Library to a Portainer Docker endpoint as its own standalone stack.
@@ -81,6 +82,9 @@ services:
       ODL_TRUST_PROXY: "1"
       ODL_BACKUP_HOURS: "24"
       ODL_BACKUP_KEEP: "14"
+      ODL_REQUEST_LOG: `${ODL_REQUEST_LOG:-}
+      ODL_PAGES_AT_ONCE: `${ODL_PAGES_AT_ONCE:-}
+      ODL_FN_PAGES_AT_ONCE: `${ODL_FN_PAGES_AT_ONCE:-}
       GITHUB_CLIENT_ID: `${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: `${GITHUB_CLIENT_SECRET:-}
     ports:
@@ -262,6 +266,12 @@ if ($existing) {
             $stackEnv += @{ name = 'ODL_CHECKER_KEY'; value = [string]$parsed.raw }
             "provisioned sidecar ODL_CHECKER_KEY id=$($parsed.key_id) into stack env (value suppressed)"
         }
+    }
+    if ($RequestLog) {
+        # the request log (no addresses) stays as the stack has it unless -RequestLog 1 or 0 is given
+        $stackEnv = @($stackEnv | Where-Object { [string]$_.name -ne 'ODL_REQUEST_LOG' })
+        $stackEnv += @{ name = 'ODL_REQUEST_LOG'; value = $RequestLog }
+        "request log: ODL_REQUEST_LOG=$RequestLog in the stack's settings"
     }
     $body = @{ stackFileContent = $compose; env = $stackEnv; prune = $true; pullImage = $false } | ConvertTo-Json -Depth 6
     $u = Invoke-RestMethod -SkipCertificateCheck -Method Put `

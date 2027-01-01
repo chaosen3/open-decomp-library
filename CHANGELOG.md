@@ -4,6 +4,8 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.42] — 2027-01-01
+
 **A busy server answers again.** Steady page traffic made the live site slow for everybody: the export for mirrors took a minute, and `odl sync` gave up after 30 seconds. **Upgrade the server; upgrade `odl` on a mirror as well.**
 
 ### Server
