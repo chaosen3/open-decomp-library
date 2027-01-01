@@ -516,12 +516,14 @@ def _mark_statements() -> list[str]:
     """Triggers that write a new random `rank_mark` with every change to a table of RANK_TABLES (see `rank_mark`).
 
     They live in the database, so a write of any process counts (another server, `odl sync`, SQL by hand). Of a member
-    only the columns that `rank_stamp` looks at count: `last_seen` changes with every sign-in."""
+    only a new value in a column that `rank_stamp` looks at counts: a sign-in writes all of them, mostly unchanged.
+    BINARY, because `login` itself compares without case, and a page shows its case."""
+    member = " OR ".join(f"OLD.{c} IS NOT NEW.{c} COLLATE BINARY" for c in ("id", "login", "trusted", "is_admin", "blocked"))
     out = []
     for t in sorted(RANK_TABLES):
         for op in ("INSERT", "UPDATE", "DELETE"):
-            of = " OF id, login, trusted, is_admin, blocked" if (t, op) == ("members", "UPDATE") else ""
-            out.append(f"CREATE TRIGGER IF NOT EXISTS {t}_mark_{op.lower()} AFTER {op}{of} ON {t} "
+            when = f"WHEN {member} " if (t, op) == ("members", "UPDATE") else ""
+            out.append(f"CREATE TRIGGER IF NOT EXISTS {t}_mark_{op.lower()} AFTER {op} ON {t} {when}"
                        "BEGIN UPDATE rank_mark SET mark = hex(randomblob(16)); END;")
     return out
 

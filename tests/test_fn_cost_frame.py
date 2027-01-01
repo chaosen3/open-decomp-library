@@ -160,6 +160,24 @@ class MarkTests(_Library):
         store.record_tried(self.conn, self.actor, {"target": "0x140001000", "what_tried": "Swapped two locals."})
         self.assertEqual(store.rank_mark(self.conn), mark)
 
+    def test_a_sign_in_leaves_the_mark_unless_it_changes_the_member(self):
+        def sign_in(login, **more):
+            store.upsert_github_member(self.conn, 7, login, "2020-01-01T00:00:00Z", **more)
+            return store.rank_mark(self.conn)
+
+        new = sign_in("carol")
+        self.assertEqual(sign_in("carol"), new)
+        other_case = sign_in("Carol")      # `login` compares without case, but is shown as written
+        self.assertNotEqual(other_case, new)
+        admin = sign_in("Carol", admins={"carol"})
+        self.assertNotEqual(admin, other_case)
+        self.assertEqual(sign_in("Carol"), admin)
+        for column in ("trusted", "is_admin", "blocked"):
+            with self.subTest(column):
+                before = store.rank_mark(self.conn)
+                self.conn.execute(f"UPDATE members SET {column} = 1 - {column} WHERE login = 'carol'")
+                self.assertNotEqual(store.rank_mark(self.conn), before)
+
     def test_an_open_transaction_shows_to_itself_alone_and_not_after_a_rollback(self):
         before = self.in_frame()
         self.assertIn(before, self.frame())
@@ -184,16 +202,49 @@ class MarkTests(_Library):
             self.frame()
         self.assertIn(b"59 rules (29 compiler-verified)", self.frame())
 
-    def test_an_older_copy_put_in_place_and_changed_differently(self):
+    def _copy(self) -> pathlib.Path:
         copy = self.db.with_name("copy.sqlite3")
         dst = sqlite3.connect(copy)
         self.conn.backup(dst)
         dst.close()
-        self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0001'")
-        self.assertIn(b"59 rules (29 compiler-verified)", self.frame())
+        return copy
+
+    def _put_back(self, copy: pathlib.Path) -> None:
         src = sqlite3.connect(copy)
         src.backup(self.conn)
         src.close()
+
+    def test_numbers_counted_after_a_write_are_not_kept_for_the_mark_before_it(self):
+        copy, count = self._copy(), server._library_counts
+
+        def late(conn):      # the write comes after the mark was read and before the counting
+            self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0001'")
+            return count(conn)
+
+        with mock.patch.object(server, "_library_counts", late):
+            self.assertIn(b"59 rules (29 compiler-verified)", self.frame())
+        self._put_back(copy)      # the content that the first mark stands for
+        self.assertIn(b"60 rules (30 compiler-verified)", self.frame())
+
+    def test_two_contents_with_the_same_number_of_writes_have_different_marks(self):
+        copy = self._copy()
+        self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0001'")
+        self.assertIn(b"59 rules (29 compiler-verified)", self.frame())
+        self._put_back(copy)      # no page is asked for between this and the next write
+        self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0002'")
+        self.assertIn(b"59 rules (30 compiler-verified)", self.frame())
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0003'")
+        self.assertEqual(self.app.library_counts(self.conn), {"claims": 58, "machine_verified": 29, "duplicates": 0})
+        self.conn.execute("ROLLBACK")
+        self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0004'")
+        self.assertEqual(self.app.library_counts(self.conn), {"claims": 58, "machine_verified": 30, "duplicates": 0})
+
+    def test_an_older_copy_put_in_place_and_changed_differently(self):
+        copy = self._copy()
+        self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0001'")
+        self.assertIn(b"59 rules (29 compiler-verified)", self.frame())
+        self._put_back(copy)
         self.assertIn(b"60 rules (30 compiler-verified)", self.frame())
         self.conn.execute("UPDATE claims SET status = 'retired' WHERE id = 'L0002'")
         self.assertIn(b"59 rules (30 compiler-verified)", self.frame())
