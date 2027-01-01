@@ -71,8 +71,9 @@ Environment variables of `odl serve`, read once at the start:
 | `ODL_REQUEST_LOG` | off | `1` writes one line to standard output for each finished request |
 | `ODL_PAGES_AT_ONCE` | 4 | how many pages are built at the same time, 1 to 16 |
 | `ODL_FN_PAGES_AT_ONCE` | 2 | the same for function pages (`/fn/...`), which have a limit of their own |
+| `ODL_SYMBOL_PAGES_AT_ONCE` | 2 | the same for questions to the symbol databases (`/facts?...`, `/facts/twins?...`, `/facts/types/diff?...` and the same under `/api/v1/facts/`) |
 
-Any other value of the last two means the default. More pages at once are not faster: they share one processor.
+Any other value of the last three means the default. More pages at once are not faster: they share one processor.
 
 A line of the log:
 

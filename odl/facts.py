@@ -713,6 +713,28 @@ def _type_names(f: _FactsFile) -> _TypeNames | None:
     return f.type_names
 
 
+def warm(path: str | pathlib.Path | None) -> None:
+    """Read once what is kept for each facts file (address lengths and type names), so that no visitor waits for it.
+
+    For a thread beside a server that has just started. A file that is missing or cannot be read is left to the request
+    that asks for it, and so is one that is replaced later."""
+    try:
+        for f in _facts_files(path):            # the addresses of all files first: they are quick, and most pages need them
+            conn, stamp = _open_stamped(f.entry["path"])
+            if conn is None:
+                continue
+            try:
+                _address_runs(conn, f.entry["path"], stamp)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+        for f in _facts_files(path):
+            _type_names(f)
+    except OSError:                             # the folder itself cannot be read
+        pass
+
+
 def _type_names_of_conn(conn: sqlite3.Connection) -> _TypeNames | None:
     """The names `_type_names` keeps for the file of `conn`, or None when nothing has read them yet.
 
