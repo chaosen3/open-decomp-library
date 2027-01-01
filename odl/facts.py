@@ -589,8 +589,10 @@ class _TypeNames:
         hashes, ids = array.array("q"), array.array("q")
         self.count = 0
         for row_id, raw in conn.execute("SELECT id, CAST(name AS BLOB) FROM facts_types"):
-            low = raw.lower()               # of bytes: folds A-Z only, as NOCASE and LIKE do
             self.count += 1
+            if raw is None:                 # a file made elsewhere: such a row has no name to ask for
+                continue
+            low = raw.lower().split(b"\0", 1)[0]        # of bytes: folds A-Z only. Both, and the NUL, as NOCASE and LIKE do
             hashes.append(hash(low))
             ids.append(row_id)
             at = low.find(b"::")
@@ -604,41 +606,45 @@ class _TypeNames:
 
     def rows(self, name: str, *, suffix: bool = False) -> list[int]:
         """Ids of the rows that can be called `name` (or, with `suffix`, end in `::name`)."""
-        h = hash((("::" if suffix else "") + name).encode("utf-8").lower())
+        h = hash((("::" if suffix else "") + name).encode("utf-8").lower().split(b"\0", 1)[0])
         lo = bisect.bisect_left(self._hashes, h)
         return self._ids[lo:bisect.bisect_right(self._hashes, h, lo)].tolist()
 
 
-_MAX_TYPE_IDS = 500             # in one statement; a name with more rows than this is looked for in the whole table
+_MAX_TYPE_IDS = 5000            # in one statement; a name with more rows than this is looked for in the whole table
 
 
-def _type_names(f: _FactsFile, conn: sqlite3.Connection | None = None) -> _TypeNames | None:
-    """The type names of one facts file, read once per file. None: unreadable, so the caller must ask the database."""
+def _type_names(f: _FactsFile) -> _TypeNames | None:
+    """The type names of one facts file, read once per file. None: unreadable or replaced, so the caller must ask the database."""
     if f.type_names is None:
         with f.type_names_lock:             # the others wait: reading the names is the expensive part
             if f.type_names is None:
-                own = conn or open_readonly(f.entry["path"])
-                if own is None:
+                conn = open_readonly(f.entry["path"])
+                if conn is None:
                     return None
                 try:
-                    f.type_names = _TypeNames(own)
-                except sqlite3.Error:
+                    names = _TypeNames(conn)
+                    if _stamp(os.stat(f.entry["path"])) != f.stamp:
+                        return None         # replaced since it was listed: these may be the names of the next file
+                    f.type_names = names
+                except (OSError, sqlite3.Error):
                     return None
                 finally:
-                    if conn is None:
-                        own.close()
+                    conn.close()
     return f.type_names
 
 
 def _type_names_of_conn(conn: sqlite3.Connection) -> _TypeNames | None:
-    """`_type_names` for a caller that has only the connection. None when its file is not one `_facts_files` listed."""
+    """The names `_type_names` keeps for the file of `conn`, or None when nothing has read them yet.
+
+    They are not read here: `conn` may still be on a file that was replaced, and for one question a scan is cheaper."""
     try:
         stamp = _stamp(os.stat(conn.execute("PRAGMA database_list").fetchone()[2]))
     except (OSError, sqlite3.Error):
         return None
     with _known_lock:
-        f = next((f for files in _known.values() for f in files.values() if f.stamp == stamp), None)
-    return _type_names(f, conn) if f is not None else None
+        return next((f.type_names for files in _known.values() for f in files.values()
+                     if f.stamp == stamp and f.type_names is not None), None)
 
 
 def _suffix_where(names: _TypeNames | None, cleaned: str) -> tuple[str, tuple[Any, ...]] | None:
@@ -722,7 +728,8 @@ def _collect_type_hints_in_conn(
         start, args = "", (pat, limit)
         if whole and idx < 2:       # a name that starts so: LIKE with a bound pattern does not use the index, a range does
             low = cleaned + ("<" if idx == 0 else "")
-            start, args = "name >= ? COLLATE NOCASE AND name < ? COLLATE NOCASE AND ", (low, low + "\U0010ffff", *args)
+            start = "name >= ? COLLATE NOCASE AND name < CAST(? AS TEXT) COLLATE NOCASE AND "
+            args = (low, low.encode("utf-8") + b"\xff", *args)         # no character has a byte that high
         for r in conn.execute(
             f"SELECT DISTINCT name FROM facts_types WHERE {start}name LIKE ? ESCAPE '\\' COLLATE NOCASE "
             "ORDER BY (CASE WHEN instr(name, '<') = 0 THEN 0 ELSE 1 END), length(name), name LIMIT ?",
@@ -2814,15 +2821,16 @@ def type_layout_sizes(path: str | pathlib.Path, name: str) -> list[dict[str, Any
     if not hits:
         longer = _suffix_type_names(files, cleaned, enough=2)
         hits = _rows_of_type(files, next(iter(longer.values()))) if len(longer) == 1 else []
-    return [
-        {
+    out = []
+    for f, row in hits:
+        list(json.loads(row["bases"] or "[]"))      # unused, but a damaged record is the same error as in diff_type_layouts
+        out.append({
             "project": f.entry["project"],
             "size": row["size"],
             "size_hex": _size_hex(row["size"]),
             "field_count": sum(isinstance(fl, dict) for fl in json.loads(row["fields"] or "[]")),
-        }
-        for f, row in hits
-    ]
+        })
+    return out
 
 
 def diff_type_layouts(

@@ -2,6 +2,7 @@
 import contextlib
 import json
 import pathlib
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -126,6 +127,67 @@ class TypeCostTests(unittest.TestCase):
         self.assertEqual([p["project"] for p in self._brief(0)["sibling_layouts_available"]], ["two"])
         (self.fdir / "two.sqlite3").unlink()
         self.assertEqual([p["project"] for p in self._brief(0)["sibling_layouts_available"]], ["one"])
+
+    def test_a_file_replaced_while_a_request_runs(self):
+        self._build("asker", functions=["Late::f"])
+        self._build("one", [_type("Old::Thing")])
+        gone = self.root / "gone.sqlite3"           # the file as the running request has it open
+        gone.write_bytes((self.fdir / "one.sqlite3").read_bytes())
+        listed = facts._facts_files(self.fdir)
+        self._build("one", [_type("NS::Late", 48, 2)])
+        self.assertIsNone(facts._type_names(next(f for f in listed if f.entry["project"] == "one")))    # not under the old stamp
+        facts.list_facts_dbs(self.fdir)             # another request lists the new file
+
+        class Running:              # Windows does not replace an open file, so: the old rows under the new file's path
+            def __init__(self, conn, path):
+                self.conn, self.path = conn, path
+
+            def execute(self, sql, *args):
+                cur = self.conn.execute(sql, *args)
+                return mock.Mock(fetchone=lambda: (0, "main", str(self.path))) if "database_list" in sql else cur
+
+        with contextlib.closing(facts.open_readonly(gone)) as conn:
+            self.assertEqual(facts._find_type_row_in_conn(Running(conn, self.fdir / "one.sqlite3"), "Late"), (None, []))
+        self.assertEqual([p["size"] for p in self._brief(0)["sibling_layouts_available"]], [48])
+        self.assertEqual(facts.diff_type_layouts(self.fdir, "Late")["resolved_name"], "NS::Late")
+
+    def test_one_lookup_does_not_read_all_names(self):
+        self._small()
+        with mock.patch.object(facts, "_TypeNames", side_effect=AssertionError("read")):
+            self.assertIsNone(facts.lookup_function(self.fdir, "0x401000", project="asker")["type"])
+
+    def test_names_with_a_nul_or_the_last_character(self):
+        self._build("asker", functions=["Foo::f"])
+        self._build("one", [_type("A::Foo\0x", 12), _type("Q\U0010ffffz"), _type("Bar\0y", 4)])
+        self.assertEqual([p["size"] for p in self._brief(0)["sibling_layouts_available"]], [12])
+        self.assertEqual(facts.diff_type_layouts(self.fdir, "Foo")["resolved_name"], "A::Foo\0x")
+        self.assertEqual(facts.diff_type_layouts(self.fdir, "BAR\0y")["matched_count"], 1)
+        self.assertEqual(facts.diff_type_layouts(self.fdir, "Q")["did_you_mean"], ["Q\U0010ffffz"])
+
+    def test_records_build_facts_db_does_not_write(self):
+        self._build("asker", functions=["Shared::f", "Deep::f"])
+        self._build("one", [_type("Shared"), _type("NS::Deep")])
+        with contextlib.closing(sqlite3.connect(self.fdir / "one.sqlite3")) as conn:
+            conn.executescript(
+                "CREATE TABLE t AS SELECT * FROM facts_types; DROP TABLE facts_types; ALTER TABLE t RENAME TO facts_types;"
+                "INSERT INTO facts_types(id, name) VALUES (9, NULL); UPDATE facts_types SET bases = '{' WHERE name = 'Shared'")
+        self.assertEqual([p["size"] for p in self._brief(1)["sibling_layouts_available"]], [8])
+        self.assertEqual(facts.diff_type_layouts(self.fdir, "Deep")["available_type_projects"][0]["types"], 3)
+        for ask in (facts.diff_type_layouts, facts.type_layout_sizes):
+            with self.assertRaises(json.JSONDecodeError):
+                ask(self.fdir, "Shared")
+
+    def test_a_common_class_name_does_not_read_the_own_table(self):
+        steps = []
+        for n in (600, 6000):
+            where = self.root / f"c{n}"
+            self._build("asker", [_type(f"K{i}::iterator") for i in range(600)] + [_type(f"Own{i}") for i in range(n)],
+                        ["iterator::f"], where)
+            facts.type_layout_sizes(where, "iterator")
+            with self._counted() as seen:
+                self.assertIsNone(facts.lookup_function(where, "0x401000")["type"])
+            steps.append(seen["steps"])
+        self.assertLess(steps[1], steps[0] + 200)
 
     def test_threads_read_the_names_once(self):
         self._small()
