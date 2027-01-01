@@ -4,6 +4,22 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+**A busy server answers again.** Steady page traffic made the live site slow for everybody: the export for mirrors took a minute, and `odl sync` gave up after 30 seconds. **Upgrade the server; upgrade `odl` on a mirror as well.**
+
+### Server
+- **Every page is much cheaper.** The frame around each page asked for the whole compiler list to print one number, which read every measured rule: about 2,360 database statements a page on the live library, for a rule page and for a "not found" page alike. It now reads the workers' last reports only. The list of symbol databases, which every page opened one by one, is kept until a file changes. On the test machine the server answers about ten times as many pages a second. No page says anything different.
+- **The export for mirrors (`/export/bundle.json`) is built once per change.** It is kept until something in it changes (five minutes at most), built by one request at a time and read in 35 statements instead of about 26,600. It no longer waits for a place among the pages. It answers with an `ETag` and `304 Not Modified`, and gzipped when the client accepts that. The content is the same, byte for byte.
+- A change made while the export was being built could put one rule both among the claims and among the withdrawn rules. The export now reads one moment of the library.
+- `store.pending_checks` (the compiler farm's to-do list) no longer reads the rules that are already checked.
+- **Optional request log** (`ODL_REQUEST_LOG=1`): one line per request with the method, the kind of page, the status, the time, the size, the kind of client and a six-digit mark that is the same for one client until the next restart. No address, path, search text, key or cookie is written. It is off unless switched on.
+- `ODL_PAGES_AT_ONCE` and `ODL_FN_PAGES_AT_ONCE` set how many pages are built at the same time (defaults 4 and 2, as before).
+- Addresses such as `/loginx` or `/auth/anything` no longer skip the limit on pages built at once.
+
+### Command line
+- **`odl sync` waits two minutes, tries a second time, and says what happened.** A server that is busy (502, 503, 504, 524), slow or cuts the connection gets one more try, after the time it asks for (a minute at most). A failed download ends with a plain message and exit code 2, and changes nothing. Before, it was a traceback after 30 seconds.
+- `odl sync` downloads before it locks the mirror's database, so a mirror that is being served can keep writing during a slow download. Do not run two syncs of one mirror at the same time: the one that finishes last wins, even if its download is the older one.
+- `odl sync` and `odl cross-check` accept a gzipped export.
+
 ## [0.5.41] — 2026-12-30
 
 ### Command line
