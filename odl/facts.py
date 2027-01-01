@@ -9,8 +9,11 @@ Preserves the security architecture of boardapp/pdb.py:
 """
 from __future__ import annotations
 
+import bisect
+import itertools
 import json
 import math
+import operator
 import os
 import pathlib
 import re
@@ -145,6 +148,15 @@ _known: dict[str, dict[str, _FactsFile]] = {}               # path asked for -> 
 _known_lock = threading.Lock()
 
 
+def _stamp(path: str | pathlib.Path) -> tuple[int, ...] | None:
+    """Says whether a facts file is still the one that was read. None if there is no such file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def _facts_files(path: str | pathlib.Path | None) -> list[_FactsFile]:
     """The facts files behind `path` in display order. Shared between threads: callers must copy what they hand out."""
     if not path:
@@ -165,11 +177,9 @@ def _facts_files(path: str | pathlib.Path | None) -> list[_FactsFile]:
     now: dict[str, _FactsFile] = {}
     order = ("spore", "f3decomp", "fnvdecomp", "f4decomp", "oblivion", "nwn2-aesir", "nwn1", "msvc2012-c2", "saints-row-4")
     for fp in files:
-        try:
-            st = fp.stat()          # before the read: a file replaced meanwhile then no longer fits its stamp
-        except OSError:
+        stamp = _stamp(fp)          # before the read: a file replaced meanwhile then no longer fits its stamp
+        if stamp is None:
             continue
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
         old = before.get(str(fp))
         if old is not None and old.stamp == stamp:
             now[str(fp)] = old
@@ -222,7 +232,7 @@ def open_readonly(path: str | pathlib.Path) -> sqlite3.Connection | None:
     if not path or not os.path.isfile(path):
         return None
     try:
-        uri = pathlib.Path(path).resolve().as_uri() + "?mode=ro"
+        uri = pathlib.Path(path).absolute().as_uri() + "?mode=ro"       # SQLite follows links itself
         conn = sqlite3.connect(uri, uri=True, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
@@ -374,19 +384,93 @@ def takedown(path: str | pathlib.Path) -> bool:
     return False
 
 
-def _containing_function(conn: sqlite3.Connection, addr: str) -> dict[str, Any] | None:
-    """If `addr` falls inside a known function body [start, start + size), return its info."""
+# Where the addresses of each length are in one facts file, in text order: length -> [(first address, first address
+# after them that has another length, or None)]. Most files have one length and so one entry.
+_AddressRuns = dict[int, list[tuple[str, str | None]]]
+
+_KNOWN_RUNS = 256
+_JUMPS = 64             # runs looked up one by one before the rest of the file is read in one pass
+_runs: dict[str, tuple[tuple[int, ...], _AddressRuns]] = {}     # file -> its stamp, what it held
+_reading: dict[str, threading.Lock] = {}        # file being read -> held by the thread that reads it
+_runs_lock = threading.Lock()
+
+
+def _open_stamped(path: str) -> tuple[sqlite3.Connection | None, tuple[int, ...] | None]:
+    """A connection and the stamp of the file it reads; no stamp if the file was replaced while it was opened."""
+    before = _stamp(path)
+    conn = open_readonly(path)
+    return conn, before if _stamp(path) == before else None
+
+
+def _address_runs(conn: sqlite3.Connection, path: str, stamp: tuple[int, ...] | None) -> _AddressRuns:
+    """The address runs of the file behind `conn`, read once for each file. Shared between threads: never change one."""
+    with _runs_lock:
+        known = _runs.get(path)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        reading = _reading.setdefault(path, threading.Lock())
+    with reading:       # threads that come together for a new file wait for one of them to read it
+        with _runs_lock:
+            known = _runs.get(path)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        runs = _read_address_runs(conn)
+        with _runs_lock:
+            _reading.pop(path, None)
+            if stamp is not None:
+                _runs.pop(path, None)
+                _runs[path] = (stamp, runs)
+                while len(_runs) > _KNOWN_RUNS:
+                    del _runs[next(iter(_runs))]
+    return runs
+
+
+def _read_address_runs(conn: sqlite3.Connection) -> _AddressRuns:
+    cur = conn.cursor()
+    cur.row_factory = None
+    sql = "SELECT address, length(address) FROM facts_functions WHERE address < x''"       # text only: a blob sorts after it
+    starts: list[tuple[str, int]] = []
+    start = cur.execute(f"{sql} ORDER BY address LIMIT 1").fetchone()
+    while start and len(starts) < _JUMPS:
+        starts.append(start)
+        start = cur.execute(f"{sql} AND address > ? AND length(address) <> ? ORDER BY address LIMIT 1", start).fetchone()
+    if start:
+        rows = cur.execute(f"{sql} AND address >= ? ORDER BY address", start[:1])
+        starts += [next(group) for _, group in itertools.groupby(rows, key=operator.itemgetter(1))]
+    runs: _AddressRuns = {}
+    for (first, length), after in itertools.zip_longest(starts, starts[1:]):
+        runs.setdefault(length, []).append((first, after[0] if after else None))
+    return runs
+
+
+def _rows_below(conn: sqlite3.Connection, runs: _AddressRuns, addr: str, limit: int) -> list[sqlite3.Row]:
+    """The `limit` functions closest below `addr` whose address is as long as `addr`, closest first.
+
+    Asking SQLite for `length(address) = ?` instead makes it walk over every address of another length on the way, which
+    is the whole index when `addr` comes from a project with longer or shorter addresses."""
+    same = runs.get(len(addr), [])
+    rows: list[sqlite3.Row] = []
+    for first, after in reversed(same[:bisect.bisect_left(same, addr, key=lambda run: run[0])]):
+        rows += conn.execute(
+            "SELECT target_ref, address, name, size FROM facts_functions "
+            "WHERE address >= ? AND address < ? ORDER BY address DESC LIMIT ?",
+            (first, addr if after is None else min(addr, after), limit - len(rows)),
+        ).fetchall()
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def _containing_function(conn: sqlite3.Connection, addr: str, path: str, stamp: tuple[int, ...] | None) -> dict[str, Any] | None:
+    """If `addr` falls inside a known function body [start, start + size), return its info. `path` and `stamp` are
+    those of the file behind `conn`, from `_open_stamped`."""
     if not addr.startswith("0x"):
         return None
     try:
         a = int(addr, 16)
     except ValueError:
         return None
-    for r in conn.execute(
-        "SELECT target_ref, address, name, size FROM facts_functions "
-        "WHERE length(address) = ? AND address < ? ORDER BY address DESC LIMIT 4",
-        (len(addr), addr),
-    ).fetchall():
+    for r in _rows_below(conn, _address_runs(conn, path, stamp), addr, 4):
         sz = r["size"] or 0
         if sz <= 0:
             continue
@@ -418,7 +502,7 @@ def _names_at(conn: sqlite3.Connection, tref: str, name: str, shown: int = OTHER
 
 def _match_in_project(d: dict[str, Any], tref: str) -> dict[str, Any] | None:
     """What one database has at `tref`, in short: a function that starts there, or one that contains it."""
-    conn = open_readonly(d["path"])
+    conn, stamp = _open_stamped(d["path"])
     if conn is None:
         return None
     try:
@@ -429,7 +513,7 @@ def _match_in_project(d: dict[str, Any], tref: str) -> dict[str, Any] | None:
             hit = {"target": row["target_ref"], "address": row["address"], "name": row["name"], "size": row["size"],
                    "names_at_address": _names_at(conn, tref, row["name"], 0)[0]}
         else:
-            hit = _containing_function(conn, tref)
+            hit = _containing_function(conn, tref, d["path"], stamp)
     finally:
         conn.close()
     if hit is None:
@@ -446,16 +530,16 @@ def other_projects_note(tref: str, primary: str, others: list[dict[str, Any]]) -
 
 
 def _lookup_function_single(db_path: str, proj: str, tref: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    conn = open_readonly(db_path)
+    conn, stamp = _open_stamped(db_path)
     if conn is None:
         return None, None
     try:
-        meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
         row = conn.execute(
             "SELECT * FROM facts_functions WHERE target_ref = ? OR address = ? LIMIT 1", (tref, tref)
         ).fetchone()
         if not row:
-            return None, _containing_function(conn, tref)
+            return None, _containing_function(conn, tref, db_path, stamp)
+        meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
         fn = dict(row)
         for k in ("params", "locals", "inlined"):
             fn[k] = json.loads(fn[k] or "[]")
