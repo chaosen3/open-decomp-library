@@ -685,9 +685,16 @@ class _KeptNames:
                 hashes.append(hash(low[at:]))
                 ids.append(row_id)
                 at = low.find(b"::", at + 1)
-        order = sorted(range(len(hashes)), key=hashes.__getitem__)
-        self._hashes = array.array("q", (hashes[i] for i in order))
-        self._ids = array.array("q", (ids[i] for i in order))
+        # Sorted in 64 parts, by the top bits of the hash: one sort of them all stops every other thread of the server
+        # for as long as it takes (a quarter of a second for 700,000 entries). The order is that of one stable sort.
+        parts: list[list[int]] = [[] for _ in range(64)]
+        for i, h in enumerate(hashes):
+            parts[(h >> 58) + 32].append(i)
+        self._hashes, self._ids = array.array("q"), array.array("q")
+        for part in parts:
+            part.sort(key=hashes.__getitem__)
+            self._hashes.extend(hashes[i] for i in part)
+            self._ids.extend(ids[i] for i in part)
 
     def rows(self, name: str, *, suffix: bool = False) -> list[int]:
         """Ids of the rows that can be called `name` (or, with `suffix`, end in `::name`)."""
@@ -777,6 +784,29 @@ def _may_have_type(f: _FactsFile, name: str) -> bool:
     """False if the names of `f` have been read and `name` is not one of them. Does not read them."""
     names = f.type_names
     return names is None or bool(names.rows(name))
+
+
+def warm(path: str | pathlib.Path | None) -> None:
+    """Read once what is kept for each facts file (address lengths, type names and unit names), so that no visitor waits for it.
+
+    For a thread beside a server that has just started. A file that is missing or cannot be read is left to the request
+    that asks for it, and so is one that is replaced later."""
+    try:
+        for f in _facts_files(path):            # the addresses of all files first: they are quick, and most pages need them
+            conn, stamp = _open_stamped(f.entry["path"])
+            if conn is None:
+                continue
+            try:
+                _address_runs(conn, f.entry["path"], stamp)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+        for f in _facts_files(path):
+            _type_names(f)
+            _unit_names(f)
+    except OSError:                             # the folder itself cannot be read
+        pass
 
 
 def _type_names_of_conn(conn: sqlite3.Connection) -> _TypeNames | None:

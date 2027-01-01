@@ -240,10 +240,19 @@ PASS_CACHE_MIN_SECONDS = 15
 
 #: Function pages: there is one for every address, so a crawler never runs out of them. At most this many are built at
 #: once, this many more may wait, and for this long; the others are asked to come back later.
-#: (ODL_FN_PAGES_AT_ONCE and ODL_PAGES_AT_ONCE set the two "at once" numbers without a new release.)
+#: (ODL_FN_PAGES_AT_ONCE, ODL_SYMBOL_PAGES_AT_ONCE and ODL_PAGES_AT_ONCE set the "at once" numbers without a new release.)
 FN_PAGES_AT_ONCE = 2
 FN_PAGES_WAITING = 8
 FN_PAGE_WAIT_SECONDS = 5.0
+#: The same for questions to the symbol databases: every function page links to some, so they have no end either.
+#: Only with a query: /facts alone is one page, and has its place among the others.
+SYMBOL_PATHS = frozenset({
+    "/facts", "/facts/twins", "/facts/types/diff",
+    "/api/v1/facts/twins", "/api/v1/facts/type_diff", "/api/v1/facts/header",
+})
+SYMBOL_PAGES_AT_ONCE = 2
+SYMBOL_PAGES_WAITING = 8
+SYMBOL_PAGE_WAIT_SECONDS = 5.0
 #: The same for all other pages together. More at once does not make them faster: they share one processor.
 PAGES_AT_ONCE = 4
 PAGES_WAITING = 28
@@ -274,7 +283,10 @@ BUSY_REPLY = (
     b"Cache-Control: no-store\r\nConnection: close\r\n\r\nThe library is busy. Please try again in a moment.\n"
 )
 #: Asked of crawlers that honour it.
-ROBOTS_TXT = b"User-agent: *\nDisallow: /fn/\nCrawl-delay: 5\n"
+ROBOTS_TXT = (
+    b"User-agent: *\nDisallow: /fn/\nDisallow: /facts?\nDisallow: /facts/twins?\nDisallow: /facts/types/diff?\n"
+    b"Disallow: /api/v1/facts/\nCrawl-delay: 5\n"
+)
 
 
 #: An address that asks for a file gets a plain 404. (Section names such as x64/msvc-17.00 hold a dot too.)
@@ -558,6 +570,8 @@ class LibraryApp:
         self._rank_cache: dict[tuple, tuple[Any, float, dict[str, Any]]] = {}
         self._counts: tuple[str, dict[str, int]] | None = None      # (store.rank_mark, what _library_counts gave)
         self.fn_gate = Gate(self.auth_cfg.fn_pages_at_once or FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
+        self.symbol_gate = Gate(
+            self.auth_cfg.symbol_pages_at_once or SYMBOL_PAGES_AT_ONCE, SYMBOL_PAGES_WAITING, SYMBOL_PAGE_WAIT_SECONDS)
         self.page_gate = Gate(self.auth_cfg.pages_at_once or PAGES_AT_ONCE, PAGES_WAITING, PAGE_WAIT_SECONDS)
         self.export_gate = Gate(1, PAGES_WAITING, PAGE_WAIT_SECONDS)      # one export is built at a time
         self._export: tuple[tuple, float, tuple[str, bytes, bytes]] | None = None      # (stamp, when, what export_bundle gives)
@@ -596,6 +610,18 @@ class LibraryApp:
         if mark and store.rank_mark(conn) == mark:      # nothing was written meanwhile: all three numbers belong to this mark
             self._counts = (mark, dict(counts))
         return counts
+
+    def warm_up(self) -> threading.Thread:
+        """For a server that starts: read what the first symbol pages need, beside the requests and not before them."""
+        th = threading.Thread(target=factsm.warm, args=(self.facts_path,), name="odl-warm-up", daemon=True)
+        th.start()
+        return th
+
+    def gate_for(self, path: str, query: str) -> Gate:
+        """The gate of a page, by its decoded path and its query as sent."""
+        if path.startswith("/fn/"):
+            return self.fn_gate
+        return self.symbol_gate if query and path in SYMBOL_PATHS else self.page_gate
 
     def get_static(self, rel_path: str) -> tuple[bytes, str, str] | None:
         if rel_path not in STATIC_FILES:
@@ -4522,7 +4548,7 @@ def make_handler(app: LibraryApp):
             path = urllib.parse.unquote(u.path) or "/"
             if path in UNGATED or path.startswith(UNGATED_PREFIXES) or path == EXPORT_PATH:
                 return self._get(u, path)
-            gate = app.fn_gate if path.startswith("/fn/") else app.page_gate
+            gate = app.gate_for(path, u.query)
             if not gate.enter():
                 return self._send_busy()
             self._gate = gate

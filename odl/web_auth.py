@@ -52,6 +52,7 @@ class AuthConfig:
     request_log: bool = False
     pages_at_once: int | None = None      # None: the server's own number
     fn_pages_at_once: int | None = None
+    symbol_pages_at_once: int | None = None
 
     @property
     def github_configured(self) -> bool:
@@ -96,6 +97,7 @@ class AuthConfig:
             request_log=_flag(e.get("ODL_REQUEST_LOG"), default=False),
             pages_at_once=_at_once(e.get("ODL_PAGES_AT_ONCE")),
             fn_pages_at_once=_at_once(e.get("ODL_FN_PAGES_AT_ONCE")),
+            symbol_pages_at_once=_at_once(e.get("ODL_SYMBOL_PAGES_AT_ONCE")),
         )
 
 

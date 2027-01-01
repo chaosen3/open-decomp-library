@@ -1098,6 +1098,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         app.backup_scheduler.start()
     srv = srvm.create_server(app, host=args.host, port=args.port)
     print(f"Serving {prof.title} ({prof.id}) on {base_url} (MCP: {base_url}/mcp, start.md: {base_url}/start.md)", flush=True)
+    app.warm_up()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -20,6 +20,7 @@ services:
       # ODL_REQUEST_LOG: "1"         # one line per request in the container log, without addresses
       # ODL_PAGES_AT_ONCE: "4"       # pages built at the same time, 1 to 16
       # ODL_FN_PAGES_AT_ONCE: "2"    # the same for function pages
+      # ODL_SYMBOL_PAGES_AT_ONCE: "2"    # the same for questions to the symbol databases
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
     ports:
