@@ -16,6 +16,10 @@ services:
       ODL_TRUST_PROXY: "1"
       ODL_BACKUP_HOURS: "24"
       ODL_BACKUP_KEEP: "14"
+      # Optional, see docs/self-hosting.md "See and limit the traffic":
+      # ODL_REQUEST_LOG: "1"         # one line per request in the container log, without addresses
+      # ODL_PAGES_AT_ONCE: "4"       # pages built at the same time, 1 to 16
+      # ODL_FN_PAGES_AT_ONCE: "2"    # the same for function pages
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
     ports:
