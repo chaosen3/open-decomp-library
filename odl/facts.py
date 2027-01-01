@@ -713,8 +713,12 @@ class _UnitNames:
         spellings = conn.execute(
             "SELECT min(rowid), CAST(unit AS BLOB), COUNT(*) FROM facts_functions GROUP BY unit").fetchall()
         self.functions = _KeptNames((row_id, raw) for row_id, raw, _ in spellings)
-        total = sum(n for _, _, n in spellings)
-        self.large = {row_id for row_id, _, n in spellings if n * 4 >= total}       # a quarter of the file or more
+        self.total = sum(n for _, _, n in spellings)
+        self._many = {row_id: n for row_id, _, n in spellings if n * n >= self.total}
+
+    def count(self, fn_ids: list[int]) -> int:
+        """Functions in the units with these rows, or 0 if so few that fetching them all costs next to nothing."""
+        return sum(self._many.get(i, 0) for i in fn_ids)
 
 
 _MAX_TYPE_IDS = 5000            # in one statement; a name with more rows than this is looked for in the whole table
@@ -750,6 +754,17 @@ def _unit_names(f: _FactsFile) -> _UnitNames | None:
             if f.unit_names is None:
                 f.unit_names = _read_names(f, _UnitNames)
     return f.unit_names
+
+
+def _first_of_unit(conn: sqlite3.Connection, unit: str, limit: int, rows: int) -> list[sqlite3.Row] | None:
+    """The first `limit` functions of a unit if they are among the first `rows` of the file, else None."""
+    last = conn.execute("SELECT target_ref FROM facts_functions ORDER BY target_ref LIMIT 1 OFFSET ?", (rows,)).fetchone()
+    if last is None:
+        return None
+    fns = conn.execute(
+        "SELECT target_ref, name, size, tier, toolchain FROM facts_functions "
+        "WHERE target_ref <= ? AND unit = ? COLLATE NOCASE ORDER BY target_ref LIMIT ?", (last[0], unit, limit)).fetchall()
+    return fns if len(fns) == limit else None
 
 
 def _open_listed(f: _FactsFile) -> tuple[sqlite3.Connection | None, bool]:
@@ -1089,20 +1104,26 @@ def lookup_unit(path: str | pathlib.Path, unit: str, limit: int = 500, *, projec
             continue
         try:
             in_units = in_functions = ""
-            order = "target_ref"
+            order, most, fns = "target_ref", min(500, max(1, limit)), None
             if names and listed and len(unit_ids) + len(fn_ids) <= _MAX_TYPE_IDS:
                 in_units = f"rowid IN ({','.join(map(str, unit_ids))}) AND "
-                # For a large part of the file, walking it in the order asked for comes to `limit` functions sooner
-                if names.large.isdisjoint(fn_ids):
+                # A large part of the file is not fetched and sorted: walking it in the order asked for comes to `most`
+                # functions sooner. A smaller part only if it is spread over the file, so that walk is given up after
+                # 1.5 times the rows it should take, if those are at most half of what there is to sort.
+                n = names.count(fn_ids)
+                if n * 4 < names.total:
+                    if n and n * n >= 3 * most * names.total:
+                        fns = _first_of_unit(conn, u, most, 3 * most * names.total // (2 * n))
                     some = ",".join(map(str, fn_ids))
                     in_functions = f"unit IN (SELECT unit FROM facts_functions WHERE rowid IN ({some})) AND "
                     order = "+target_ref, rowid"        # the same order, but not by the index on target_ref
             urow = conn.execute(f"SELECT * FROM facts_units WHERE {in_units}unit = ? COLLATE NOCASE", (u,)).fetchone()
-            fns = conn.execute(
-                "SELECT target_ref, name, size, tier, toolchain FROM facts_functions "
-                f"WHERE {in_functions}unit = ? COLLATE NOCASE ORDER BY {order} LIMIT ?",
-                (u, min(500, max(1, limit))),
-            ).fetchall()
+            if fns is None:
+                fns = conn.execute(
+                    "SELECT target_ref, name, size, tier, toolchain FROM facts_functions "
+                    f"WHERE {in_functions}unit = ? COLLATE NOCASE ORDER BY {order} LIMIT ?",
+                    (u, most),
+                ).fetchall()
             if urow or fns:
                 ud = dict(urow) if urow else {"unit": u, "flags": "[]", "defines": "[]"}
                 ud["flags"] = json.loads(ud.get("flags") or "[]")

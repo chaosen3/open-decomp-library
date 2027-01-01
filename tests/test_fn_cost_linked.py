@@ -188,6 +188,28 @@ class LinkedCostTests(unittest.TestCase):
                                    lambda n: self._build("one", [_fn(i, "main") for i in range(n)]))
         self.assertLess(large["steps"], small["steps"] + 200)
 
+    def test_a_unit_spread_over_the_file_is_not_sorted(self):
+        """A tenth of the file: the first functions of it are found soon in address order, sorting reads all of them."""
+        for limit in (1, 10):
+            small, large = self._grown(
+                lambda limit=limit: self._unit("PART", limit=limit),
+                lambda n: self._build("one", [_fn(i, "part" if i % 10 == 3 else f"u{i // 50}") for i in range(n)]))
+            self.assertLess(large["steps"], small["steps"] + 1000)
+
+    def test_a_large_unit_gives_the_same_wherever_it_is(self):
+        """Spread, in one piece at the end or the start, spread but for its last few; rows not in order, shared addresses."""
+        n = 6000
+        where = {"spread": lambda i: i % 8 == 1, "end": lambda i: i >= n - 750, "start": lambda i: i < 750,
+                 "few": lambda i: i % 200 == 0 or i >= n - 700}
+        for kind, is_in in where.items():
+            fns = [_fn(i // 2, ("Part", "part", "PART")[i % 3] if is_in(i) else f"u{i // 40}", f"n{i}")
+                   for i in sorted(range(n), key=lambda i: i * 7919 % n)]
+            self._build("one", fns)
+            want = [f["name"] for f in sorted(fns, key=lambda f: f["target_ref"]) if f["unit"].lower() == "part"]
+            for limit in (1, 2, 7, 29, 30, 31, 90, 500):
+                with self.subTest(kind=kind, limit=limit):
+                    self.assertEqual(self._unit("pArt", limit=limit)[2], want[:limit])
+
     # types
 
     def _ask_all(self, name, **more):
