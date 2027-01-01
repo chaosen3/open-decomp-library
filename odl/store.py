@@ -638,6 +638,18 @@ def seed_profile_sections(conn: sqlite3.Connection, profile: profm.ProjectProfil
             ),
         )
         added += cur.rowcount
+        title = s.get("title", s["slug"])
+        if not cur.rowcount and title != s["slug"]:
+            # A section that a rule made before the profile listed it has its own name as title: give it the profile's.
+            # A title that somebody chose is never the bare name, so it stays.
+            named = conn.execute(
+                "UPDATE sections SET title = ?, arch = CASE WHEN arch = '' THEN ? ELSE arch END, "
+                "compiler = CASE WHEN compiler = '' THEN ? ELSE compiler END, version = CASE WHEN version = '' THEN ? ELSE version END, "
+                "parent_slug = CASE WHEN parent_slug = '' THEN ? ELSE parent_slug END WHERE slug = ? AND title = slug",
+                (title, s.get("arch", ""), s.get("compiler", ""), s.get("version", ""), s.get("parent_slug", ""), s["slug"]),
+            ).rowcount
+            if named:
+                conn.execute("UPDATE search_index SET title = ? WHERE kind = 'section' AND ref_id = ?", (title, s["slug"]))
     return added
 
 

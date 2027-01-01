@@ -263,6 +263,12 @@ def validate_probe_flags(flags: str, toolchain: str, field: str = "flags") -> li
     is_ido = "ido" in (toolchain or "").lower()
     is_agbcc = "agbcc" in (toolchain or "").lower()
     is_borland = family == "borland"
+    if (toolchain or "").strip() and not (family or is_msvc or is_mwcc or is_ido or is_agbcc):
+        # Before, such a name was held against the GCC and Clang options, and the refusal named those
+        raise ProbeError(
+            f"{field}: ODL does not know the compiler {str(toolchain)[:60]!r}, so it has no list of safe options for it. "
+            "It knows Visual C++, Clang, GCC, MinGW, CodeWarrior, IDO, agbcc and Borland C++. An assembler (MASM) is not supported."
+        )
     try:
         tokens = shlex.split(raw, posix=(not is_msvc))
     except ValueError as e:
