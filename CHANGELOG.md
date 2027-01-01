@@ -4,6 +4,10 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.43] — 2027-01-01
+
+**Function pages are cheap, and a project name is no longer read as a file path.** Upgrade the server. The command line is unchanged.
+
 ### Server
 - **A function page no longer reads whole symbol databases.** Two lookups did. Finding the function that contains an address walked a project's whole address index when the address was longer or shorter than that project's addresses (a 32-bit address asked of a 64-bit game), and without a project every project was asked. And a function whose class has no layout in its own project searched every project's type table several times over for names like it, then showed only the sizes. Each symbol file's address lengths and type names are now read once and kept until the file changes. Measured on the live library's 27 symbol databases with 119 real functions: with a project, a lookup took up to 0.8 s and now takes under 0.01 s; without one, the median went from 0.35 s to 0.02 s. The pages are the same, byte for byte. The first request after a start reads the names once (about 3 s on that server) and keeps about 11 MB.
 - The struct diff (`/facts/types/diff`, `facts_type_diff`) uses the kept type names too: about four times cheaper on the same data, same answers.
