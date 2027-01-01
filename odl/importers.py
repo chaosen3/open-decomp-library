@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import datetime
+import email.utils
+import gzip
 import hashlib
+import http.client
 import itertools
 import json
 import os
@@ -17,8 +21,11 @@ import secrets
 import pathlib
 import re
 import sqlite3
+import time
 import unicodedata
+import urllib.error
 import urllib.request
+import zlib
 from typing import Any, Iterable
 
 from . import facts as factsm, msvcname, pdb_reader as pdbm, probe as probem, profiles as profm, store
@@ -734,6 +741,101 @@ def _fold_older_copies(
     return out, gone, kept
 
 
+DOWNLOAD_TIMEOUT = 120      # seconds: a busy library can take most of a minute to put its export together
+RETRY_WAIT = 5              # seconds before the second try, when the server does not name a time itself
+RETRY_WAIT_MAX = 60
+_TRY_AGAIN = (502, 503, 504, 524)       # busy, restarting, or too slow for the proxy in front of it (524 is Cloudflare's)
+
+
+class DownloadError(ValueError):
+    """A file could not be fetched from a server; the text says why, in words for the person at the command line."""
+
+
+def _retry_wait(value: Any) -> float:
+    """Seconds to wait for a `Retry-After` header: a number of seconds or an HTTP date, never more than `RETRY_WAIT_MAX`."""
+    text = str(value or "").strip()
+    try:
+        wait = min(int(text), RETRY_WAIT_MAX)       # capped as a whole number: a very long one does not fit a float
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=datetime.timezone.utc)
+            wait = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return RETRY_WAIT
+    return max(0.0, min(wait, RETRY_WAIT_MAX))
+
+
+def download_json(url: str, headers: dict[str, str], *, opener=None, timeout: float = DOWNLOAD_TIMEOUT, sleep=None) -> Any:
+    """GET a JSON document. Tries once more when the server was busy, too slow or cut the connection; any other answer
+    is final. Raises `DownloadError`. `timeout` counts for each wait on the server, not for the download as a whole."""
+    req = urllib.request.Request(url, headers={**headers, "Accept-Encoding": "gzip"})
+    fn = opener or urllib.request.urlopen
+    tries = 0
+    while True:
+        tries += 1
+        wait: float = RETRY_WAIT
+        try:
+            with fn(req, timeout=timeout) as resp:
+                raw = resp.read()
+                encoding = str(resp.headers.get("Content-Encoding") or "").strip().lower()
+            # A server or proxy may ignore Accept-Encoding, so only its answer says how the body is packed.
+            if encoding in ("gzip", "x-gzip"):
+                raw = gzip.decompress(raw)
+            break
+        except urllib.error.HTTPError as e:
+            why = f"answered HTTP {e.code}"
+            again = e.code in _TRY_AGAIN
+            wait = _retry_wait(e.headers.get("Retry-After") if e.headers else None)
+            e.close()
+        except (OSError, http.client.HTTPException, EOFError, zlib.error) as e:
+            # urllib wraps a timeout while connecting in a URLError, but not one while reading.
+            cause = getattr(e, "reason", None) or e
+            # (a timeout with an error number is the operating system's own, after a time of its choosing)
+            ours = isinstance(cause, TimeoutError) and cause.errno is None
+            why = f"did not answer within {timeout:g} s" if ours else f"could not be read ({cause})"
+            again = True
+        if not again or tries == 2:
+            raise DownloadError(f"{url} {why}" + (" (tried twice)" if tries == 2 else ""))
+        (sleep or time.sleep)(wait)
+    if encoding not in ("", "identity", "gzip", "x-gzip"):
+        raise DownloadError(f"{url} sent its answer packed as {encoding!r}, which was not asked for")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError as e:
+        raise DownloadError(f"{url} did not answer with JSON ({e})") from e
+
+
+def _check_bundle(bundle: Any) -> None:
+    if not isinstance(bundle, dict) or bundle.get("schema") != "odl.bundle.v1":
+        raise ValueError(f"unsupported sync bundle schema {bundle.get('schema') if isinstance(bundle, dict) else None!r}; expected 'odl.bundle.v1'")
+
+
+def fetch_bundle(upstream: str, *, opener=None, timeout: float = DOWNLOAD_TIMEOUT, sleep=None) -> tuple[dict[str, Any], str]:
+    """The export bundle of an ODL server, or of a local bundle file, and the name of where it came from: what
+    `sync_from_upstream` takes as `bundle`. It needs no database, so a caller can fetch before it locks one."""
+    src = (upstream or "").strip()
+    if not src:
+        raise ValueError("upstream URL or bundle file path is required")
+    if src.startswith(("http://", "https://")):
+        label = src if src.endswith(".json") else (src.rstrip("/") + "/export/bundle.json")
+        try:
+            bundle = download_json(label, {"Accept": "application/json", "User-Agent": "odl-sync/0.2"},
+                                   opener=opener, timeout=timeout, sleep=sleep)
+        except DownloadError as e:
+            raise DownloadError(
+                f"{e}. Nothing was changed. Try again later, or download the bundle file another way and run "
+                "`odl sync --upstream <file>` with it."
+            ) from e
+    else:
+        p = pathlib.Path(src)
+        bundle = json.loads(p.read_text(encoding="utf-8"))
+        label = str(p)
+    _check_bundle(bundle)
+    return bundle, label
+
+
 def sync_from_upstream(
     conn: sqlite3.Connection,
     profile: profm.ProjectProfile,
@@ -743,6 +845,7 @@ def sync_from_upstream(
     opener=None,
     mode: str | None = None,
     force: bool = False,
+    bundle: tuple[dict[str, Any], str] | None = None,
 ) -> dict[str, Any]:
     """Pull clean-room sections, claims, and roadmaps from an upstream ODL server (`/export/bundle.json`)
     or a local bundle JSON file (e.g. from a GitHub release/clone) without touching local keys, tried notes,
@@ -760,26 +863,16 @@ def sync_from_upstream(
     With no mode the choice remembered in the database is used; a new or purely upstream database becomes a
     mirror; one with rows of the owner's own raises `SyncModeNeeded`, since renumbering them is the owner's call.
     Nothing is written before these decisions. A bundle that is, or looks like, another library's is refused;
-    `force` (with a mirror) accepts it, for an upstream that has moved or rewritten much of its text."""
+    `force` (with a mirror) accepts it, for an upstream that has moved or rewritten much of its text.
+    `bundle` is what `fetch_bundle` returned for this upstream. Without it the bundle is fetched here, which can take
+    minutes: a caller that holds the database's write lock fetches first."""
     src = (upstream or "").strip()
     if not src:
         raise ValueError("upstream URL or bundle file path is required")
     if mode not in (None, "mirror", "import"):
         raise ValueError(f"sync mode must be 'mirror' or 'import', not {mode!r}")
-    if src.startswith(("http://", "https://")):
-        url = src if src.endswith(".json") else (src.rstrip("/") + "/export/bundle.json")
-        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "odl-sync/0.2"})
-        fn = opener or urllib.request.urlopen
-        with fn(req, timeout=30) as resp:
-            bundle = json.loads(resp.read().decode("utf-8"))
-        source_label = url
-    else:
-        p = pathlib.Path(src)
-        bundle = json.loads(p.read_text(encoding="utf-8"))
-        source_label = str(p)
-
-    if not isinstance(bundle, dict) or bundle.get("schema") != "odl.bundle.v1":
-        raise ValueError(f"unsupported sync bundle schema {bundle.get('schema') if isinstance(bundle, dict) else None!r}; expected 'odl.bundle.v1'")
+    bundle, source_label = bundle if bundle is not None else fetch_bundle(src, opener=opener)
+    _check_bundle(bundle)
 
     b_claims = [c for c in (bundle.get("claims") or []) if isinstance(c, dict) and c.get("title")]
     b_rms = [rm for rm in (bundle.get("roadmaps") or []) if isinstance(rm, dict) and rm.get("title")]

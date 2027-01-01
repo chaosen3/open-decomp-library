@@ -34,10 +34,9 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
 from typing import Any, Callable, Iterable
 
-from . import __version__, checker as checkerm, matching as matchm, probe as probem, store, toolchains as tcm
+from . import __version__, checker as checkerm, importers as impm, matching as matchm, probe as probem, store, toolchains as tcm
 
 SCHEMA_ID = "odl.cross_checks.v1"
 HARNESS = f"odl-cross-check/{__version__}"
@@ -185,15 +184,13 @@ def check_compiler(tc: tcm.Toolchain) -> None:
 
 # ---------------------------------------------------------------------------- Claims
 
-def fetch_claims(url: str, key: str = "", opener=None) -> Any:
+def fetch_claims(url: str, key: str = "", opener=None, sleep=None) -> Any:
     """The server's live claims with their probes, in one request."""
     headers = {"Accept": "application/json", "User-Agent": checkerm.USER_AGENT}
     if key:
         headers["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(url.rstrip("/") + "/export/bundle.json", headers=headers)
     try:
-        with (opener or urllib.request.urlopen)(req, timeout=60) as r:
-            return json.loads(r.read().decode("utf-8"))
+        return impm.download_json(url.rstrip("/") + "/export/bundle.json", headers, opener=opener, sleep=sleep)
     except (OSError, ValueError) as e:
         raise CrossCheckError(f"could not read the claims of {url}: {e}") from e
 

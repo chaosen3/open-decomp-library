@@ -701,6 +701,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     prof = profm.load_profile(args.profile)
+    try:
+        # Before the database is opened: a download can take minutes, and a mirror that is being served must be able to
+        # write meanwhile. A failed one leaves the file as it was.
+        bundle = impm.fetch_bundle(args.upstream)
+    except ValueError as e:
+        print(f"odl sync: {e}", file=sys.stderr)
+        return 2
     conn = store.connect(args.db)
     try:
         store.init_db(conn, prof)
@@ -710,7 +717,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             m = store.ensure_member(conn, args.actor, trusted=True, is_admin=True)
             actor = store.Actor(member_id=m["id"], login=m["login"], is_admin=True, model="sync", harness=store.SYNC_HARNESS)
             mode = "mirror" if args.mirror else ("import" if args.import_mode else None)
-            res = impm.sync_from_upstream(conn, prof, args.upstream, actor, mode=mode, force=bool(args.force))
+            res = impm.sync_from_upstream(conn, prof, args.upstream, actor, mode=mode, force=bool(args.force), bundle=bundle)
             conn.execute("COMMIT")
         except ValueError as e:      # a refusal (SyncModeNeeded among them): nothing was written
             conn.execute("ROLLBACK")
