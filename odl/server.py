@@ -2057,7 +2057,7 @@ class LibraryApp:
 
     def render_shelf_detail(self, profile_id: str, theme: str, density: str, *, user: dict[str, Any] | None = None) -> tuple[int, bytes]:
         try:
-            pr = profm.load_profile(profile_id)
+            pr = profm.load_profile(profile_id, paths=False)
         except FileNotFoundError:
             return 404, self._page("Project not found", self._not_found_html("Project not found", f"No project is called {profile_id[:80]}", q=profile_id[:80]), "shelves", theme, density, user=user)
 

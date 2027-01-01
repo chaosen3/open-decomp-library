@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import re
 from typing import Any
 
 from . import datadir, isa as isam
@@ -91,7 +92,15 @@ def list_profiles(extra_dirs: list[str | pathlib.Path] | None = None) -> list[st
     return list(seen.keys())
 
 
-def load_profile(name_or_path: str, extra_dirs: list[str | pathlib.Path] | None = None) -> ProjectProfile:
+_PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def load_profile(name_or_path: str, extra_dirs: list[str | pathlib.Path] | None = None, *, paths: bool = True) -> ProjectProfile:
+    """The profile called `name_or_path`, or, for the command line, the profile file at that path.
+
+    `paths=False` is for a name that a visitor sent: it is only ever looked up among the profiles, never opened as a file."""
+    if not paths and not _PROFILE_NAME.match(name_or_path or ""):
+        raise FileNotFoundError(f"Profile {str(name_or_path)[:80]!r} not found")
     dirs = [pathlib.Path(d) for d in (extra_dirs or [])] + [DEFAULT_PROJECTS_DIR]
     raw: dict[str, Any] | None = None
     for d in dirs:
@@ -99,7 +108,7 @@ def load_profile(name_or_path: str, extra_dirs: list[str | pathlib.Path] | None 
         if p.is_file():
             raw = json.loads(p.read_text(encoding="utf-8"))
             break
-    if raw is None:
+    if raw is None and paths:
         direct = pathlib.Path(name_or_path)
         if direct.is_file():
             raw = json.loads(direct.read_text(encoding="utf-8"))

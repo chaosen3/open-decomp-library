@@ -80,7 +80,7 @@ def brief_one(
     proj_prof = profile
     if facts_project and facts_project != profile.id:
         try:
-            proj_prof = profm.load_profile(facts_project)
+            proj_prof = profm.load_profile(facts_project, paths=False)
         except Exception:
             proj_prof = profile
     toolchain = proj_prof.suggest_toolchain("")
@@ -94,7 +94,7 @@ def brief_one(
             facts_project = str(fres.get("project") or facts_project)
             if facts_project and facts_project != proj_prof.id:
                 try:
-                    proj_prof = profm.load_profile(facts_project)
+                    proj_prof = profm.load_profile(facts_project, paths=False)
                 except Exception:
                     pass
             identity = {
