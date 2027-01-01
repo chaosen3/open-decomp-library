@@ -134,13 +134,13 @@ def brief_one(
             elif fn.get("class_name") and facts_path:
                 # Surface sibling-game PDB struct layouts as a non-authoritative cross-game hint
                 try:
-                    td = factsm.diff_type_layouts(facts_path, fn["class_name"])
-                    if td.get("matched_count"):
+                    siblings = factsm.type_layout_sizes(facts_path, fn["class_name"])
+                    if siblings:
                         type_info = {
                             "name": fn["class_name"],
                             "sibling_layouts_available": [
                                 {"project": p["project"], "size": p["size"], "size_hex": p["size_hex"], "fields": p["field_count"]}
-                                for p in td["projects"]
+                                for p in siblings
                             ],
                             "hint": f"No type record in {fres.get('project')}; call facts_type_diff(name={fn['class_name']!r}) to inspect sibling-game PDB layouts.",
                         }
