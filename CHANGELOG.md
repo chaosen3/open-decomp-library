@@ -4,6 +4,18 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.45] — 2027-01-01
+
+**Function pages no longer stall once a minute.** Upgrade the server. The command line has one clearer message and is otherwise unchanged.
+
+### Server
+- **The ranking of rules on a function page is kept until the library changes, and built once.** It was thrown away every 60 seconds although nothing had changed, and every request that arrived at that moment built it again, all at the same time: about once a minute a group of function pages took 1.0 to 1.6 s on the live server. What a brief asks depends on the tables that the mark of 0.5.44 watches and on nothing else, neither the clock nor a file, so the answer is now kept for as long as the mark stays the same. When it has to be built, one request builds it and the others that want the same answer wait for that one. Measured in the live container: six requests at once with nothing kept took 0.49 s and one build (about 14 s each when every one built its own), and 57 questions got the same answers as a fresh ranking. A database without the mark, and questions that read more than those tables (`instruction_words`, a compiler ODL does not know), keep the limit of 60 seconds.
+- Two questions whose values only look alike as text (`None` and `"None"`) no longer share a kept ranking. No page or tool could ask one.
+
+### Library
+- **An option refused for a compiler ODL does not know says that.** A test for MASM with `/c` was refused as a "non-allowlisted GCC/Clang flag". The message now says that ODL does not know the compiler, names the families it knows, and says that an assembler is not supported. What is accepted is unchanged: a local compiler may still have a name of one's own.
+- The sections `x86/msvc-6.0-sp5`, `x86/msvc-5.0-sp3` and `x86/borland-4.52` have titles. A section that a rule made before the profile listed it takes the profile's title at the next start; a title that somebody chose stays.
+
 ## [0.5.44] — 2027-01-01
 
 **Every page is cheaper again, and the symbol pages have a limit of their own.** Upgrade the server. The first start adds one small table and 27 triggers to the library database; the command line is unchanged.
