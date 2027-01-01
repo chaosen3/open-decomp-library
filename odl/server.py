@@ -268,8 +268,10 @@ UNGATED_PREFIXES = ("/static/", "/api/v1/claim_status/", "/api/v1/playground_")
 EXPORT_PATH = "/export/bundle.json"
 #: The built file is kept while `store.export_stamp` stays the same, and never for longer than this.
 EXPORT_CACHE_SECONDS = 300
-#: The rules a brief ranks for a compiler are kept for at most this long, and only while nothing they come from changed.
+#: An answer of `LibraryApp._ranked` that `store.rank_mark` does not vouch for alone is kept for at most this long.
 RANK_CACHE_SECONDS = 60
+#: What a brief asks `store.find_fix_report`. Its answer then comes from the tables of `store.RANK_TABLES` and nothing else.
+RANK_LASTING_ASK = frozenset({"section", "isa", "limit"})
 RANK_CACHE_ENTRIES = 64
 #: Requests answered at the same time, all kinds together. One more gets a short 503 instead of a thread.
 MAX_REQUESTS_AT_ONCE = 96
@@ -567,7 +569,8 @@ class LibraryApp:
         self._pass_lock = threading.Lock()
         self._pass_cache: dict[str, tuple[tuple, float, dict[str, Any]]] = {}
         self._rank_lock = threading.Lock()
-        self._rank_cache: dict[tuple, tuple[Any, float, dict[str, Any]]] = {}
+        self._rank_cache: dict[tuple, tuple[Any, float, dict[str, Any]]] = {}      # the one used last is at the end
+        self._rank_builds: dict[tuple, threading.Event] = {}      # (key, stamp) of each answer being built; set when that is over
         self._counts: tuple[str, dict[str, int]] | None = None      # (store.rank_mark, what _library_counts gave)
         self.fn_gate = Gate(self.auth_cfg.fn_pages_at_once or FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
         self.symbol_gate = Gate(
@@ -859,6 +862,7 @@ class LibraryApp:
         if tool == "search_terms":
             return {"terms": store.search_terms(conn)}
         if tool == "instruction_words":
+            # (not `lasting`: it reads the ISA packs, files that can change under a running server)
             return self._ranked("instruction_words", store.instruction_words, conn, {k: str(data.get(k) or "") for k in ("toolchain", "isa")})
         if tool == "brief":
             return briefm.brief_one(conn, self.facts_path or None, self.profile, str(data.get("target") or data.get("address") or ""), project=str(data.get("project") or ""), rank=self.ranked_for_brief)
@@ -1585,24 +1589,51 @@ class LibraryApp:
     def ranked_for_brief(self, conn, ask: dict[str, Any]) -> dict[str, Any]:
         """`store.find_fix_report` for a brief. Its question names only a compiler, so many functions share the answer.
 
-        The answer is kept while `store.rank_mark` stays the same, for at most RANK_CACHE_SECONDS. The result is
-        the caller's own copy.
+        The answer is kept while `store.rank_mark` stays the same, however long that is: for this question neither the
+        clock nor a file has a part in it. Other questions do read more (an unknown `toolchain` lists the table
+        `sections`, plain words are read with the ISA packs on disk), so those are kept for RANK_CACHE_SECONDS at most.
+        The result is the caller's own copy.
         """
-        return self._ranked("find_fix", store.find_fix_report, conn, ask)
+        return self._ranked("find_fix", store.find_fix_report, conn, ask, lasting=RANK_LASTING_ASK.issuperset(ask))
 
-    def _ranked(self, name: str, build: Callable[..., dict[str, Any]], conn, ask: dict[str, Any]) -> dict[str, Any]:
+    def _ranked(
+        self, name: str, build: Callable[..., dict[str, Any]], conn, ask: dict[str, Any], *, lasting: bool = False,
+    ) -> dict[str, Any]:
+        """What `build(conn, ask)` gives, built by one request at a time for all that ask the same.
+
+        `lasting`: the answer depends on nothing but the tables that `store.rank_mark` watches, so it needs no time limit.
+        A database without the mark has only `store.rank_stamp`, which can miss a change: there the limit always holds."""
         key = (name, *sorted((k, str(v)) for k, v in ask.items()))
-        stamp = store.rank_mark(conn) or store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old
-        now = time.monotonic()
-        with self._rank_lock:
-            hit = self._rank_cache.get(key)
-        if hit is None or hit[0] != stamp or now - hit[1] >= RANK_CACHE_SECONDS:
-            hit = (stamp, now, build(conn, ask))
+        while True:
+            mark = store.rank_mark(conn)
+            stamp = mark or store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old
+            now = time.monotonic()
             with self._rank_lock:
-                self._rank_cache.pop(key, None)
-                while len(self._rank_cache) >= RANK_CACHE_ENTRIES:
-                    self._rank_cache.pop(next(iter(self._rank_cache)))
-                self._rank_cache[key] = hit
+                hit = self._rank_cache.get(key)
+                if hit is not None and hit[0] == stamp and ((lasting and mark) or now - hit[1] < RANK_CACHE_SECONDS):
+                    self._rank_cache[key] = self._rank_cache.pop(key)
+                    break
+                other = self._rank_builds.get((key, stamp))
+                if other is None:
+                    done = self._rank_builds[key, stamp] = threading.Event()
+            if other is not None:
+                # Then look again, and not just take that answer: it may have failed, or a write may have come meanwhile.
+                other.wait()
+                continue
+            try:
+                hit = (stamp, now, build(conn, ask))
+                # Only if nothing was written meanwhile: a restored copy may bring this mark back, and its answer is another.
+                if (store.rank_mark(conn) or store.rank_stamp(conn)) == stamp:
+                    with self._rank_lock:
+                        self._rank_cache.pop(key, None)
+                        while len(self._rank_cache) >= RANK_CACHE_ENTRIES:
+                            self._rank_cache.pop(next(iter(self._rank_cache)))
+                        self._rank_cache[key] = hit
+            finally:      # also when `build` raises: one of those that wait then builds it
+                with self._rank_lock:
+                    del self._rank_builds[key, stamp]
+                done.set()
+            break
         return copy.deepcopy(hit[2])
 
     def c2_pass_index(self, conn) -> dict[str, Any]:
