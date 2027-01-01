@@ -20,6 +20,7 @@ import pathlib
 import re
 import sqlite3
 import threading
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import msvcname, store
@@ -142,6 +143,8 @@ class _FactsFile:
         self.overview: dict[int, tuple[dict[str, int], list[dict[str, Any]]]] = {}      # unit limit -> summary's numbers
         self.type_names: _TypeNames | None = None           # see _type_names
         self.type_names_lock = threading.Lock()
+        self.unit_names: _UnitNames | None = None           # see _unit_names
+        self.unit_names_lock = threading.Lock()
 
 
 # Every page asks for the list, and opening each database for it took longer than the page. A facts file is only ever
@@ -220,15 +223,19 @@ def list_facts_dbs(path: str | pathlib.Path | None) -> list[dict[str, Any]]:
     return [dict(f.entry) for f in _facts_files(path)]
 
 
-def _select_dbs(path: str | pathlib.Path | None, project: str = "") -> list[dict[str, Any]]:
-    dbs = list_facts_dbs(path)
+def _select_files(path: str | pathlib.Path | None, project: str = "") -> list[_FactsFile]:
+    files = _facts_files(path)
     want = (project or "").strip().lower()
     if want:
-        matched = [d for d in dbs if d["project"] == want or pathlib.Path(d["path"]).stem.lower() == want]
+        matched = [f for f in files if f.entry["project"] == want or pathlib.Path(f.entry["path"]).stem.lower() == want]
         if not matched:
             raise store.StoreError(404, f"no symbol facts mounted for project {project!r}")
         return matched
-    return dbs
+    return files
+
+
+def _select_dbs(path: str | pathlib.Path | None, project: str = "") -> list[dict[str, Any]]:
+    return [dict(f.entry) for f in _select_files(path, project)]
 
 
 def open_readonly(path: str | pathlib.Path) -> sqlite3.Connection | None:
@@ -656,18 +663,17 @@ def _row_richness(row: sqlite3.Row | dict[str, Any]) -> tuple[int, int]:
     return (has_fields, sz)
 
 
-class _TypeNames:
-    """Which rows of facts_types have a name, or end in `::` and a name, without reading the table for it.
+class _KeptNames:
+    """Which rows of a table have a name, or end in `::` and a name, without reading the table for it.
 
-    `LIKE '%::Name'` cannot use an index, so each such question read every type of the file. Kept instead: 16 bytes for
-    each name and for each `::` in it, as a sorted hash and the row id. A hash can be shared, so the rows found are
-    still compared by SQL; a name that is not found is not in the file.
+    Kept are 16 bytes for each name and for each `::` in it, as a sorted hash and the row id. A hash can be shared, so
+    the rows found are still compared by SQL; a name that is not found is not in the file.
     """
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, rows: Iterable[Any]):
         hashes, ids = array.array("q"), array.array("q")
         self.count = 0
-        for row_id, raw in conn.execute("SELECT id, CAST(name AS BLOB) FROM facts_types"):
+        for row_id, raw in rows:
             self.count += 1
             if raw is None:                 # a file made elsewhere: such a row has no name to ask for
                 continue
@@ -690,7 +696,42 @@ class _TypeNames:
         return self._ids[lo:bisect.bisect_right(self._hashes, h, lo)].tolist()
 
 
+class _TypeNames(_KeptNames):
+    """The names in facts_types: `LIKE '%::Name'` cannot use an index, so each such question read every type of the file."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        super().__init__(conn.execute("SELECT id, CAST(name AS BLOB) FROM facts_types"))
+
+
+class _UnitNames:
+    """The unit names in facts_units and, one row for each spelling, in facts_functions.
+
+    Both columns have an index, but not one that finds a name written in other case."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.units = _KeptNames(conn.execute("SELECT rowid, CAST(unit AS BLOB) FROM facts_units"))
+        spellings = conn.execute(
+            "SELECT min(rowid), CAST(unit AS BLOB), COUNT(*) FROM facts_functions GROUP BY unit").fetchall()
+        self.functions = _KeptNames((row_id, raw) for row_id, raw, _ in spellings)
+        total = sum(n for _, _, n in spellings)
+        self.large = {row_id for row_id, _, n in spellings if n * 4 >= total}       # a quarter of the file or more
+
+
 _MAX_TYPE_IDS = 5000            # in one statement; a name with more rows than this is looked for in the whole table
+
+
+def _read_names(f: _FactsFile, read: Callable[[sqlite3.Connection], Any]) -> Any:
+    """What `read` makes of the file, or None if it is unreadable or no longer the file that was listed."""
+    conn = open_readonly(f.entry["path"])
+    if conn is None:
+        return None
+    try:
+        names = read(conn)
+        return names if _stamp(f.entry["path"]) == f.stamp else None
+    except (OSError, sqlite3.Error):
+        return None
+    finally:
+        conn.close()
 
 
 def _type_names(f: _FactsFile) -> _TypeNames | None:
@@ -698,19 +739,29 @@ def _type_names(f: _FactsFile) -> _TypeNames | None:
     if f.type_names is None:
         with f.type_names_lock:             # the others wait: reading the names is the expensive part
             if f.type_names is None:
-                conn = open_readonly(f.entry["path"])
-                if conn is None:
-                    return None
-                try:
-                    names = _TypeNames(conn)
-                    if _stamp(f.entry["path"]) != f.stamp:
-                        return None         # replaced since it was listed: these may be the names of the next file
-                    f.type_names = names
-                except (OSError, sqlite3.Error):
-                    return None
-                finally:
-                    conn.close()
+                f.type_names = _read_names(f, _TypeNames)
     return f.type_names
+
+
+def _unit_names(f: _FactsFile) -> _UnitNames | None:
+    """The unit names of one facts file, as `_type_names`. Reading them costs less than one scan for a unit did."""
+    if f.unit_names is None:
+        with f.unit_names_lock:
+            if f.unit_names is None:
+                f.unit_names = _read_names(f, _UnitNames)
+    return f.unit_names
+
+
+def _open_listed(f: _FactsFile) -> tuple[sqlite3.Connection | None, bool]:
+    """A connection, and whether it reads the file that `f` stands for: if not, row ids kept with `f` are not its rows."""
+    conn, stamp = _open_stamped(f.entry["path"])
+    return conn, stamp == f.stamp
+
+
+def _may_have_type(f: _FactsFile, name: str) -> bool:
+    """False if the names of `f` have been read and `name` is not one of them. Does not read them."""
+    names = f.type_names
+    return names is None or bool(names.rows(name))
 
 
 def _type_names_of_conn(conn: sqlite3.Connection) -> _TypeNames | None:
@@ -782,6 +833,9 @@ def _find_type_row_in_conn(
     return None, names[:10]
 
 
+_MAX_HINT_IDS = 1000             # found in one scan to answer two patterns from
+
+
 def _collect_type_hints_in_conn(
     conn: sqlite3.Connection,
     cleaned: str,
@@ -797,14 +851,19 @@ def _collect_type_hints_in_conn(
         pats.append("%" + esc + "%")
     seen_low = {h.lower() for h in hints}
     whole = "\0" not in cleaned          # LIKE stops at a NUL, so the two shortcuts below would not ask the same
+    among = ""
     for idx, pat in enumerate(pats):
         if len(hints) >= limit or (idx == 3 and len(hints) >= 6):
             break
-        if whole and idx == 2 and len(pats) == 4 and conn.execute(
-            "SELECT 1 FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE LIMIT 1", (pats[3],),
-        ).fetchone() is None:
-            break           # in no name at all: one scan instead of two
-        start, args = "", (pat, limit)
+        if whole and idx == 2 and len(pats) == 4:
+            # The last pattern finds all that this one does, so unless it finds very many names one scan does for both
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE LIMIT ?", (pats[3], _MAX_HINT_IDS + 1))]
+            if not ids:
+                break
+            if len(ids) <= _MAX_HINT_IDS and None not in ids:
+                among = f"id IN ({','.join(map(str, ids))}) AND "
+        start, args = among, (pat, limit)
         if whole and idx < 2:       # a name that starts so: LIKE with a bound pattern does not use the index, a range does
             low = cleaned + ("<" if idx == 0 else "")
             start = "name >= ? COLLATE NOCASE AND name < CAST(? AS TEXT) COLLATE NOCASE AND "
@@ -929,8 +988,8 @@ def _type_not_found_error(
 
 
 def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> dict[str, Any]:
-    dbs = _select_dbs(path, project)
-    if not dbs:
+    files = _select_files(path, project)
+    if not files:
         raise store.StoreError(404, NOT_LOADED)
     raw = (name or "").strip()
     cleaned = _clean_type_query(raw)
@@ -938,8 +997,10 @@ def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> di
         raise store.StoreError(400, "type name is required")
 
     # Pass 1: exact match across all selected DBs (never let a suffix match shadow an exact match)
-    for d_info in dbs:
-        conn = open_readonly(d_info["path"])
+    for f in files:
+        if not _may_have_type(f, cleaned):
+            continue
+        conn = open_readonly(f.entry["path"])
         if conn is None:
             continue
         try:
@@ -950,7 +1011,7 @@ def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> di
                 d["fields"] = json.loads(d["fields"] or "[]")
                 if d["name"] != raw:
                     d["resolved_from"] = raw
-                return {"type": d, "project": d_info["project"]}
+                return {"type": d, "project": f.entry["project"]}
         finally:
             conn.close()
 
@@ -958,22 +1019,26 @@ def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> di
     suffix_by_low: dict[str, tuple[str, dict[str, Any]]] = {}
     ambiguous_names: list[str] = []
     seen_ambig: set[str] = set()
-    esc = _like_escape(cleaned)
-    for d_info in dbs:
-        conn = open_readonly(d_info["path"])
+    for f in files:
+        where = _suffix_where(f.type_names, cleaned)
+        if where is None:
+            continue
+        conn, listed = _open_listed(f)
         if conn is None:
             continue
         try:
+            if not listed:
+                where = _suffix_where(None, cleaned)
             srows = conn.execute(
-                "SELECT * FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                f"SELECT * FROM facts_types WHERE {where[0]} "
                 "ORDER BY (CASE WHEN fields != '[]' THEN 0 ELSE 1 END), COALESCE(size, 0) DESC, length(name), name LIMIT 40",
-                ("%::" + esc,),
+                where[1],
             ).fetchall()
             for r in srows:
                 rd = dict(r)
                 k = str(rd["name"]).lower()
                 if k not in suffix_by_low or _row_richness(rd) > _row_richness(suffix_by_low[k][1]):
-                    suffix_by_low[k] = (d_info["project"], rd)
+                    suffix_by_low[k] = (f.entry["project"], rd)
                 if k not in seen_ambig:
                     seen_ambig.add(k)
                     ambiguous_names.append(str(rd["name"]))
@@ -996,38 +1061,53 @@ def lookup_type(path: str | pathlib.Path, name: str, *, project: str = "") -> di
 
     # Pass 3: collect near-miss hints and detect namespace/method-only scopes
     all_hints: list[str] = []
-    for d_info in dbs:
-        conn = open_readonly(d_info["path"])
+    for f in files:
+        conn = open_readonly(f.entry["path"])
         if conn is None:
             continue
         try:
             _collect_type_hints_in_conn(conn, cleaned, all_hints, limit=10)
         finally:
             conn.close()
-    ns = _detect_namespace_scope(dbs, cleaned)
+    ns = _detect_namespace_scope([f.entry for f in files], cleaned)
     raise _type_not_found_error(raw, all_hints, ns)
 
 
 def lookup_unit(path: str | pathlib.Path, unit: str, limit: int = 500, *, project: str = "") -> dict[str, Any]:
-    dbs = _select_dbs(path, project)
-    if not dbs:
+    files = _select_files(path, project)
+    if not files:
         raise store.StoreError(404, NOT_LOADED)
     u = (unit or "").strip()
-    for d_info in dbs:
-        conn = open_readonly(d_info["path"])
+    for f in files:
+        names = _unit_names(f)
+        unit_ids = names.units.rows(u) if names else []
+        fn_ids = names.functions.rows(u) if names else []
+        if names and not unit_ids and not fn_ids:
+            continue
+        conn, listed = _open_listed(f)
         if conn is None:
             continue
         try:
-            urow = conn.execute("SELECT * FROM facts_units WHERE unit = ? COLLATE NOCASE", (u,)).fetchone()
+            in_units = in_functions = ""
+            order = "target_ref"
+            if names and listed and len(unit_ids) + len(fn_ids) <= _MAX_TYPE_IDS:
+                in_units = f"rowid IN ({','.join(map(str, unit_ids))}) AND "
+                # For a large part of the file, walking it in the order asked for comes to `limit` functions sooner
+                if names.large.isdisjoint(fn_ids):
+                    some = ",".join(map(str, fn_ids))
+                    in_functions = f"unit IN (SELECT unit FROM facts_functions WHERE rowid IN ({some})) AND "
+                    order = "+target_ref, rowid"        # the same order, but not by the index on target_ref
+            urow = conn.execute(f"SELECT * FROM facts_units WHERE {in_units}unit = ? COLLATE NOCASE", (u,)).fetchone()
             fns = conn.execute(
-                "SELECT target_ref, name, size, tier, toolchain FROM facts_functions WHERE unit = ? COLLATE NOCASE ORDER BY target_ref LIMIT ?",
+                "SELECT target_ref, name, size, tier, toolchain FROM facts_functions "
+                f"WHERE {in_functions}unit = ? COLLATE NOCASE ORDER BY {order} LIMIT ?",
                 (u, min(500, max(1, limit))),
             ).fetchall()
             if urow or fns:
                 ud = dict(urow) if urow else {"unit": u, "flags": "[]", "defines": "[]"}
                 ud["flags"] = json.loads(ud.get("flags") or "[]")
                 ud["defines"] = json.loads(ud.get("defines") or "[]")
-                return {"unit": ud, "project": d_info["project"], "functions": [dict(f) for f in fns]}
+                return {"unit": ud, "project": f.entry["project"], "functions": [dict(fn) for fn in fns]}
         finally:
             conn.close()
     raise store.StoreError(404, f"unit {u!r} not found")
@@ -1087,17 +1167,16 @@ def _search_types_in_conn(
             _add(str(r["name"]), str(r["source"] or ""), str(r["tier"] or "high"))
     except sqlite3.OperationalError:
         pass
-    # If single-project search still hasn't found an exact/suffix hit, fall back to indexed suffix scan
+    # If single-project search still hasn't found an exact/suffix hit, look for `::cleaned`
     has_direct = any(
         k == cleaned_low or (cleaned_low and k.endswith("::" + cleaned_low))
         for k in cands
     )
     if allow_suffix_scan and cleaned and " " not in cleaned and not has_direct:
-        esc = _like_escape(cleaned)
+        where = _suffix_where(_type_names_of_conn(conn), cleaned)
         for r in conn.execute(
-            "SELECT name, source FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 10",
-            ("%::" + esc,),
-        ).fetchall():
+            f"SELECT name, source FROM facts_types WHERE {where[0]} ORDER BY length(name), name LIMIT 10", where[1],
+        ).fetchall() if where else []:
             _add(str(r[0]), str(r[1] or ""))
 
     ranked = sorted(cands.values(), key=lambda it: _rank_type_hit(it["name"], cleaned_low))
@@ -2175,8 +2254,8 @@ def flatten_type_layout(
     project: str = "",
 ) -> dict[str, Any]:
     """Return a type's full flattened layout walking `LF_BCLASS` inheritance bases recursively."""
-    dbs = _select_dbs(path, project)
-    if not dbs:
+    files = _select_files(path, project)
+    if not files:
         raise store.StoreError(404, NOT_LOADED)
     raw = (name or "").strip()
     cleaned = _clean_type_query(raw)
@@ -2186,13 +2265,15 @@ def flatten_type_layout(
     def _collect_exact(target_name: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         best_r: dict[str, Any] | None = None
         sibs_r: list[dict[str, Any]] = []
-        for d_info in dbs:
+        for f in files:
+            if not _may_have_type(f, _clean_type_query(target_name)):       # as _flatten_type_in_conn looks for it
+                continue
+            d_info = f.entry
             conn = open_readonly(d_info["path"])
             if conn is None:
                 continue
             try:
-                meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
-                psz = _infer_ptr_size(d_info["project"], meta)
+                psz = _infer_ptr_size(d_info["project"], f.meta)
                 res = _flatten_type_in_conn(conn, target_name, project=d_info["project"], ptr_size=psz, allow_suffix=False)
                 if res is not None:
                     entry = {"project": d_info["project"], "title": d_info["title"], **res}
@@ -2214,21 +2295,7 @@ def flatten_type_layout(
 
     # Pass 2: unambiguous `::Name` suffix fallback across selected DBs
     if best is None:
-        esc = _like_escape(cleaned)
-        suffix_names: dict[str, str] = {}
-        for d_info in dbs:
-            conn = open_readonly(d_info["path"])
-            if conn is None:
-                continue
-            try:
-                for r in conn.execute(
-                    "SELECT DISTINCT name FROM facts_types WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY length(name), name LIMIT 25",
-                    ("%::" + esc,),
-                ).fetchall():
-                    nm = str(r[0])
-                    suffix_names.setdefault(nm.lower(), nm)
-            finally:
-                conn.close()
+        suffix_names = _suffix_type_names(files, cleaned, read=False)
         if len(suffix_names) == 1:
             canon = next(iter(suffix_names.values()))
             best, siblings = _collect_exact(canon)
@@ -2244,15 +2311,15 @@ def flatten_type_layout(
 
     if best is None:
         all_hints: list[str] = []
-        for d_info in dbs:
-            conn = open_readonly(d_info["path"])
+        for f in files:
+            conn = open_readonly(f.entry["path"])
             if conn is None:
                 continue
             try:
                 _collect_type_hints_in_conn(conn, cleaned, all_hints, limit=10)
             finally:
                 conn.close()
-        ns = _detect_namespace_scope(dbs, cleaned)
+        ns = _detect_namespace_scope([f.entry for f in files], cleaned)
         raise _type_not_found_error(raw, all_hints, ns)
 
     best["siblings"] = siblings
@@ -2853,18 +2920,21 @@ def _rows_of_type(files: list[_FactsFile], name: str) -> list[tuple[_FactsFile, 
     return out
 
 
-def _suffix_type_names(files: list[_FactsFile], cleaned: str, *, enough: int = 0) -> dict[str, str]:
-    """Types called `...::cleaned`, by lower-case name. With `enough`, stops when that many are known."""
+def _suffix_type_names(files: list[_FactsFile], cleaned: str, *, enough: int = 0, read: bool = True) -> dict[str, str]:
+    """Types called `...::cleaned`, by lower-case name. With `enough`, stops when that many are known. Without `read`,
+    files whose names nothing has read yet are scanned: for one question that is cheaper."""
     found: dict[str, str] = {}
     for f in files:
-        names = _type_names(f)
+        names = _type_names(f) if read else f.type_names
         where = _suffix_where(names, cleaned)
         if where is None:
             continue
-        conn = open_readonly(f.entry["path"])
+        conn, listed = _open_listed(f)
         if conn is None:
             continue
         try:
+            if not listed:
+                names, where = None, _suffix_where(None, cleaned)
             if enough and names is not None and not where[0].startswith("id IN"):
                 # A very common name (`iterator`): a few of its rows are as good as all to see that it is ambiguous
                 some = ",".join(map(str, names.rows(cleaned, suffix=True)[:_MAX_TYPE_IDS])) or "NULL"
