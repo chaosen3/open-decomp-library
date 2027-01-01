@@ -555,7 +555,8 @@ class LibraryApp:
         self._pass_lock = threading.Lock()
         self._pass_cache: dict[str, tuple[tuple, float, dict[str, Any]]] = {}
         self._rank_lock = threading.Lock()
-        self._rank_cache: dict[tuple, tuple[tuple, float, dict[str, Any]]] = {}
+        self._rank_cache: dict[tuple, tuple[Any, float, dict[str, Any]]] = {}
+        self._counts: tuple[str, dict[str, int]] | None = None      # (store.rank_mark, what _library_counts gave)
         self.fn_gate = Gate(self.auth_cfg.fn_pages_at_once or FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
         self.page_gate = Gate(self.auth_cfg.pages_at_once or PAGES_AT_ONCE, PAGES_WAITING, PAGE_WAIT_SECONDS)
         self.export_gate = Gate(1, PAGES_WAITING, PAGE_WAIT_SECONDS)      # one export is built at a time
@@ -585,6 +586,16 @@ class LibraryApp:
 
     def _conn(self):
         return store.connect(self.db_path)
+
+    def library_counts(self, conn) -> dict[str, int]:
+        """`_library_counts`, counted again only after a write to one of the tables that `store.rank_mark` watches."""
+        mark, kept = store.rank_mark(conn), self._counts
+        if mark and kept is not None and kept[0] == mark:
+            return dict(kept[1])
+        counts = _library_counts(conn)
+        if mark and store.rank_mark(conn) == mark:      # nothing was written meanwhile: all three numbers belong to this mark
+            self._counts = (mark, dict(counts))
+        return counts
 
     def get_static(self, rel_path: str) -> tuple[bytes, str, str] | None:
         if rel_path not in STATIC_FILES:
@@ -1077,17 +1088,22 @@ class LibraryApp:
         extra_scripts: tuple[str, ...] = (),
         highlight: bool = False,
         extra_head: str = "",
+        conn=None,
     ) -> bytes:
+        """The whole page around `body_html`. `conn` is the caller's library connection, if it still has one open."""
         p = self.profile
-        conn = self._conn()
+        own = conn is None
+        if own:
+            conn = self._conn()
         try:
-            counts = _library_counts(conn)
+            counts = self.library_counts(conn)
             c_cnt, mc_cnt = counts["claims"], counts["machine_verified"]
             s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
             r_cnt = conn.execute("SELECT COUNT(*) FROM roadmaps").fetchone()[0]
             live_compiler_cnt = store.online_compiler_count(conn)
         finally:
-            conn.close()
+            if own:
+                conn.close()
         facts_meta = factsm.get_meta(self.facts_path) if self.facts_path else None
         facts_cnt = int(facts_meta.get("function_count", 0)) if facts_meta and str(facts_meta.get("function_count", "")).isdigit() else None
 
@@ -1543,14 +1559,14 @@ class LibraryApp:
     def ranked_for_brief(self, conn, ask: dict[str, Any]) -> dict[str, Any]:
         """`store.find_fix_report` for a brief. Its question names only a compiler, so many functions share the answer.
 
-        The answer is kept while `store.rank_stamp` stays the same, for at most RANK_CACHE_SECONDS. The result is
+        The answer is kept while `store.rank_mark` stays the same, for at most RANK_CACHE_SECONDS. The result is
         the caller's own copy.
         """
         return self._ranked("find_fix", store.find_fix_report, conn, ask)
 
     def _ranked(self, name: str, build: Callable[..., dict[str, Any]], conn, ask: dict[str, Any]) -> dict[str, Any]:
         key = (name, *sorted((k, str(v)) for k, v in ask.items()))
-        stamp = store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old
+        stamp = store.rank_mark(conn) or store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old
         now = time.monotonic()
         with self._rank_lock:
             hit = self._rank_cache.get(key)
@@ -2842,7 +2858,7 @@ class LibraryApp:
         try:
             info = store.list_workers(conn)
             tel = store.query_telemetry_summary(conn, days=14, recent_limit=15, miss_limit=15)
-            mc_cnt = _library_counts(conn)["machine_verified"]
+            mc_cnt = self.library_counts(conn)["machine_verified"]
         finally:
             conn.close()
 
@@ -3472,11 +3488,16 @@ class LibraryApp:
     ) -> tuple[int, bytes]:
         conn = self._conn()
         try:
-            b = briefm.brief_one(conn, self.facts_path or None, self.profile, target, project=project, rank=self.ranked_for_brief)
-        except store.StoreError as e:
-            return e.status, self._page("Invalid target", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "catalog", theme, density, user=user, notice=notice)
+            return self._render_fn(conn, target, theme, density, project=project, user=user, notice=notice)
         finally:
             conn.close()
+
+    def _render_fn(self, conn, target: str, theme: str, density: str, *, project: str, user: dict[str, Any] | None,
+                   notice: tuple[str, str] | None) -> tuple[int, bytes]:
+        try:
+            b = briefm.brief_one(conn, self.facts_path or None, self.profile, target, project=project, rank=self.ranked_for_brief)
+        except store.StoreError as e:
+            return e.status, self._page("Invalid target", f'<div class="card"><div class="body">{ui.esc(e.message)}</div></div>', "catalog", theme, density, user=user, notice=notice, conn=conn)
 
         t_url = urllib.parse.quote(b["target"], safe=":")
         hist = b.get("history") or {}
@@ -3588,7 +3609,7 @@ class LibraryApp:
             f'<div class="card"><div class="body"><details class="fold"><summary>Full agent briefing JSON</summary><pre>{ui.esc(json.dumps(b, indent=2))}</pre></details></div></div>'
             f'</div><div class="stack">{sidebar}</div></div>'
         )
-        return 200, self._page(b["target"], body, "catalog", theme, density, user=user, notice=notice)
+        return 200, self._page(b["target"], body, "catalog", theme, density, user=user, notice=notice, conn=conn)
 
     def render_facts(self, query: dict[str, list[str]], theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         proj_q = (query.get("project") or [""])[0].strip().lower()
@@ -4566,7 +4587,7 @@ def make_handler(app: LibraryApp):
             if path == "/healthz":
                 conn = app._conn()
                 try:
-                    counts = _library_counts(conn)
+                    counts = app.library_counts(conn)
                     s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
                 finally:
                     conn.close()
