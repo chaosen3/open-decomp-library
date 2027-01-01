@@ -15,6 +15,7 @@ import os
 import pathlib
 import re
 import sqlite3
+import threading
 from typing import Any
 
 from . import msvcname, store
@@ -127,8 +128,25 @@ _PROJECT_TITLES = {
 }
 
 
-def list_facts_dbs(path: str | pathlib.Path | None) -> list[dict[str, Any]]:
-    """Discover one or more read-only facts SQLite databases from a file path or directory."""
+class _FactsFile:
+    """What the overview answers need from one facts file, as it was when its stamp was taken."""
+
+    def __init__(self, stamp: tuple[int, ...], meta: dict[str, str], entry: dict[str, Any]):
+        self.stamp = stamp
+        self.meta = meta
+        self.entry = entry                                  # one item of list_facts_dbs
+        self.overview: dict[int, tuple[dict[str, int], list[dict[str, Any]]]] = {}      # unit limit -> summary's numbers
+
+
+# Every page asks for the list, and opening each database for it took longer than the page. A facts file is only ever
+# replaced as a whole (build_facts_db), so name, time, size and file number say whether it is still the one that was read.
+_KNOWN_PATHS = 16
+_known: dict[str, dict[str, _FactsFile]] = {}               # path asked for -> file -> what it held
+_known_lock = threading.Lock()
+
+
+def _facts_files(path: str | pathlib.Path | None) -> list[_FactsFile]:
+    """The facts files behind `path` in display order. Shared between threads: callers must copy what they hand out."""
     if not path:
         return []
     p = pathlib.Path(path)
@@ -142,12 +160,23 @@ def list_facts_dbs(path: str | pathlib.Path | None) -> list[dict[str, Any]]:
         alt = p.with_suffix("")
         if alt.is_dir():
             files = sorted(fp for fp in alt.glob("*.sqlite3") if fp.is_file() and not fp.name.endswith(".new"))
-    out: list[dict[str, Any]] = []
+    with _known_lock:
+        before = _known.get(str(p), {})
+    now: dict[str, _FactsFile] = {}
     order = ("spore", "f3decomp", "fnvdecomp", "f4decomp", "oblivion", "nwn2-aesir", "nwn1", "msvc2012-c2", "saints-row-4")
     for fp in files:
+        try:
+            st = fp.stat()          # before the read: a file replaced meanwhile then no longer fits its stamp
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        old = before.get(str(fp))
+        if old is not None and old.stamp == stamp:
+            now[str(fp)] = old
+            continue
         conn = open_readonly(fp)
         if conn is None:
-            continue
+            continue                # not remembered, so the next request tries again
         try:
             meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
             fn_raw = meta.get("function_count", "")
@@ -157,7 +186,7 @@ def list_facts_dbs(path: str | pathlib.Path | None) -> list[dict[str, Any]]:
         finally:
             conn.close()
         pid = (meta.get("profile") or fp.stem).strip().lower()
-        out.append({
+        now[str(fp)] = _FactsFile(stamp, meta, {
             "project": pid,
             "title": _PROJECT_TITLES.get(pid, pid),
             "path": str(fp),
@@ -166,8 +195,16 @@ def list_facts_dbs(path: str | pathlib.Path | None) -> list[dict[str, Any]]:
             "credit": meta.get("credit", ""),
             "built_at": meta.get("built_at", ""),
         })
-    out.sort(key=lambda d: (order.index(d["project"]) if d["project"] in order else 99, d["project"]))
-    return out
+    with _known_lock:
+        _known[str(p)] = now
+        while len(_known) > _KNOWN_PATHS:
+            del _known[next(iter(_known))]
+    return sorted(now.values(), key=lambda f: (order.index(f.entry["project"]) if f.entry["project"] in order else 99, f.entry["project"]))
+
+
+def list_facts_dbs(path: str | pathlib.Path | None) -> list[dict[str, Any]]:
+    """Discover one or more read-only facts SQLite databases from a file path or directory."""
+    return [dict(f.entry) for f in _facts_files(path)]
 
 
 def _select_dbs(path: str | pathlib.Path | None, project: str = "") -> list[dict[str, Any]]:
@@ -195,24 +232,17 @@ def open_readonly(path: str | pathlib.Path) -> sqlite3.Connection | None:
 
 
 def get_meta(path: str | pathlib.Path, *, project: str = "") -> dict[str, str] | None:
-    dbs = list_facts_dbs(path)
-    if not dbs:
-        return None
+    files = _facts_files(path)
     want = (project or "").strip().lower()
     if want:
-        dbs = [d for d in dbs if d["project"] == want]
-        if not dbs:
-            return None
-    if len(dbs) == 1:
-        conn = open_readonly(dbs[0]["path"])
-        if conn is None:
-            return None
-        try:
-            m = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
-            m.setdefault("profile", dbs[0]["project"])
-            return m
-        finally:
-            conn.close()
+        files = [f for f in files if f.entry["project"] == want]
+    if not files:
+        return None
+    if len(files) == 1:
+        m = dict(files[0].meta)
+        m.setdefault("profile", files[0].entry["project"])
+        return m
+    dbs = [f.entry for f in files]
     total_fns = sum(d["functions"] for d in dbs)
     return {
         "source": f"{len(dbs)} project symbol databases",
@@ -989,46 +1019,61 @@ def search_facts(
     return (picked_types + other_hits)[:cap]
 
 
+def _file_overview(f: _FactsFile, unit_limit: int) -> tuple[dict[str, int], list[dict[str, Any]]] | None:
+    """Row counts and largest units of one facts file, counted once per file. The caller must not change them."""
+    with _known_lock:
+        known = f.overview.get(unit_limit)
+    if known is not None:
+        return known
+    conn = open_readonly(f.entry["path"])
+    if conn is None:
+        return None
+    try:
+        counts = {
+            k: conn.execute(f"SELECT COUNT(*) FROM facts_{k}").fetchone()[0]
+            for k in ("functions", "types", "units", "globals")
+        }
+        units = [dict(u) for u in conn.execute(
+            "SELECT unit, module, source_file, toolchain, flags, function_count "
+            "FROM facts_units ORDER BY function_count DESC, unit ASC LIMIT ?",
+            (unit_limit,),
+        ).fetchall()]
+    finally:
+        conn.close()
+    with _known_lock:
+        f.overview[unit_limit] = (counts, units)
+    return counts, units
+
+
 def summary(path: str | pathlib.Path, unit_limit: int = 100, *, project: str = "") -> dict[str, Any] | None:
     """Return read-only overview metadata, row counts, project list, and top modules/units for /facts UI."""
-    all_dbs = list_facts_dbs(path)
-    if not all_dbs:
+    all_files = _facts_files(path)
+    if not all_files:
         return None
+    all_dbs = [dict(f.entry) for f in all_files]
     want = (project or "").strip().lower()
-    if want:
-        sel = [d for d in all_dbs if d["project"] == want]
-        if not sel:
-            return None
-    else:
-        sel = all_dbs
+    files = [f for f in all_files if f.entry["project"] == want] if want else all_files
+    if not files:
+        return None
+    sel = [f.entry for f in files]
 
     counts = {"functions": 0, "types": 0, "units": 0, "globals": 0}
     units: list[dict[str, Any]] = []
     meta: dict[str, str] = {}
     per_u = max(20, unit_limit // len(sel)) if len(sel) > 1 else unit_limit
-    for d_info in sel:
-        conn = open_readonly(d_info["path"])
-        if conn is None:
+    for f in files:
+        ov = _file_overview(f, min(500, max(1, per_u)))
+        if ov is None:
             continue
-        try:
-            m = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM facts_meta").fetchall()}
-            if len(sel) == 1:
-                meta = m
-            counts["functions"] += conn.execute("SELECT COUNT(*) FROM facts_functions").fetchone()[0]
-            counts["types"] += conn.execute("SELECT COUNT(*) FROM facts_types").fetchone()[0]
-            counts["units"] += conn.execute("SELECT COUNT(*) FROM facts_units").fetchone()[0]
-            counts["globals"] += conn.execute("SELECT COUNT(*) FROM facts_globals").fetchone()[0]
-            for u in conn.execute(
-                "SELECT unit, module, source_file, toolchain, flags, function_count "
-                "FROM facts_units ORDER BY function_count DESC, unit ASC LIMIT ?",
-                (min(500, max(1, per_u)),),
-            ).fetchall():
-                ud = dict(u)
-                ud["flags"] = json.loads(ud.get("flags") or "[]")
-                ud["project"] = d_info["project"]
-                units.append(ud)
-        finally:
-            conn.close()
+        if len(files) == 1:
+            meta = dict(f.meta)
+        for k in counts:
+            counts[k] += ov[0][k]
+        for u in ov[1]:
+            ud = dict(u)
+            ud["flags"] = json.loads(ud.get("flags") or "[]")
+            ud["project"] = f.entry["project"]
+            units.append(ud)
 
     if len(sel) > 1:
         units.sort(key=lambda u: (-int(u.get("function_count") or 0), u["unit"]))

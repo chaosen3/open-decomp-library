@@ -1,8 +1,10 @@
 """Tests for generalized read-only facts.sqlite3, Spore & objdiff importers, and brief()."""
 import json
+import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from odl import brief, facts, importers, profiles, store
 
@@ -157,6 +159,99 @@ class FactsAndBriefTests(unittest.TestCase):
             self.assertEqual(b["isa"], "x86-msvc")
         finally:
             conn.close()
+
+    def _build(self, path, *names, **meta):
+        facts.build_facts_db(
+            path, meta={"source": "test", **meta},
+            functions=[{"target_ref": hex(0x1000 + 16 * i), "name": n} for i, n in enumerate(names)],
+            units=[{"unit": f"{n}.cpp", "flags": ["/O2"], "function_count": i} for i, n in enumerate(names)])
+
+    def test_unchanged_facts_files_are_opened_once(self):
+        fdir = self.root / "many"
+        for n in "abc":
+            self._build(fdir / f"{n}.sqlite3", f"{n}1", f"{n}2", profile=n)
+        calls = {
+            "list": lambda: facts.list_facts_dbs(fdir),
+            "meta": lambda: facts.get_meta(fdir),
+            "meta b": lambda: facts.get_meta(fdir, project="b"),
+            "meta file": lambda: facts.get_meta(fdir / "a.sqlite3"),
+            "all": lambda: facts.summary(fdir),
+            "home": lambda: facts.summary(fdir, unit_limit=1),
+            "one": lambda: facts.summary(fdir, project="c"),
+        }
+        first = {k: f() for k, f in calls.items()}
+        self.assertEqual(first["meta"]["function_count"], "6")
+        self.assertEqual(first["all"]["counts"], {"functions": 6, "types": 0, "units": 6, "globals": 0})
+        self.assertEqual(first["one"]["meta"]["profile"], "c")
+        plain = json.dumps(first)
+        with mock.patch.object(facts, "open_readonly", side_effect=AssertionError("opened again")):
+            for k, f in calls.items():
+                with self.subTest(k):
+                    got = f()
+                    self.assertEqual(got, first[k])
+                    # What a caller does to its answer stays with the caller.
+                    if k == "list":
+                        got[0]["title"] = "mine"
+                        got.pop()
+                    elif k.startswith("meta"):
+                        got["source"] = "mine"
+                    else:
+                        got["counts"]["functions"] = 0
+                        got["meta"]["source"] = "mine"
+                        got["projects"][0]["title"] = "mine"
+                        got["units"][0]["flags"].append("mine")
+                        got["units"][0]["unit"] = "mine"
+            self.assertEqual(json.dumps({k: f() for k, f in calls.items()}), plain)
+
+    def test_a_replaced_added_or_removed_facts_file_shows_at_once(self):
+        fdir = self.root / "swap"
+        self._build(fdir / "a.sqlite3", "x1", profile="a")
+        self._build(fdir / "b.sqlite3", "x1", profile="b")
+
+        def state():
+            s = facts.summary(fdir)
+            return [(d["project"], d["functions"]) for d in facts.list_facts_dbs(fdir)], s["counts"]["functions"], s["units"][0]["unit"]
+
+        self.assertEqual(state(), ([("a", 1), ("b", 1)], 2, "x1.cpp"))
+        self._build(fdir / "a.sqlite3", "y1", "y2", "y3", profile="a")
+        self.assertEqual(state(), ([("a", 3), ("b", 1)], 4, "y3.cpp"))
+
+        # The same size and the same time: the file is still another one.
+        st = (fdir / "b.sqlite3").stat()
+        self._build(self.root / "other.sqlite3", "x1", profile="q")
+        os.utime(self.root / "other.sqlite3", ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual((self.root / "other.sqlite3").stat().st_size, st.st_size)
+        os.replace(self.root / "other.sqlite3", fdir / "b.sqlite3")
+        self.assertEqual(state()[0], [("a", 3), ("q", 1)])
+
+        self._build(fdir / "c.sqlite3", "z1", profile="c")
+        self.assertEqual(state()[0], [("a", 3), ("c", 1), ("q", 1)])
+        self.assertTrue(facts.takedown(fdir / "a.sqlite3"))
+        self.assertEqual(state()[0], [("c", 1), ("q", 1)])
+        facts.takedown(fdir / "c.sqlite3")
+        facts.takedown(fdir / "b.sqlite3")
+        self.assertIsNone(facts.get_meta(fdir))
+        self.assertIsNone(facts.summary(fdir))
+
+    def test_a_facts_file_that_did_not_open_is_tried_again(self):
+        fdir = self.root / "flaky"
+        self._build(fdir / "a.sqlite3", "x1", profile="a")
+        self._build(fdir / "b.sqlite3", "x1", profile="b")
+        real = facts.open_readonly
+        with mock.patch.object(facts, "open_readonly", lambda p: None if pathlib.Path(p).stem == "b" else real(p)):
+            self.assertEqual([d["project"] for d in facts.list_facts_dbs(fdir)], ["a"])
+        self.assertEqual([d["project"] for d in facts.list_facts_dbs(fdir)], ["a", "b"])
+        with mock.patch.object(facts, "open_readonly", return_value=None):
+            self.assertEqual(facts.summary(fdir)["counts"]["functions"], 0)
+        self.assertEqual(facts.summary(fdir)["counts"]["functions"], 2)
+        (fdir / "c.sqlite3").write_bytes(b"this is not a database" * 100)
+        for _ in range(2):
+            self.assertEqual([d["project"] for d in facts.list_facts_dbs(fdir)], ["a", "b"])
+
+    def test_only_a_few_facts_folders_are_remembered(self):
+        for i in range(facts._KNOWN_PATHS + 3):
+            self.assertEqual(facts.list_facts_dbs(self.root / f"none{i}"), [])
+        self.assertLessEqual(len(facts._known), facts._KNOWN_PATHS)
 
 
 if __name__ == "__main__":

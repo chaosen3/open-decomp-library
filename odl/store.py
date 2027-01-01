@@ -3020,10 +3020,13 @@ def _asked_compiler(toolchain: str) -> str:
 def pending_checks(conn: sqlite3.Connection, toolchain: str = "", limit: int = 50) -> list[dict[str, Any]]:
     """Measured synthetic claims that have no machine check for their current revision yet."""
     tc_f = (toolchain or "").strip().lower()
+    # SQL leaves out the checked claims, so a well-checked library does not cost one query and one probe parse per claim.
     rows = conn.execute(
-        "SELECT * FROM claims WHERE kind = 'measured' AND status NOT IN ('retired','superseded') "
-        "AND probe IS NOT NULL ORDER BY seq ASC"
-    ).fetchall()
+        "SELECT c.id, c.title, c.isa_pack, c.revision, c.symptoms, c.patterns, c.probe FROM claims c "
+        "WHERE c.kind = 'measured' AND c.status NOT IN ('retired','superseded') AND c.probe IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM confirmations cf WHERE cf.claim_id = c.id AND cf.claim_revision = c.revision "
+        "AND cf.is_machine = 1) ORDER BY c.seq ASC"
+    )
     out = []
     for r in rows:
         pr = json.loads(r["probe"])
@@ -3033,12 +3036,6 @@ def pending_checks(conn: sqlite3.Connection, toolchain: str = "", limit: int = 5
             continue
         if not tc_f and matchm.stays_local(str(pr.get("toolchain") or "")):
             continue        # no farm has it; its owner asks for it by name
-        checked = conn.execute(
-            "SELECT 1 FROM confirmations WHERE claim_id = ? AND claim_revision = ? AND is_machine = 1 LIMIT 1",
-            (r["id"], r["revision"]),
-        ).fetchone()
-        if checked:
-            continue
         out.append({
             "id": r["id"],
             "title": r["title"],
@@ -3594,7 +3591,23 @@ def _iso_age_seconds(iso_ts: str) -> int:
         return 999999
 
 
-def list_workers(conn: sqlite3.Connection, *, online_window_s: int = 180) -> dict[str, Any]:
+ONLINE_WINDOW_S = 180       # a worker counts as online this long after its last heartbeat
+
+
+def online_compiler_count(conn: sqlite3.Connection, *, online_window_s: int = ONLINE_WINDOW_S) -> int:
+    """`list_workers(conn)["online_compilers"]` and nothing else: every page prints this number in its frame."""
+    n = 0
+    for r in conn.execute("SELECT last_seen, toolchains FROM worker_heartbeats").fetchall():
+        if _iso_age_seconds(r["last_seen"]) > online_window_s:
+            continue
+        try:
+            n += len(json.loads(r["toolchains"] or "{}"))
+        except ValueError:
+            continue
+    return n
+
+
+def list_workers(conn: sqlite3.Connection, *, online_window_s: int = ONLINE_WINDOW_S) -> dict[str, Any]:
     """Return live & recently seen compiler workers, compiler matrix, pending queue, and recent checks."""
     rows = conn.execute("SELECT * FROM worker_heartbeats ORDER BY worker_id ASC").fetchall()
 

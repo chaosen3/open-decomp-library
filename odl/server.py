@@ -1052,8 +1052,7 @@ class LibraryApp:
             c_cnt, mc_cnt = counts["claims"], counts["machine_verified"]
             s_cnt = conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
             r_cnt = conn.execute("SELECT COUNT(*) FROM roadmaps").fetchone()[0]
-            w_info = store.list_workers(conn)
-            live_compiler_cnt = int(w_info.get("online_compilers") or 0)
+            live_compiler_cnt = store.online_compiler_count(conn)
         finally:
             conn.close()
         facts_meta = factsm.get_meta(self.facts_path) if self.facts_path else None
@@ -3196,10 +3195,9 @@ class LibraryApp:
     def render_playground(self, theme: str, density: str, *, user: dict[str, Any] | None = None) -> bytes:
         conn = self._conn()
         try:
-            w_info = store.list_workers(conn)
+            live_n = store.online_compiler_count(conn)
         finally:
             conn.close()
-        live_n = int(w_info.get("online_compilers") or 0)
         pill_txt = f"AIR-GAPPED · {live_n} LIVE COMPILERS" if live_n else "AIR-GAPPED SANDBOX"
         body = (
             '<div class="head"><div><h1>Clean-Room A/B Compiler Playground &amp; Matrix</h1>'

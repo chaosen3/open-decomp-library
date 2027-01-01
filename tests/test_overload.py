@@ -1,4 +1,6 @@
 """A flood of requests must slow the server down at most, never stop it (26 Dec 2026: it did)."""
+import datetime
+import json
 import pathlib
 import shutil
 import socket
@@ -11,7 +13,7 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
-from odl import importers, profiles, server, store
+from odl import facts, importers, matching, profiles, server, store
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -292,6 +294,144 @@ class RankCacheTests(_Library):
             for n in range(1, 8):
                 self.app.ranked_for_brief(self.conn, {**self.ASK, "limit": n})
         self.assertEqual(len(self.app._rank_cache), 3)
+
+
+def _pending_one_by_one(conn, toolchain="", limit=50):
+    """store.pending_checks as it was until 0.5.41: one query for every rule."""
+    want = (toolchain or "").strip().lower()
+    out = []
+    for r in conn.execute("SELECT * FROM claims ORDER BY seq").fetchall():
+        if r["kind"] != "measured" or r["status"] in ("retired", "superseded") or r["probe"] is None:
+            continue
+        pr = json.loads(r["probe"])
+        if not isinstance(pr, dict) or pr.get("mode") != "synthetic":
+            continue
+        tc = str(pr.get("toolchain") or "")
+        if store._asked_compiler(tc) != store._asked_compiler(want) if want else matching.stays_local(tc):
+            continue
+        if conn.execute("SELECT 1 FROM confirmations WHERE claim_id = ? AND claim_revision = ? AND is_machine = 1",
+                        (r["id"], r["revision"])).fetchone():
+            continue
+        out.append({"id": r["id"], "title": r["title"], "isa": r["isa_pack"], "revision": r["revision"],
+                    "symptoms": json.loads(r["symptoms"] or "[]"), "patterns": json.loads(r["patterns"] or "[]"), "probe": pr})
+        if len(out) >= min(200, max(1, int(limit or 50))):
+            break
+    return out
+
+
+class PageFrameTests(_Library):
+    """Every page prints the library's numbers in its frame, so the frame must stay cheap however large the library is."""
+
+    def _check(self, where: str, *, behind: int = 0, machine: int = 1, agrees: int = 1) -> None:
+        self.conn.execute(
+            "INSERT INTO confirmations(claim_id, claim_revision, member_id, is_machine, agrees, created_at) "
+            f"SELECT id, revision - ?, ?, ?, ?, created_at FROM claims WHERE {where}",
+            (behind, self.actor.member_id, machine, agrees))
+
+    def _beat(self, worker: str, age_s: int, toolchains: str) -> None:
+        seen = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.conn.execute("INSERT OR REPLACE INTO worker_heartbeats(worker_id, toolchains, last_seen) VALUES(?,?,?)", (worker, toolchains, seen))
+
+    def test_pending_checks_are_the_rules_that_one_query_each_finds(self):
+        c = self.conn
+        c.execute("DELETE FROM confirmations")
+        ids = [r["id"] for r in _pending_one_by_one(c, limit=200)]
+        self.assertEqual(len(ids), 200)                                     # more than the limit allows are pending
+        self.assertGreater(c.execute("SELECT COUNT(*) FROM claims WHERE kind = 'measured'").fetchone()[0], 200)
+
+        def same():
+            for tc in ("", "x64/msvc-17.00", " X86/MSVC-2003 ", "x86/borland-5.02", "no/such"):
+                for limit in (50, 1, 7, 0, None, -3, 200, 999):
+                    with self.subTest(toolchain=tc, limit=limit):
+                        self.assertEqual(store.pending_checks(c, toolchain=tc, limit=limit), _pending_one_by_one(c, tc, limit))
+
+        same()
+        verified, stale, disagree, by_hand, project, borland, retired, old, both, no_dict = ids[:10]
+        c.execute("UPDATE claims SET revision = 2 WHERE id IN (?,?)", (stale, both))
+        self._check(f"id = '{verified}'")
+        self._check(f"id IN ('{stale}', '{both}')", behind=1)
+        self._check(f"id = '{both}'")
+        self._check(f"id = '{disagree}'", agrees=0)
+        self._check(f"id = '{by_hand}'", machine=0)
+        c.execute("UPDATE claims SET probe = json_set(probe, '$.mode', 'project') WHERE id = ?", (project,))
+        c.execute("UPDATE claims SET probe = json_set(probe, '$.toolchain', 'x86/borland-5.02') WHERE id = ?", (borland,))
+        c.execute("UPDATE claims SET status = 'retired' WHERE id = ?", (retired,))
+        c.execute("UPDATE claims SET status = 'superseded' WHERE id = ?", (old,))
+        c.execute("UPDATE claims SET probe = 'null' WHERE id = ?", (no_dict,))
+        same()
+        got = [p["id"] for p in store.pending_checks(c, limit=200)]
+        self.assertEqual([i for i in ids[:10] if i in got], [stale, by_hand])
+        self.assertEqual([p["id"] for p in store.pending_checks(c, toolchain="x86/borland-5.02")], [borland])
+        self._check("seq % 3 > 0")
+        same()
+        self._check("1")
+        same()
+        self.assertEqual(store.pending_checks(c), [])
+
+    def test_the_number_of_compilers_online_is_the_one_of_list_workers(self):
+        def same(n):
+            self.assertEqual(store.online_compiler_count(self.conn), n)
+            self.assertEqual(store.list_workers(self.conn)["online_compilers"], n)
+
+        two = json.dumps({"x64/gcc": {"id": "x64/gcc", "aliases": ["gcc"]}, "x64/clang": {}})
+        same(0)
+        self._beat("a", 0, two)
+        same(2)
+        self._beat("b", 60, two)            # the same compilers on a second worker count again
+        same(4)
+        self._beat("gone", 400, two)
+        self._beat("empty", 0, "{}")
+        self._beat("blank", 0, "")
+        self._beat("broken", 0, "{not json")
+        same(4)
+        self.conn.execute("UPDATE worker_heartbeats SET last_seen = 'yesterday' WHERE worker_id = 'b'")
+        same(2)
+        for age, n in ((180, 2), (181, 0)):      # the last second of the window counts
+            with mock.patch.object(store, "_iso_age_seconds", return_value=age):
+                self.assertEqual(store.online_compiler_count(self.conn) > 0, n > 0)
+                self.assertEqual(store.online_compiler_count(self.conn), store.list_workers(self.conn)["online_compilers"])
+
+    def test_a_page_costs_the_same_few_statements_however_many_rules_are_verified(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        for name in ("one", "two", "three"):
+            facts.build_facts_db(pathlib.Path(td.name) / f"{name}.sqlite3", meta={"profile": name},
+                                 functions=[{"target_ref": "0x1000", "name": "f"}])
+        self.app.facts_path = td.name
+        self._beat("a", 0, json.dumps({"x64/gcc": {}}))
+        self.conn.execute("DELETE FROM confirmations")
+        cid = self.conn.execute("SELECT id FROM claims WHERE kind = 'measured' ORDER BY seq").fetchone()[0]
+        self._check(f"id = '{cid}'")
+        pages = {
+            "rule": lambda: self.app.render_claim(cid, "glacier", "standard")[1],
+            "missing rule": lambda: self.app.render_claim("L9999", "glacier", "standard")[1],
+            "not found": lambda: self.app.render_not_found("/nothing/here", "glacier", "standard"),
+        }
+        connect, seen = store.connect, []
+
+        def traced(*a, **k):
+            conn = connect(*a, **k)
+            conn.set_trace_callback(seen.append)
+            return conn
+
+        def cost(page) -> int:
+            # These two read every rule's probe in a handful of statements, so the count alone would not show them.
+            whole = AssertionError("the page frame read the whole library for one number")
+            seen.clear()
+            with mock.patch.object(store, "connect", traced), \
+                    mock.patch.object(store, "list_workers", side_effect=whole), \
+                    mock.patch.object(store, "pending_checks", side_effect=whole), \
+                    mock.patch.object(facts, "open_readonly", side_effect=AssertionError("a facts file was opened again")):
+                self.assertIn(b"1 air-gapped compilers online", page())
+            return len(seen)
+
+        facts.get_meta(td.name)             # the first page after a start reads the facts files
+        few = {name: cost(page) for name, page in pages.items()}
+        self._check(f"kind = 'measured' AND id <> '{cid}'")
+        many = {name: cost(page) for name, page in pages.items()}
+        self.assertEqual(many, few)
+        self.assertTrue(0 < many["not found"] <= 10, many)
+        self.assertTrue(0 < many["rule"] <= 30, many)
 
 
 if __name__ == "__main__":
