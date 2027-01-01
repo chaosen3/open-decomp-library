@@ -4,6 +4,10 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.44] — 2027-01-01
+
+**Every page is cheaper again, and the symbol pages have a limit of their own.** Upgrade the server. The first start adds one small table and 27 triggers to the library database; the command line is unchanged.
+
 ### Server
 - **The counts in every page's footer are counted once per change.** Each page counted the live and the verified rules again, and each function page also read whole tables to see whether its kept ranking still held. The library database now keeps one small mark (table `rank_mark`) that gets a new random value with every write to the tables those numbers come from, set by triggers, so a write by any process counts. A page reads the mark and counts only when it has changed. The numbers are never late. The first start adds the table and 27 triggers to an existing database; an older version of `odl` can still use that database.
 - A function page opens the library database once, not twice.
