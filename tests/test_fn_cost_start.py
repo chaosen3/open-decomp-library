@@ -249,6 +249,13 @@ class GateTests(_Folder):
             self.root / "u.sqlite3", profiles.load_profile("commons"), auth_cfg=web_auth.AuthConfig(symbol_pages_at_once=3))
         self.assertEqual(app.symbol_gate._slots._value, 3)
 
+    def test_the_number_is_named_where_a_server_is_set_up(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for rel in ("docker-compose.yml", "deploy_pi5.ps1", "docs/self-hosting.md"):
+            text = (root / rel).read_text(encoding="utf-8")
+            for name in ("ODL_PAGES_AT_ONCE", "ODL_FN_PAGES_AT_ONCE", "ODL_SYMBOL_PAGES_AT_ONCE"):
+                self.assertTrue(name in text, f"{rel}: {name}")
+
     def test_robots_asks_crawlers_to_leave_the_questions_out(self):
         lines = _get(self.url + "/robots.txt")[1].decode().splitlines()
         self.assertEqual(lines[0], "User-agent: *")
