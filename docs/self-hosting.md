@@ -50,6 +50,7 @@ This copies sections, rules, roadmaps and the results on other compilers. It lea
 - **Changes are followed.** A rule that was changed, retired or folded onto another upstream changes on the mirror too, unless you edited it there.
 - **Your own rows are kept.** A different rule under the same number is moved to a local id and listed. Of two results for the same rule and compiler, the newer one is shown.
 - **Another library is refused.** A mirror takes updates only from the library it was made from.
+- **One sync at a time.** Let one sync of a mirror end before you start the next. If two overlap, the older download can be applied last; the next sync puts that right.
 
 Update both sides to the newest version for all of this to work. A mirror made with 0.5.12 or older is renumbered at the next sync, which prints the old and new ids; stop the server that uses the file first. If the database also holds rules or roadmaps of its own, `sync` asks you to choose `--mirror` (move those to local ids) or `--import` (keep this database's own numbers).
 
