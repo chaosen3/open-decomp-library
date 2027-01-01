@@ -4,6 +4,15 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+### Server
+- **The counts in every page's footer are counted once per change.** Each page counted the live and the verified rules again, and each function page also read whole tables to see whether its kept ranking still held. The library database now keeps one small mark (table `rank_mark`) that gets a new random value with every write to the tables those numbers come from, set by triggers, so a write by any process counts. A page reads the mark and counts only when it has changed. The numbers are never late. The first start adds the table and 27 triggers to an existing database; an older version of `odl` can still use that database.
+- A function page opens the library database once, not twice.
+- **Unit pages (`/facts?unit=`) no longer walk a whole symbol database.** The unit's name is compared without case and the index is not, so a small or missing unit read every function of the file. The unit names of each file are now read once. Measured on the live library's symbol databases with 230 questions: the slow tenth went from 0.45 s to 0.005 s. Same answers.
+- **Type pages and headers (`/facts?type=`, `facts_type`, `facts_header`, `odl header`)** use the type names that 0.5.43 keeps: on the same data, a type found by the last part of its name took up to 0.25 s and now takes 0.003 s. A name that no project has still costs a search for names like it.
+- **The server reads what it keeps right after it starts**, in the background, so the first visitor does not wait for it (about 3 s on the live server). The kept names are sorted in parts: the read no longer stops the other requests for up to 0.7 s.
+- **Questions to the symbol databases have a limit of their own**, like function pages: `/facts?...`, `/facts/twins?...`, `/facts/types/diff?...` and the same under `/api/v1/facts/` are built two at a time (`ODL_SYMBOL_PAGES_AT_ONCE`). A crawler that follows the links of function pages can no longer take the places the rest of the site shares. The plain `/facts` pages are as before.
+- `robots.txt` also asks crawlers to leave those question pages alone.
+
 ## [0.5.43] — 2027-01-01
 
 **Function pages are cheap, and a project name is no longer read as a file path.** Upgrade the server. The command line is unchanged.
