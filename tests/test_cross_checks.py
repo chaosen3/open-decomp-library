@@ -428,7 +428,7 @@ class StoreTests(Base):
         conn = store.connect(self.db)
         try:
             store.init_db(conn, self.prof)
-            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE tbl_name = 'cross_checks' AND type = 'trigger'")}
+            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE tbl_name = 'cross_checks' AND type = 'trigger' AND name NOT LIKE '%mark%'")}
             self.assertEqual(len(names), 2)
             self.assertEqual(store.get_claim(conn, cid)["cross_checks"], [])
         finally:

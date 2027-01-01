@@ -409,6 +409,10 @@ CREATE TABLE IF NOT EXISTS audit(
     target TEXT NOT NULL DEFAULT '',
     ok INTEGER NOT NULL,
     detail TEXT NOT NULL DEFAULT '');
+
+CREATE TABLE IF NOT EXISTS rank_mark(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    mark TEXT NOT NULL);
 """
 
 FTS_SCHEMA = """
@@ -508,6 +512,20 @@ def _trigger_statements() -> list[str]:
     return lines
 
 
+def _mark_statements() -> list[str]:
+    """Triggers that write a new random `rank_mark` with every change to a table of RANK_TABLES (see `rank_mark`).
+
+    They live in the database, so a write of any process counts (another server, `odl sync`, SQL by hand). Of a member
+    only the columns that `rank_stamp` looks at count: `last_seen` changes with every sign-in."""
+    out = []
+    for t in sorted(RANK_TABLES):
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            of = " OF id, login, trusted, is_admin, blocked" if (t, op) == ("members", "UPDATE") else ""
+            out.append(f"CREATE TRIGGER IF NOT EXISTS {t}_mark_{op.lower()} AFTER {op}{of} ON {t} "
+                       "BEGIN UPDATE rank_mark SET mark = hex(randomblob(16)); END;")
+    return out
+
+
 def _triggers_sql() -> str:
     """All triggers of a new database, one statement a line."""
     return "\n".join(_trigger_statements())
@@ -577,8 +595,9 @@ def init_db(conn: sqlite3.Connection, profile: profm.ProjectProfile | None = Non
     conn.execute("BEGIN IMMEDIATE")
     try:
         _migrate(conn)
-        for sql in _trigger_statements():
+        for sql in _trigger_statements() + _mark_statements():
             conn.execute(sql)
+        conn.execute("INSERT OR IGNORE INTO rank_mark(id, mark) VALUES(1, hex(randomblob(16)))")
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -2634,7 +2653,21 @@ def rank_stamp(conn: sqlite3.Connection) -> tuple[Any, ...]:
     ).fetchone())
 
 
-#: What `rank_stamp` watches.
+def rank_mark(conn: sqlite3.Connection) -> str:
+    """A name for the present content of RANK_TABLES, in one row: every write to them gives it a new random value.
+
+    It is random and not a counter, so that two contents never share one: not after a rollback, and not when an older
+    copy of the database is put in place. "" when this database does not keep it (`init_db` of an older version)."""
+    try:
+        row = conn.execute("SELECT mark FROM rank_mark").fetchone()
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return ""
+    return row[0] if row else ""
+
+
+#: What `rank_stamp` and `rank_mark` watch.
 RANK_TABLES = frozenset({
     "applied_records", "claim_duplicates", "claim_labels", "claim_sections", "claim_tags", "claims", "confirmations",
     "cross_checks", "members",
