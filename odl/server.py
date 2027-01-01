@@ -1603,7 +1603,7 @@ class LibraryApp:
 
         `lasting`: the answer depends on nothing but the tables that `store.rank_mark` watches, so it needs no time limit.
         A database without the mark has only `store.rank_stamp`, which can miss a change: there the limit always holds."""
-        key = (name, *sorted((k, str(v)) for k, v in ask.items()))
+        key = (name, *sorted((k, repr(v)) for k, v in ask.items()))      # repr: None and "None" are two questions
         while True:
             mark = store.rank_mark(conn)
             stamp = mark or store.rank_stamp(conn)      # read before the ranking: a change made meanwhile makes the answer old

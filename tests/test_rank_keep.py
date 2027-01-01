@@ -132,6 +132,14 @@ class KeepTests(_Kept):
             got["results"].clear()
         self.right()
 
+    def test_values_that_only_look_alike_are_different_questions(self):
+        every = {"section": "", "isa": None, "limit": 6}
+        named = {**every, "isa": "None"}      # an ISA of that name, which no rule has
+        self.assertNotEqual(self.build(self.conn, every), self.build(self.conn, named))
+        for ask in (every, named, every):
+            self.right(ask)
+        self.assertEqual(len(self.builds), 2)
+
     def test_the_one_not_used_for_longest_goes_first(self):
         with mock.patch.object(server, "RANK_CACHE_ENTRIES", 3):
             self.ask()
