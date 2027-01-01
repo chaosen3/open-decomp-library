@@ -61,6 +61,26 @@ odl backup --db odl.sqlite3 --keep 14
 
 This is safe while the server runs, and checks the copy.
 
+## See and limit the traffic
+
+Environment variables of `odl serve`, read once at the start:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ODL_REQUEST_LOG` | off | `1` writes one line to standard output for each finished request |
+| `ODL_PAGES_AT_ONCE` | 4 | how many pages are built at the same time, 1 to 16 |
+| `ODL_FN_PAGES_AT_ONCE` | 2 | the same for function pages (`/fn/...`), which have a limit of their own |
+
+Any other value of the last two means the default. More pages at once are not faster: they share one processor.
+
+A line of the log:
+
+```
+req GET page:/claim 200 412ms 18460B ua=browser c=3f9a1c
+```
+
+It holds the method, the kind of page, the status, the time from the request being read to the answer being handed over (waiting for a place included), the size of the body, the kind of client, and a short code for the client. All the words come from fixed lists, so no address, path, search text, key or cookie is ever written. The code lets you count the requests of one client together; it changes with every start and cannot be turned back into an address. `0B` on a page with status 200 means the client left early. `req - - 503 ...` is a connection turned away because too many were open.
+
 ## Symbol databases
 
 Names, source files and class layouts live in separate read-only files. Keep names that are not public in a private one: never publish a PDB that is not public.

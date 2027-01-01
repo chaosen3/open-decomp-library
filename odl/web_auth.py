@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +24,12 @@ def _flag(raw: str | None, default: bool = False) -> bool:
     if raw is None or not str(raw).strip():
         return default
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _at_once(raw: str | None) -> int | None:
+    """A whole number from 1 to 16, or None for the built-in value."""
+    s = (raw or "").strip()
+    return int(s) if re.fullmatch(r"0?[1-9]|1[0-6]", s) else None
 
 
 @dataclasses.dataclass
@@ -42,6 +49,9 @@ class AuthConfig:
     trust_proxy: bool = False
     rate_per_min: int = 300
     writes_per_min: int = 60
+    request_log: bool = False
+    pages_at_once: int | None = None      # None: the server's own number
+    fn_pages_at_once: int | None = None
 
     @property
     def github_configured(self) -> bool:
@@ -83,6 +93,9 @@ class AuthConfig:
             trust_proxy=_flag(e.get("ODL_TRUST_PROXY"), default=False),
             rate_per_min=max(1, int(e.get("ODL_RATE_PER_MIN") or 300)),
             writes_per_min=max(1, int(e.get("ODL_WRITES_PER_MIN") or 60)),
+            request_log=_flag(e.get("ODL_REQUEST_LOG"), default=False),
+            pages_at_once=_at_once(e.get("ODL_PAGES_AT_ONCE")),
+            fn_pages_at_once=_at_once(e.get("ODL_FN_PAGES_AT_ONCE")),
         )
 
 

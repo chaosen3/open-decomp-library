@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 from typing import Any, Callable
 
-from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, datadir, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, mnemonics as mnem, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, store, ui, wall as wallm, web_auth as authm
+from . import __version__, backup as backupm, bisect as bisectm, brief as briefm, c2_functions as c2fm, c2_passes as c2pm, datadir, facts as factsm, isa as isam, matching as matchm, mcp as mcpm, mnemonics as mnem, openapi as openapim, passes as passm, playground as pgm, probe as probem, profiles as profm, reqlog as reqlogm, store, ui, wall as wallm, web_auth as authm
 
 READ_TOOLS = {
     "whoami", "list_sections", "list_claims", "get_claim", "list_cross_checks", "find_fix",
@@ -239,6 +239,7 @@ PASS_CACHE_MIN_SECONDS = 15
 
 #: Function pages: there is one for every address, so a crawler never runs out of them. At most this many are built at
 #: once, this many more may wait, and for this long; the others are asked to come back later.
+#: (ODL_FN_PAGES_AT_ONCE and ODL_PAGES_AT_ONCE set the two "at once" numbers without a new release.)
 FN_PAGES_AT_ONCE = 2
 FN_PAGES_WAITING = 8
 FN_PAGE_WAIT_SECONDS = 5.0
@@ -247,10 +248,9 @@ PAGES_AT_ONCE = 4
 PAGES_WAITING = 28
 PAGE_WAIT_SECONDS = 8.0
 #: Not counted as pages: cheap answers, clients that wait for a compiler, and signing in, which waits for GitHub.
-UNGATED = (
-    "/healthz", "/robots.txt", "/favicon.ico", "/apple-touch-icon.png", "/static/", "/login", "/auth/",
-    "/api/v1/workers", "/api/v1/claim_status/", "/api/v1/playground_",
-)
+#: The first list holds whole paths: /loginx is a missing page, and building one costs as much as any other page.
+UNGATED = frozenset({"/healthz", "/robots.txt", "/favicon.ico", "/apple-touch-icon.png", "/login", "/api/v1/workers"})
+UNGATED_PREFIXES = ("/static/", "/auth/", "/api/v1/claim_status/", "/api/v1/playground_")
 #: The rules a brief ranks for a compiler are kept for at most this long, and only while nothing they come from changed.
 RANK_CACHE_SECONDS = 60
 RANK_CACHE_ENTRIES = 64
@@ -526,8 +526,9 @@ class LibraryApp:
         self._pass_cache: dict[str, tuple[tuple, float, dict[str, Any]]] = {}
         self._rank_lock = threading.Lock()
         self._rank_cache: dict[tuple, tuple[tuple, float, dict[str, Any]]] = {}
-        self.fn_gate = Gate(FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
-        self.page_gate = Gate(PAGES_AT_ONCE, PAGES_WAITING, PAGE_WAIT_SECONDS)
+        self.fn_gate = Gate(self.auth_cfg.fn_pages_at_once or FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
+        self.page_gate = Gate(self.auth_cfg.pages_at_once or PAGES_AT_ONCE, PAGES_WAITING, PAGE_WAIT_SECONDS)
+        self.request_log = reqlogm.RequestLog(READ_TOOLS | WRITE_TOOLS) if self.auth_cfg.request_log else None
         for name in ("style.css", "odl.js", "search.js", "playground.js", "highlight.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png"):
             fp = STATIC_DIR / name
             if fp.is_file():
@@ -4277,6 +4278,37 @@ def make_handler(app: LibraryApp):
         def log_message(self, fmt, *args):
             pass
 
+        def log_request(self, code="-", size="-"):
+            self._status = int(code)      # send_response calls this for every answer, also for those of the base class
+
+        def send_header(self, keyword, value):
+            super().send_header(keyword, value)
+            if keyword == "Content-Length":
+                self._length = int(value)
+
+        def send_error(self, code, message=None, explain=None):
+            """The base class answers a request it cannot read on its own, past _send: count that body too."""
+            super().send_error(code, message, explain)
+            if self.command != "HEAD":
+                self._body_sent = self._length
+
+        def parse_request(self):
+            ok = super().parse_request()
+            self._began = time.perf_counter()      # from here on, so that a client slow to ask does not count
+            return ok
+
+        def _log_finished(self) -> None:
+            if app.request_log is None or self._status is None:      # (no answer: the client left first)
+                return
+            try:
+                took = time.perf_counter() - self._began
+                headers = getattr(self, "headers", None)      # a request that could not be read has none
+                app.request_log.write(
+                    self.command, getattr(self, "path", ""), self._status, took, self._body_sent,
+                    headers.get("User-Agent") if headers is not None else None, self._peer_ip() if headers is not None else None)
+            except Exception:
+                pass      # the request is answered; the log must not turn that into a fault
+
         def _peer_ip(self) -> str:
             return app.client_ip(self.headers, self.client_address[0] if self.client_address else "127.0.0.1")
 
@@ -4305,6 +4337,7 @@ def make_handler(app: LibraryApp):
             if self.command != "HEAD":
                 try:
                     self.wfile.write(body)
+                    self._body_sent = len(body)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
 
@@ -4350,7 +4383,13 @@ def make_handler(app: LibraryApp):
 
         def handle_one_request(self):
             self._answered = False
-            super().handle_one_request()
+            self._status: int | None = None
+            self._body_sent = self._length = 0
+            self._began = time.perf_counter()
+            try:
+                super().handle_one_request()
+            finally:
+                self._log_finished()
 
         def do_GET(self):
             self._guarded(self._do_get)
@@ -4379,7 +4418,7 @@ def make_handler(app: LibraryApp):
                 return self._send(414, b"URI too long", "text/plain; charset=utf-8")
             u = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(u.path) or "/"
-            if path.startswith(UNGATED):
+            if path in UNGATED or path.startswith(UNGATED_PREFIXES):
                 return self._get(u, path)
             gate = app.fn_gate if path.startswith("/fn/") else app.page_gate
             if not gate.enter():
@@ -5285,6 +5324,7 @@ class ODLServer(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
     request_queue_size = 128
+    request_log: reqlogm.RequestLog | None = None
 
     def __init__(self, *args, **kwargs):
         self._places = threading.BoundedSemaphore(MAX_REQUESTS_AT_ONCE)
@@ -5304,6 +5344,8 @@ class ODLServer(http.server.ThreadingHTTPServer):
     def _turn_away(self, request) -> None:
         """Answer that the server is busy, and leave the connection open for a moment. Closing it while the request is
         still arriving makes the system reset it, and the client then loses the answer."""
+        if self.request_log is not None:
+            self.request_log.write_turned_away(len(BUSY_REPLY.partition(b"\r\n\r\n")[2]))
         try:
             request.settimeout(1)
             request.sendall(BUSY_REPLY)
@@ -5347,4 +5389,6 @@ class ODLServer(http.server.ThreadingHTTPServer):
 
 
 def create_server(app: LibraryApp, host: str = "127.0.0.1", port: int = 8080) -> http.server.ThreadingHTTPServer:
-    return ODLServer((host, port), make_handler(app))
+    srv = ODLServer((host, port), make_handler(app))
+    srv.request_log = app.request_log
+    return srv
