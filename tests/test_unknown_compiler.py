@@ -1,4 +1,4 @@
-"""A compiler ODL does not know is refused in plain words, and a section made before the profile listed it gets its title."""
+"""An option refused for a compiler ODL does not know says so in plain words, and a section made before the profile listed it gets its title."""
 from __future__ import annotations
 
 import pathlib
@@ -10,7 +10,7 @@ from odl import probe, profiles, store
 
 class UnknownCompilerTest(unittest.TestCase):
     def test_an_unknown_compiler_is_named_as_unknown(self):
-        for toolchain, flags in (("x86/masm-6.15", "/c"), ("x86/masm-6.15", "-O2"), ("masm 6.15", "/c /coff"), ("x86/tasm-5", "-O2"), ("zork", "-O2")):
+        for toolchain, flags in (("x86/masm-6.15", "/c"), ("masm 6.15", "/c /coff"), ("x86/tasm-5", "-O2 /ml"), ("zork", "-fplugin=x.so")):
             with self.subTest(toolchain=toolchain, flags=flags):
                 with self.assertRaises(probe.ProbeError) as e:
                     probe.validate_probe_flags(flags, toolchain)
@@ -25,6 +25,7 @@ class UnknownCompilerTest(unittest.TestCase):
             ("x86/borland-4.52", "-O2"), ("x86/borland-5.02", "-O2"), ("x64/gcc", "-O2"), ("x64/clang", "-O2"),
             ("x64/clang-msvc-19.1.7", "-O2"), ("x86/mingw-gcc", "-O2"), ("mips/ido-5.3", "-O2"), ("ppc/mwcc-2.4.7", "-O4"),
             ("arm/agbcc", "-O2"), ("mips/psyq-4.4", "-O2"), ("", "-O2"),
+            ("x64/mine", "-O2"), ("x86/masm-6.15", "-O2"),      # a name of one's own for a local compiler, with GCC's options
         ):
             with self.subTest(toolchain=toolchain):
                 self.assertTrue(probe.validate_probe_flags(flags, toolchain))
