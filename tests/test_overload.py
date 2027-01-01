@@ -1,4 +1,7 @@
 """A flood of requests must slow the server down at most, never stop it (26 Dec 2026: it did)."""
+import dataclasses
+import gzip
+import json
 import pathlib
 import shutil
 import socket
@@ -16,9 +19,9 @@ from odl import importers, profiles, server, store
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def _get(url: str):
+def _get(url: str, headers: dict[str, str] | None = None):
     try:
-        with urllib.request.urlopen(url, timeout=20) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=20) as r:
             return r.status, r.headers, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()
@@ -142,9 +145,9 @@ class FloodTests(_Library):
         all_in, go = self._hold("render_claim", 1)
         ts, out = self._start(base + "/claim/L0001", 1)
         self.assertTrue(all_in())
-        for path in ("/", "/catalog", "/export/bundle.json"):
+        for path in ("/", "/catalog"):
             self.assertEqual(_get(base + path)[0], 503, path)
-        for path in ("/healthz", "/api/v1/workers", "/robots.txt", "/fn/0x140001000"):
+        for path in ("/healthz", "/api/v1/workers", "/robots.txt", "/fn/0x140001000", "/export/bundle.json"):
             self.assertEqual(_get(base + path)[0], 200, path)
         go.set()
         ts[0].join(10)
@@ -292,6 +295,394 @@ class RankCacheTests(_Library):
             for n in range(1, 8):
                 self.app.ranked_for_brief(self.conn, {**self.ASK, "limit": n})
         self.assertEqual(len(self.app._rank_cache), 3)
+
+
+def _export_one_by_one(conn, profile):
+    """`store.export_clean_bundle` as it was up to 0.5.41, with one `_hydrate_claim` per claim: what the export must equal."""
+    secs = [
+        dict(r, meta=json.loads(r["meta"] or "{}")) for r in conn.execute(
+            "SELECT slug, kind, title, arch, compiler, version, isa_pack, parent_slug, meta FROM sections ORDER BY kind, slug").fetchall()
+    ]
+    folds, earlier = store.fold_map(conn), store.earlier_texts(conn)
+    mirror = store.is_mirror(conn)
+    keep = {k: store._mirror_inline(conn, k) for k in ("claims", "roadmaps")}
+    aside = {k: store.set_aside_ids(conn, k) if mirror else set() for k in ("claims", "roadmaps")}
+    claims = []
+    for r in conn.execute("SELECT * FROM claims WHERE status NOT IN ('retired','superseded') ORDER BY seq ASC").fetchall():
+        if r["id"] in folds or r["id"] in aside["claims"] or (
+            keep["claims"] is not None and r["seq"] < store.LOCAL_ID_BASE and r["id"] not in keep["claims"]
+        ):
+            continue
+        c = store._hydrate_claim(conn, r, full=True)
+        claims.append({
+            **{k: c[k] for k in ("id", "title", "body", "kind")}, "isa": c["isa_pack"],
+            **{k: c[k] for k in ("status", "sections", "tags", "labels", "symptoms", "patterns", "fix", "size_band", "probe",
+                                 "machine_checks", "updated_at")},
+            "earlier": sorted(earlier.get(c["id"], set()) - {store.said_digest(c["title"], c["body"])}),
+        })
+    roadmaps = []
+    for rm in store.list_roadmaps(conn):
+        if rm["status"] == "archived" or rm["id"] in aside["roadmaps"]:
+            continue
+        if keep["roadmaps"] is not None and int(rm["id"][2:]) < store.LOCAL_ID_BASE and rm["id"] not in keep["roadmaps"]:
+            continue
+        f = store.get_roadmap(conn, rm["id"])
+        roadmaps.append({
+            "id": f["id"], "title": f["title"], "section": f["section_slug"],
+            **{k: f[k] for k in ("status", "spec_md", "suggested_header", "rule", "targets")},
+        })
+    return {
+        "schema": "odl.bundle.v1", "exported_at": store.utc_now(), "profile": profile.id,
+        "library_id": store._export_library_id(conn), "numbering_epoch": store._export_numbering_epoch(conn),
+        "sections": secs, "claims": claims, "withdrawn": store.withdrawn_rules(conn, folds, earlier),
+        "cross_checks": store._export_cross_checks(conn, {c["id"] for c in claims}), "roadmaps": roadmaps,
+    }
+
+
+def _text(bundle) -> str:
+    return json.dumps(dict(bundle, exported_at=""), indent=1, ensure_ascii=False)
+
+
+class ExportCacheTests(_Library):
+    PATH = "/export/bundle.json"
+
+    def setUp(self):
+        super().setUp()
+        m = store.ensure_member(self.conn, "second", trusted=True)
+        self.other = store.Actor(member_id=m["id"], login="second", model="m", harness="test")
+        self.ids = [r[0] for r in self.conn.execute(
+            "SELECT id FROM claims WHERE json_extract(probe, '$.toolchain') = 'x64/msvc-17.00' ORDER BY seq").fetchall()]
+        self.assertGreater(len(self.ids), 12)
+
+    def _post(self, title="A rule of the test"):
+        return store.post_claim(self.conn, self.prof, self.actor, {
+            "title": title, "body": "Text \u00e9 \U0001f600 with \"quotes\".", "kind": "inferred", "isa": "x64-msvc",
+            "sections": ["x64/msvc-17.00"], "tags": ["zz", "aa"], "team": title.replace(" ", "-"), "labels": ["b-2", "a-1"],
+        })["id"]
+
+    def _writes(self):
+        """(name, write) for each kind of write that changes what the export says."""
+        c, a, ids = self.conn, self.actor, self.ids
+        state: dict[str, object] = {}
+
+        def challenge():
+            state["ch"] = store.challenge_claim(c, self.other, {"id": state["new"], "reason": "not so"})["challenge_id"]
+
+        def roadmap():
+            store.create_roadmap(c, a, {"title": "First map"})
+            state["rm"] = store.create_roadmap(c, a, {"title": "Map", "section": "x64/msvc-17.00", "targets": ["0x140001000", "0x140002000"]})["id"]
+
+        def match():
+            state["match"] = store.record_match(c, a, {"target": "0x140001000", "technique": "t"})
+            self.assertEqual(store.get_roadmap(c, state["rm"])["matched_targets"], 1)
+
+        def sql(text, *params):
+            return lambda: self.assertEqual(c.execute(text, params).rowcount, 1)
+
+        return [
+            ("post", lambda: state.update(new=self._post())),
+            ("amend", lambda: store.amend_claim(c, a, {"id": ids[0], "title": "Another title", "reason": "r"})),
+            ("challenge", challenge),
+            ("resolve", lambda: store.resolve_challenge(c, a, {"challenge_id": state["ch"], "outcome": "dismissed", "resolution": "it is so"})),
+            ("confirm", lambda: store.confirm_claim(c, self.other, {"id": ids[1]})),
+            ("machine check", lambda: store.confirm_claim(c, a, {"id": ids[2], "agrees": True}, is_machine=True)),
+            ("cross-check", lambda: store.post_cross_check(c, a, {
+                "id": ids[3], "revision": 1, "toolchain": "x64/msvc-19.00", "compiler_version": "19.00.24215", "outcome": "holds"})),
+            ("retire", lambda: store.retire_claim(c, a, {"id": ids[4], "reason": "wrong"})),
+            ("put back", lambda: store.put_back(c, a, ids[4])),
+            ("fold", lambda: store.mark_duplicate(c, a, {"id": ids[5], "duplicate_of": ids[6]})),
+            ("section", lambda: store.create_section(c, a, {"slug": "mw/new-one", "kind": "middleware", "title": "New"})),
+            ("roadmap", roadmap),
+            ("target state", lambda: store.sync_roadmap_progress(c, a, {"roadmap_id": state["rm"], "held": ["0x140002000"]})),
+            ("match record", match),
+            # Writes that leave no event and no audit line: seeding and `odl sync` make such ones.
+            ("target state alone", sql("UPDATE roadmap_targets SET state = 'open' WHERE target_ref = '0x140002000' AND state = 'held'")),
+            ("patterns", sql("UPDATE claims SET patterns = '[\"zz\"]' WHERE id = ?", ids[7])),
+            ("tag", sql("INSERT INTO claim_tags(claim_id, tag) VALUES(?, 'zz')", ids[7])),
+            ("tag moved", sql("UPDATE claim_tags SET claim_id = ? WHERE claim_id = ? AND tag = 'zz'", ids[8], ids[7])),
+            ("label", sql("INSERT INTO claim_labels(claim_id, team, label, created_at) VALUES(?, 'up', 'l-1', ?)", ids[7], store.utc_now())),
+            ("label moved", lambda: store.move_label(c, "up", "l-1", ids[8])),
+            ("section link", sql("INSERT INTO claim_sections(claim_id, section_slug) VALUES(?, 'mw/new-one')", ids[7])),
+            ("section alone", sql("UPDATE sections SET title = 'Nev' WHERE slug = 'mw/new-one'")),
+            ("sync mode", lambda: store.set_meta(c, "sync_mode", "mirror")),
+            ("library", lambda: store.set_meta(c, "sync_library_id", "other")),
+            ("epoch", lambda: store.set_meta(c, "sync_upstream_epoch", "1")),
+            ("token", lambda: store.set_meta(c, "sync_numbering_token", "t")),
+            ("earlier", lambda: store.set_meta(c, "sync_earlier", json.dumps({ids[9]: ["d"]}))),
+            ("withdrawn", lambda: store.set_meta(c, "sync_withdrawn", json.dumps([{"id": "L9999"}]))),
+            ("set aside", lambda: store.set_meta(c, "sync_set_aside", json.dumps([ids[9]]))),
+            ("roadmap set aside", lambda: store.set_meta(c, "sync_set_aside_roadmaps", json.dumps([state["rm"]]))),
+            ("upstream's claims", lambda: store.set_meta(c, "sync_inline_claims", json.dumps(ids[:9]))),
+            ("upstream's roadmaps", lambda: store.set_meta(c, "sync_inline_roadmaps", json.dumps([]))),
+        ]
+
+    def test_the_stamp_watches_everything_the_export_reads(self):
+        for _, write in self._writes():      # with rows in every table, and for a library and a mirror
+            write()
+        read: set[str] = set()
+        asked: set[str] = set()
+        real = store.get_meta
+
+        def note(action, table, *_):
+            if action == sqlite3.SQLITE_READ:
+                read.add(table)
+            return sqlite3.SQLITE_OK
+
+        def meta(conn, key, default=""):
+            asked.add(key)
+            return real(conn, key, default)
+
+        modes = []
+        for mode in ("mirror", ""):
+            store.set_meta(self.conn, "sync_mode", mode)
+            self.conn.set_authorizer(note)
+            with mock.patch.object(store, "get_meta", meta):
+                modes.append(store.export_clean_bundle(self.conn, self.prof)["library_id"])
+            self.conn.set_authorizer(None)
+        self.assertEqual(len(set(modes)), 2)
+        exporting = {t for t in read if t}
+        read.clear()
+        self.conn.set_authorizer(note)
+        store.export_stamp(self.conn)
+        self.conn.set_authorizer(None)
+        self.assertLessEqual(exporting, store.EXPORT_TABLES)
+        self.assertLessEqual(store.EXPORT_TABLES, read)
+        self.assertEqual(asked, set(store.EXPORT_META))
+
+    def test_every_write_gives_a_new_stamp_and_a_new_body(self):
+        before, (tag, body, _) = store.export_stamp(self.conn), self.app.export_bundle()
+        for name, write in self._writes():
+            with self.subTest(name):
+                write()
+                stamp, (new_tag, new_body, _) = store.export_stamp(self.conn), self.app.export_bundle()
+                self.assertNotEqual(stamp, before)
+                self.assertEqual(_text(json.loads(new_body)), _text(_export_one_by_one(self.conn, self.prof)))
+                if name != "confirm":
+                    self.assertNotEqual((new_tag, new_body), (tag, body))
+                before, tag, body = stamp, new_tag, new_body
+
+    def test_the_stamp_sees_an_edit_by_hand(self):
+        """One that leaves `revision` and `updated_at` as they were. (The long texts of a claim are not watched this way.)"""
+        c, cid = self.conn, self.ids[0]
+        rm = store.create_roadmap(c, self.actor, {"title": "Map", "targets": ["0x140001000"]})["id"]
+        edits = [
+            *(("claims", "id", cid, col, val) for col, val in (
+                ("title", "New"), ("kind", "belief"), ("isa_pack", "x86-msvc"), ("size_band", "zz"), ("patterns", '["zz"]'))),
+            *(("roadmaps", "id", rm, col, val) for col, val in (
+                ("title", "New"), ("section_slug", "x64/msvc-17.00"), ("spec_md", "zz"), ("suggested_header", "zz"), ("rule_json", '{"a": 1}'))),
+            *(("roadmap_targets", "roadmap_id", rm, col, val) for col, val in (
+                ("target_ref", "0x140002000"), ("size", 7), ("state", "held"))),
+        ]
+        for table, key, row, col, val in edits:
+            with self.subTest(table=table, column=col):
+                stamp, text = store.export_stamp(c), _text(store.export_clean_bundle(c, self.prof))
+                self.assertEqual(c.execute(f"UPDATE {table} SET {col} = ? WHERE {key} = ?", (val, row)).rowcount, 1)
+                self.assertNotEqual(_text(store.export_clean_bundle(c, self.prof)), text)
+                self.assertNotEqual(store.export_stamp(c), stamp)
+
+    def test_the_same_bundle_as_one_claim_at_a_time(self):
+        c, a, ids = self.conn, self.actor, self.ids
+
+        def same():
+            new = store.export_clean_bundle(c, self.prof)
+            self.assertEqual(_text(new), _text(_export_one_by_one(c, self.prof)))
+            return new
+
+        same()
+        mine = self._post()
+        store.confirm_claim(c, a, {"id": ids[0]}, is_machine=True)
+        store.confirm_claim(c, a, {"id": ids[0], "agrees": False}, is_machine=True)
+        store.confirm_claim(c, a, {"id": ids[1], "agrees": False}, is_machine=True)
+        store.confirm_claim(c, a, {"id": ids[2]}, is_machine=True)
+        store.confirm_claim(c, self.other, {"id": ids[2]})
+        for tc, ver, outcome in (("x64/msvc-19.00", "19.00.24215", "holds"), ("x64/msvc-18.00", "18.00.31101", "no_difference")):
+            store.post_cross_check(c, a, {"id": ids[2], "revision": 1, "toolchain": tc, "compiler_version": ver, "outcome": outcome})
+        store.amend_claim(c, a, {"id": ids[2], "body": "Said otherwise.", "reason": "r"})      # its checks are of an older revision now
+        store.challenge_claim(c, self.other, {"id": mine, "reason": "not so"})
+        store.mark_duplicate(c, a, {"id": ids[3], "duplicate_of": ids[4], "note": "the same"})
+        store.mark_duplicate(c, a, {"id": ids[4], "duplicate_of": ids[5]})
+        store.retire_claim(c, a, {"id": ids[6], "reason": "wrong"})
+        gone = self._post("A second rule")
+        ch = store.challenge_claim(c, self.other, {"id": gone, "reason": "no"})["challenge_id"]
+        store.resolve_challenge(c, a, {"challenge_id": ch, "outcome": "upheld", "resolution": "right"})
+        store.create_roadmap(c, a, {"title": "Map", "targets": [{"target": "0x140001000", "size": 5}, "0x140002000"]})
+        store.record_match(c, a, {"target": "0x140001000", "technique": "t"})
+        store.create_roadmap(c, a, {"title": "Old map", "status": "archived"})
+        b = same()
+        got = {x["id"]: x for x in b["claims"]}
+        self.assertEqual([got[i]["machine_checks"] for i in ids[:3]], [1, 0, 1])
+        self.assertEqual(got[mine]["status"], "disputed")
+        self.assertEqual(got[mine]["tags"], sorted(got[mine]["tags"]))
+        self.assertEqual([x["label"] for x in got[mine]["labels"]], ["a-1", "b-2"])
+        self.assertTrue(got[ids[2]]["earlier"])
+        self.assertEqual({x["stale"] for x in b["cross_checks"] if x["id"] == ids[2]}, {True})
+        self.assertEqual({x["id"]: x["folded_onto"] for x in b["withdrawn"]}, {ids[3]: ids[5], ids[4]: ids[5], ids[6]: None, gone: None})
+
+    def test_the_number_of_statements_does_not_grow_with_the_claims(self):
+        seen: list[str] = []
+        self.conn.set_trace_callback(seen.append)
+        store.export_clean_bundle(self.conn, self.prof)
+        first = len(seen)
+        self.conn.set_trace_callback(None)
+        for n in range(5):
+            self._post(f"Rule {n}")
+        seen.clear()
+        self.conn.set_trace_callback(seen.append)
+        store.export_clean_bundle(self.conn, self.prof)
+        self.conn.set_trace_callback(None)
+        self.assertEqual(len(seen), first)
+        self.assertLess(first, 60)
+
+    def test_a_write_during_the_build_does_not_tear_the_bundle(self):
+        real, left = store.withdrawn_rules, [self.ids[0], self.ids[1]]
+        w = store.connect(self.app.db_path)
+        self.addCleanup(w.close)
+
+        def retire_first(*a):      # after the claims were read, before the withdrawn ones are
+            if left:
+                store.retire_claim(w, self.actor, {"id": left.pop(0), "reason": "wrong"})
+            return real(*a)
+
+        def where(bundle, cid):
+            return [k for k in ("claims", "withdrawn") if cid in {x["id"] for x in bundle[k]}]
+
+        with mock.patch.object(store, "withdrawn_rules", retire_first):
+            torn = _export_one_by_one(self.conn, self.prof)
+            self.assertEqual(where(torn, self.ids[0]), ["claims", "withdrawn"])      # the fault, as it was
+            whole = json.loads(self.app.export_bundle()[1])
+        self.assertEqual(left, [])
+        self.assertEqual(where(whole, self.ids[1]), ["claims"])
+        self.assertEqual(where(json.loads(self.app.export_bundle()[1]), self.ids[1]), ["withdrawn"])      # and it is not kept
+
+    def _stuck_build(self):
+        """The next builds wait in the export; returns (one has begun, let them go, the builds so far)."""
+        began, go, builds = threading.Event(), threading.Event(), []
+        real = store.export_clean_bundle
+
+        def slow(*a):
+            builds.append(1)
+            began.set()
+            go.wait(20)
+            return real(*a)
+
+        p = mock.patch.object(store, "export_clean_bundle", slow)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(go.set)
+        return began, go, builds
+
+    def _fetch(self, url, out):
+        th = threading.Thread(target=lambda: out.append(_get(url)), daemon=True)
+        th.start()
+        return th
+
+    def test_two_requests_at_once_build_once(self):
+        url = self.serve() + self.PATH
+        began, go, builds = self._stuck_build()
+        out: list = []
+        ts = [self._fetch(url, out)]
+        self.assertTrue(began.wait(10))
+        ts.append(self._fetch(url, out))
+        free = server.PAGES_WAITING + 1
+        t0 = time.monotonic()
+        while self.app.export_gate._places._value > free - 2 and time.monotonic() - t0 < 10:      # until the second one waits
+            time.sleep(0.005)
+        self.assertEqual(self.app.export_gate._places._value, free - 2)
+        go.set()
+        for t in ts:
+            t.join(10)
+        self.assertEqual([x[0] for x in out], [200, 200])
+        self.assertEqual(out[0][2], out[1][2])
+        self.assertEqual(len(builds), 1)
+
+    def test_a_request_whose_turn_does_not_come_is_told_to_come_back(self):
+        self.app.export_gate = server.Gate(1, 1, 0.01)
+        url = self.serve() + self.PATH
+        began, go, _ = self._stuck_build()
+        out: list = []
+        th = self._fetch(url, out)
+        self.assertTrue(began.wait(10))
+        st, hdrs, _ = _get(url)
+        self.assertEqual((st, hdrs["Retry-After"]), (503, "60"))
+        go.set()
+        th.join(10)
+        self.assertEqual(out[0][0], 200)
+        self.assertEqual(_get(url)[0], 200)
+
+    def test_a_failed_build_gives_its_turn_back(self):
+        self.app.export_gate = server.Gate(1, 0, 0.01)
+        url = self.serve() + self.PATH
+        with mock.patch.object(store, "export_clean_bundle", side_effect=RuntimeError("x")), mock.patch("sys.stderr"):
+            self.assertEqual([_get(url)[0] for _ in range(2)], [500, 500])
+        self.assertEqual(_get(url)[0], 200)
+
+    def test_it_answers_while_the_places_for_pages_are_full(self):
+        self.app.page_gate = server.Gate(1, 0, 0.01)
+        base = self.serve()
+        self.assertTrue(self.app.page_gate.enter())
+        self.assertEqual(_get(base + "/catalog")[0], 503)
+        self.assertEqual([_get(base + self.PATH)[0] for _ in range(2)], [200, 200])      # built, and kept
+
+    def test_an_unchanged_library_keeps_its_etag_and_answers_304(self):
+        url = self.serve() + self.PATH
+        st, hdrs, body = _get(url)
+        tag = hdrs["ETag"]
+        self.assertEqual((st, hdrs["Cache-Control"], hdrs["Vary"]), (200, "public, max-age=300", "Accept-Encoding"))
+        self.assertEqual(hdrs["Content-Type"], "application/json; charset=utf-8")
+        self.assertIsNone(hdrs["Content-Encoding"])
+        bundle = store.export_clean_bundle(self.conn, self.prof)
+        bundle["exported_at"] = json.loads(body)["exported_at"]
+        self.assertEqual(body, json.dumps(bundle, indent=1, ensure_ascii=False).encode("utf-8"))
+        # Built again, because something the bundle does not hold was written or its time is up: still the same file.
+        store.record_tried(self.conn, self.actor, {"target": "0x140001000", "what_tried": "x"})
+        with mock.patch.object(store, "utc_now", return_value="2030-01-01T00:00:00Z"), \
+                mock.patch.object(store, "export_clean_bundle", wraps=store.export_clean_bundle) as f:
+            self.assertEqual(_get(url)[2], body)
+            with mock.patch.object(server, "EXPORT_CACHE_SECONDS", 0):
+                self.assertEqual(_get(url)[2], body)
+            self.assertEqual(f.call_count, 2)
+        strong = tag.removeprefix("W/")
+        for said in (tag, strong, "*", f'"a", {tag}', f'W/"b",{strong} , "c"'):
+            with self.subTest(said):
+                st, hdrs, got = _get(url, {"If-None-Match": said})
+                self.assertEqual((st, got, hdrs["ETag"], hdrs["Vary"]), (304, b"", tag, "Accept-Encoding"))
+                self.assertEqual(hdrs["Cache-Control"], "public, max-age=300")
+                self.assertIsNone(hdrs["Content-Length"])
+        for said in ('"a"', strong.strip('"'), 'W/"*"', ""):
+            self.assertEqual(_get(url, {"If-None-Match": said})[0], 200, said)
+        self._post()
+        st, hdrs, got = _get(url, {"If-None-Match": tag})
+        self.assertEqual(st, 200)
+        self.assertNotEqual(hdrs["ETag"], tag)
+        self.assertNotEqual(got, body)
+
+    def test_gzip_for_those_who_accept_it(self):
+        url = self.serve() + self.PATH
+        _, plain_hdrs, plain = _get(url)
+        st, hdrs, packed = _get(url, {"Accept-Encoding": "deflate, gzip;q=0.8"})
+        self.assertEqual((st, hdrs["Content-Encoding"], hdrs["ETag"]), (200, "gzip", plain_hdrs["ETag"]))
+        self.assertEqual(int(hdrs["Content-Length"]), len(packed))
+        self.assertLess(len(packed), len(plain))
+        self.assertEqual(gzip.decompress(packed), plain)
+        for said, want in (
+            ("gzip", True), ("GZip", True), ("br, *", True), ("*;q=0.1", True), ("gzip; q=1.0", True), ("", False), ("identity", False),
+            ("gzip;q=0", False), ("gzip; q=0.000", False), ("*, gzip;q=0", False), ("*;q=0", False), ("br", False), ("gzip;q=x", False),
+        ):
+            self.assertIs(server._accepts_gzip(said), want, said)
+
+    def test_a_private_library_asks_for_a_key_also_when_the_file_is_ready(self):
+        self.app.profile = dataclasses.replace(self.prof, public_read=False)
+        raw, _ = store.create_api_key(self.conn, "seed", label="k")
+        url, key = self.serve() + self.PATH, {"Authorization": f"Bearer {raw}"}
+        st, hdrs, _ = _get(url, key)
+        self.assertEqual((st, hdrs["Cache-Control"]), (200, "private, no-store"))
+        self.assertIsNotNone(self.app._export)
+        for more in ({}, {"If-None-Match": hdrs["ETag"]}, {"If-None-Match": "*"}, {"Authorization": "Bearer no"}):
+            st, got, body = _get(url, more)
+            self.assertEqual((st, got["ETag"]), (401, None))
+            self.assertLess(len(body), 200)
+        st, got, _ = _get(url, {**key, "If-None-Match": hdrs["ETag"]})
+        self.assertEqual((st, got["Cache-Control"]), (304, "private, no-store"))
 
 
 if __name__ == "__main__":

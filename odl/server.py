@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import collections
 import copy
+import gzip
 import hashlib
 import hmac
 import http.cookies
@@ -251,6 +252,10 @@ UNGATED = (
     "/healthz", "/robots.txt", "/favicon.ico", "/apple-touch-icon.png", "/static/", "/login", "/auth/",
     "/api/v1/workers", "/api/v1/claim_status/", "/api/v1/playground_",
 )
+#: The library as one file, for mirrors. Not counted as a page either: it has to answer while crawlers fill the places.
+EXPORT_PATH = "/export/bundle.json"
+#: The built file is kept while `store.export_stamp` stays the same, and never for longer than this.
+EXPORT_CACHE_SECONDS = 300
 #: The rules a brief ranks for a compiler are kept for at most this long, and only while nothing they come from changed.
 RANK_CACHE_SECONDS = 60
 RANK_CACHE_ENTRIES = 64
@@ -271,6 +276,28 @@ ROBOTS_TXT = b"User-agent: *\nDisallow: /fn/\nCrawl-delay: 5\n"
 
 #: An address that asks for a file gets a plain 404. (Section names such as x64/msvc-17.00 hold a dot too.)
 _FILE_NAME_RE = re.compile(r"\.(?:css|js|mjs|map|json|xml|txt|png|jpe?g|gif|svg|ico|webp|woff2?|php|aspx?|env|git|zip|gz|sql|sqlite3?|ya?ml|ini|bak)$", re.I)
+
+
+def _accepts_gzip(accept_encoding: str) -> bool:
+    """Whether an Accept-Encoding header allows gzip: named, or covered by `*`, and not with q=0."""
+    allowed: dict[str, bool] = {}
+    for part in accept_encoding.lower().split(","):
+        name, *params = (x.strip() for x in part.split(";"))
+        q = 1.0
+        for x in params:
+            k, _, v = x.partition("=")
+            if k.strip() == "q":
+                try:
+                    q = float(v)
+                except ValueError:
+                    q = 0.0      # not readable: the plain answer suits everybody
+        allowed[name] = q > 0
+    return allowed.get("gzip", allowed.get("x-gzip", allowed.get("*", False)))
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    """Whether an If-None-Match header names `etag`. The comparison is the weak one: W/ makes no difference."""
+    return if_none_match.strip() == "*" or etag.removeprefix("W/") in re.findall(r'"[^"]*"', if_none_match)
 
 
 #: Requests in one MCP batch.
@@ -528,6 +555,8 @@ class LibraryApp:
         self._rank_cache: dict[tuple, tuple[tuple, float, dict[str, Any]]] = {}
         self.fn_gate = Gate(FN_PAGES_AT_ONCE, FN_PAGES_WAITING, FN_PAGE_WAIT_SECONDS)
         self.page_gate = Gate(PAGES_AT_ONCE, PAGES_WAITING, PAGE_WAIT_SECONDS)
+        self.export_gate = Gate(1, PAGES_WAITING, PAGE_WAIT_SECONDS)      # one export is built at a time
+        self._export: tuple[tuple, float, tuple[str, bytes, bytes]] | None = None      # (stamp, when, what export_bundle gives)
         for name in ("style.css", "odl.js", "search.js", "playground.js", "highlight.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png"):
             fp = STATIC_DIR / name
             if fp.is_file():
@@ -1457,6 +1486,56 @@ class LibraryApp:
             val = build(_claims_for_passes(conn))
             self._pass_cache[key] = (stamp, time.monotonic(), val)
             return val
+
+    def export_bundle(self) -> tuple[str, bytes, bytes] | None:
+        """The export as (ETag, JSON, the same gzipped); None when a build is needed and its turn does not come in time.
+
+        Who may have it is for the caller to check. It is built again only when `store.export_stamp` has changed or
+        after EXPORT_CACHE_SECONDS. A build that says the same as the last one leaves that one in place, so the ETag
+        and the bytes change only with the content.
+        """
+        conn = self._conn()
+        try:
+            hit = self._kept_export(conn)
+            if hit is not None:
+                return hit
+            if not self.export_gate.enter():
+                return None
+            try:
+                return self._kept_export(conn) or self._build_export(conn)      # (built by somebody else while this one waited?)
+            finally:
+                self.export_gate.leave()
+        finally:
+            conn.close()
+
+    def _kept_export(self, conn) -> tuple[str, bytes, bytes] | None:
+        kept = self._export
+        if kept is None or time.monotonic() - kept[1] >= EXPORT_CACHE_SECONDS:
+            return None
+        conn.execute("BEGIN")
+        try:
+            return kept[2] if store.export_stamp(conn) == kept[0] else None
+        finally:
+            conn.execute("ROLLBACK")
+
+    def _build_export(self, conn) -> tuple[str, bytes, bytes]:
+        # One read transaction: every statement sees the same moment, so a rule that is retired meanwhile cannot be
+        # among the claims and among the withdrawn rules, and the stamp belongs to what was read.
+        conn.execute("BEGIN")
+        try:
+            now = time.monotonic()
+            stamp = store.export_stamp(conn)
+            bundle = store.export_clean_bundle(conn, self.profile)
+        finally:
+            conn.execute("ROLLBACK")
+        plain = json.dumps(bundle, indent=1, ensure_ascii=False).encode("utf-8", "replace")      # (as _send_json writes it)
+        # The ETag leaves out when the file was made. That field comes before any content, so it is the first match.
+        when = f'"exported_at": "{bundle["exported_at"]}"'.encode()
+        etag = f'W/"{hashlib.sha256(plain.replace(when, b"", 1)).hexdigest()[:32]}"'      # weak: one tag for both encodings
+        last = self._export
+        files = last[2] if last is not None and last[2][0] == etag else (etag, plain, gzip.compress(plain, 6, mtime=0))
+        self._export = (stamp, now, files)
+        return files
 
     def ranked_for_brief(self, conn, ask: dict[str, Any]) -> dict[str, Any]:
         """`store.find_fix_report` for a brief. Its question names only a compiler, so many functions share the answer.
@@ -4284,8 +4363,9 @@ def make_handler(app: LibraryApp):
             self._leave_gate()      # the page is built; a slow reader must not keep others out
             self._answered = True
             self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if status != 304:      # a 304 has no body, and a length would be read as that of the full answer
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -4302,7 +4382,7 @@ def make_handler(app: LibraryApp):
             for k, v in hdrs:
                 self.send_header(k, v)
             self.end_headers()
-            if self.command != "HEAD":
+            if self.command != "HEAD" and status != 304:
                 try:
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -4379,17 +4459,36 @@ def make_handler(app: LibraryApp):
                 return self._send(414, b"URI too long", "text/plain; charset=utf-8")
             u = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(u.path) or "/"
-            if path.startswith(UNGATED):
+            if path.startswith(UNGATED) or path == EXPORT_PATH:
                 return self._get(u, path)
             gate = app.fn_gate if path.startswith("/fn/") else app.page_gate
             if not gate.enter():
-                return self._send(
-                    503, b"The library is busy. Please try again in a minute.\n", "text/plain; charset=utf-8", [("Retry-After", "60")])
+                return self._send_busy()
             self._gate = gate
             try:
                 self._get(u, path)
             finally:
                 self._leave_gate()
+
+        def _send_busy(self) -> None:
+            self._send(503, b"The library is busy. Please try again in a minute.\n", "text/plain; charset=utf-8", [("Retry-After", "60")])
+
+        def _send_export(self) -> None:
+            """The caller has checked that this client may read the library."""
+            got = app.export_bundle()
+            if got is None:
+                return self._send_busy()
+            etag, plain, packed = got
+            hdrs = [
+                ("Cache-Control", "public, max-age=300" if app.profile.public_read else "private, no-store"),
+                ("ETag", etag), ("Vary", "Accept-Encoding"),
+            ]
+            ctype = "application/json; charset=utf-8"
+            if _etag_matches(",".join(self.headers.get_all("If-None-Match") or ()), etag):
+                return self._send(304, b"", ctype, hdrs)
+            if _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding") or ())):
+                return self._send(200, packed, ctype, [*hdrs, ("Content-Encoding", "gzip")])
+            self._send(200, plain, ctype, hdrs)
 
         def _leave_gate(self) -> None:
             gate, self._gate = self._gate, None
@@ -4690,14 +4789,8 @@ def make_handler(app: LibraryApp):
             if path.startswith("/section/") and path.endswith("/feed.xml"):
                 sec_slug = path[9:-9].strip("/")
                 return self._send(200, app.render_atom_feed(sec_slug), "application/atom+xml; charset=utf-8", [("Cache-Control", "public, max-age=120" if app.profile.public_read else "private, no-store")])
-            if path == "/export/bundle.json":
-                conn = app._conn()
-                try:
-                    bundle = store.export_clean_bundle(conn, app.profile)
-                finally:
-                    conn.close()
-                cctl = "public, max-age=300" if app.profile.public_read else "private, no-store"
-                return self._send_json(200, bundle, [("Cache-Control", cctl)])
+            if path == EXPORT_PATH:
+                return self._send_export()
             if path == "/facts":
                 return self._send(200, app.render_facts(query, theme, density, user=user), "text/html; charset=utf-8")
             if path == "/facts/twins":

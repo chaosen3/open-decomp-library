@@ -792,6 +792,19 @@ def upsert_github_member(
     return conn.execute("SELECT * FROM members WHERE login = ?", (login,)).fetchone()
 
 
+def _rows_at_once(conn: sqlite3.Connection, columns: str, source: str, order: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
+    """`SELECT columns FROM source ORDER BY order`, handed over in one step instead of one step for each row.
+
+    Python gives its lock up at every step of a query, and while other threads build pages it waits up to 5 ms to get
+    it back: thousands of rows then take a minute. `columns` are names, or `expression AS name`. No blobs."""
+    names = [c.rsplit(" AS ", 1)[-1].rsplit(".", 1)[-1].strip() for c in re.split(r",\s+(?![^()]*\))", columns)]
+    got = conn.execute(
+        f"SELECT json_group_array(json_array(row_no, {', '.join(names)})) "
+        f"FROM (SELECT ROW_NUMBER() OVER (ORDER BY {order}) AS row_no, {columns} FROM {source})", tuple(params)
+    ).fetchone()[0]
+    return [dict(zip(names, r[1:])) for r in sorted(json.loads(got), key=lambda r: r[0])]      # (an aggregate promises no order)
+
+
 def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     return row[0] if row else default
@@ -817,9 +830,9 @@ def earlier_texts(conn: sqlite3.Connection) -> dict[str, set[str]]:
     """What each claim said in its earlier revisions, as `said_digest` values. A mirror adds what its upstream's last
     export told it, since its own revisions start at the text it copied first."""
     out: dict[str, set[str]] = {}
-    for r in conn.execute(
-        "SELECT claim_id, snapshot FROM revisions WHERE claim_id IN (SELECT claim_id FROM revisions WHERE revision > 1)"
-    ).fetchall():
+    for r in _rows_at_once(
+        conn, "claim_id, snapshot", "revisions WHERE claim_id IN (SELECT claim_id FROM revisions WHERE revision > 1)", "id"
+    ):
         try:
             snap = json.loads(r["snapshot"])
         except (ValueError, TypeError):
@@ -857,7 +870,7 @@ def withdrawn_rules(conn: sqlite3.Connection, folds: dict[str, str], earlier: di
         why.update((r[0], str(r[1] or "")) for r in conn.execute(sql).fetchall())
     notes = {r[0]: str(r[1] or "") for r in conn.execute("SELECT claim_id, note FROM claim_duplicates").fetchall()}
     out = []
-    for r in conn.execute("SELECT id, title, body, status FROM claims WHERE seq < ? ORDER BY seq", (LOCAL_ID_BASE,)).fetchall():
+    for r in _rows_at_once(conn, "id, title, body, status", "claims WHERE seq < ?", "seq", (LOCAL_ID_BASE,)):
         dead = r["status"] in ("retired", "superseded")
         if dead or r["id"] in folds:
             out.append({
@@ -1657,13 +1670,17 @@ def newest_cross_checks(
         "AND c.status NOT IN ('retired','superseded') "
         "AND NOT EXISTS (SELECT 1 FROM claim_duplicates cd WHERE cd.claim_id = c.id) ")
     out = []
-    for r in conn.execute(
-        "SELECT x.*, m.login, c.title, c.fix, c.revision, "
+    for r in _rows_at_once(
+        conn,
+        "x.claim_id, x.claim_revision, x.source_toolchain, x.toolchain, x.compiler_version, x.outcome, x.a_instructions, "
+        "x.b_instructions, x.checks_passed, x.checks_total, x.model, x.harness, x.is_machine, x.created_at, "
+        "m.login, c.title, c.fix, c.revision, "
         "CASE WHEN instr(c.probe, '\"asm_same\"') AND json_valid(c.probe) "
         "THEN json_extract(c.probe, '$.expect.asm_same') END AS asm_same, "
-        "CASE WHEN c.revision > x.claim_revision THEN c.probe END AS new_probe "
-        "FROM cross_checks x JOIN claims c ON c.id = x.claim_id JOIN members m ON m.id = x.member_id "
-        f"WHERE x.id IN ({pick}) {live}ORDER BY c.seq, x.toolchain, x.id DESC",
+        "CASE WHEN c.revision > x.claim_revision THEN c.probe END AS new_probe",
+        "cross_checks x JOIN claims c ON c.id = x.claim_id JOIN members m ON m.id = x.member_id "
+        f"WHERE x.id IN ({pick}) {live}",
+        "c.seq, x.toolchain, x.id DESC",
         params,
     ):
         source = r["source_toolchain"]
@@ -2624,6 +2641,47 @@ RANK_TABLES = frozenset({
 })
 
 
+#: Every `meta` value `export_clean_bundle` reads.
+EXPORT_META = (
+    "library_id", "sync_mode", "sync_library_id", "sync_numbering_token", "sync_upstream_epoch", "sync_inline_claims",
+    "sync_inline_roadmaps", "sync_set_aside", "sync_set_aside_roadmaps", "sync_withdrawn", "sync_earlier",
+)
+
+
+def export_stamp(conn: sqlite3.Connection) -> tuple[Any, ...]:
+    """Changes with everything `export_clean_bundle` reads (a test holds its tables against EXPORT_TABLES). Read both in
+    one read transaction: a write in between would put the old stamp on the new bundle, or the other way round.
+
+    Small columns are compared as they are, not by count: a sync moves labels and puts rules back within one second.
+    SQLite joins them, so that reading them is one call and not one for each row.
+    The long texts of a claim (body, fix, symptoms, probe) and of its revisions are not read here: every write that
+    changes them gives the claim a new `revision`. Checks, cross-checks and revisions are only ever added, so the count
+    and the newest id stand for them. Only an edit by hand in SQL can get past that, and it shows when the kept file is
+    too old (EXPORT_CACHE_SECONDS in server.py)."""
+    more = conn.execute(
+        "SELECT (SELECT GROUP_CONCAT(json_array(id, status, revision, updated_at, kind, isa_pack, size_band, title, patterns), x'0a') FROM claims), "
+        "(SELECT GROUP_CONCAT(claim_id || ' ' || section_slug, x'0a') FROM claim_sections), "
+        "(SELECT GROUP_CONCAT(claim_id || ' ' || tag, x'0a') FROM claim_tags), "
+        "(SELECT GROUP_CONCAT(claim_id || ' ' || team || ' ' || label, x'0a') FROM claim_labels), "
+        "(SELECT GROUP_CONCAT(claim_id || ' ' || canonical_id, x'0a') FROM claim_duplicates), "
+        "(SELECT COUNT(*) || ' ' || COALESCE(MAX(id), 0) FROM revisions), "
+        "(SELECT GROUP_CONCAT(id || ' ' || status || ' ' || COALESCE(resolved_at, ''), x'0a') FROM challenges), "
+        "(SELECT GROUP_CONCAT(json_array(slug, kind, title, arch, compiler, version, isa_pack, parent_slug, meta), x'0a') FROM sections), "
+        "(SELECT GROUP_CONCAT(json_array(id, status, revision, updated_at, title, section_slug, spec_md, suggested_header, rule_json), x'0a') FROM roadmaps), "
+        "(SELECT GROUP_CONCAT(json_array(roadmap_id, target_ref, size, state, pre_match_state), x'0a') FROM roadmap_targets), "
+        f"(SELECT GROUP_CONCAT(key || ' ' || value, x'0a') FROM meta WHERE key IN ({','.join('?' for _ in EXPORT_META)}))",
+        EXPORT_META,
+    ).fetchone()
+    h = hashlib.sha256()
+    for part in more:
+        h.update(str(part).encode("utf-8", "replace") + b"\0")
+    return (*rank_stamp(conn), h.hexdigest())
+
+
+#: What `export_stamp` watches.
+EXPORT_TABLES = RANK_TABLES | {"challenges", "meta", "revisions", "roadmap_targets", "roadmaps", "sections"}
+
+
 def find_fix_report(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
     """`_rank_claims`, plus rules of other compilers that were cross-checked on the asked one, in `cross_checked`."""
     tables = _ClaimTables(conn)
@@ -3221,8 +3279,7 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
     """Export strictly clean-room public knowledge (sections, active claims, roadmaps) for self-hosted `odl sync`.
     Never exports secrets, API keys, sessions, audit logs, local tried notes, or local facts.sqlite3."""
     secs = []
-    for r in conn.execute("SELECT slug, kind, title, arch, compiler, version, isa_pack, parent_slug, meta FROM sections ORDER BY kind, slug").fetchall():
-        d = dict(r)
+    for d in _rows_at_once(conn, "slug, kind, title, arch, compiler, version, isa_pack, parent_slug, meta", "sections", "kind, slug"):
         try:
             d["meta"] = json.loads(d.get("meta") or "{}")
         except ValueError:
@@ -3237,33 +3294,49 @@ def export_clean_bundle(conn: sqlite3.Connection, profile: profm.ProjectProfile)
     aside = set_aside_ids(conn, "claims") if is_mirror(conn) else set()
     aside_rms = set_aside_ids(conn, "roadmaps") if is_mirror(conn) else set()
     earlier = earlier_texts(conn)
+    # Each of these is read once for all claims: asking per claim (`_hydrate_claim`) took eleven statements for each.
+    links: dict[str, list[str]] = {}
+    for x in _rows_at_once(conn, "claim_id, section_slug", "claim_sections", "claim_id, section_slug"):
+        links.setdefault(x["claim_id"], []).append(x["section_slug"])
+    tags: dict[str, list[str]] = {}
+    for x in _rows_at_once(conn, "claim_id, tag", "claim_tags", "claim_id, tag"):
+        tags.setdefault(x["claim_id"], []).append(x["tag"])
+    labels: dict[str, list[dict[str, str]]] = {}
+    for x in _rows_at_once(conn, "claim_id, team, label", "claim_labels", "claim_id, team, label"):
+        labels.setdefault(x["claim_id"], []).append({"team": x["team"], "label": x["label"]})
+    machine_checks = {
+        x["claim_id"]: x["n"] for x in _rows_at_once(
+            conn, "c.claim_id, COUNT(*) AS n",
+            "confirmations c JOIN members m ON m.id = c.member_id WHERE c.is_machine AND c.agrees GROUP BY c.claim_id", "c.claim_id",
+        )
+    }
     claims_out = []
-    for r in conn.execute(
-        "SELECT * FROM claims WHERE status NOT IN ('retired','superseded') ORDER BY seq ASC"
-    ).fetchall():
+    for r in _rows_at_once(
+        conn, "seq, id, title, body, kind, isa_pack, status, symptoms, patterns, fix, size_band, probe, updated_at",
+        "claims WHERE status NOT IN ('retired','superseded')", "seq",
+    ):
         if r["id"] in fmap or r["id"] in aside or (keep["claims"] is not None and r["seq"] < LOCAL_ID_BASE and r["id"] not in keep["claims"]):
             continue
-        c = _hydrate_claim(conn, r, full=True)
         claims_out.append({
-            "id": c["id"],
-            "title": c["title"],
-            "body": c["body"],
-            "kind": c["kind"],
-            "isa": c["isa_pack"],
-            "status": c["status"],
-            "sections": c["sections"],
-            "tags": c["tags"],
-            "labels": c["labels"],
-            "symptoms": c["symptoms"],
-            "patterns": c["patterns"],
-            "fix": c["fix"],
-            "size_band": c["size_band"],
-            "probe": c["probe"],
-            "machine_checks": c["machine_checks"],
-            "updated_at": c["updated_at"],
+            "id": r["id"],
+            "title": r["title"],
+            "body": r["body"],
+            "kind": r["kind"],
+            "isa": r["isa_pack"],
+            "status": r["status"],
+            "sections": links.get(r["id"], []),
+            "tags": tags.get(r["id"], []),
+            "labels": labels.get(r["id"], []),
+            "symptoms": json.loads(r["symptoms"] or "[]"),
+            "patterns": json.loads(r["patterns"] or "[]"),
+            "fix": r["fix"],
+            "size_band": r["size_band"],
+            "probe": json.loads(r["probe"]) if r["probe"] else None,
+            "machine_checks": machine_checks.get(r["id"], 0),
+            "updated_at": r["updated_at"],
             # What this claim said before (`said_digest`): a mirror that still holds one of these texts under this id
             # knows by it that its row is this claim, however much of it was rewritten.
-            "earlier": sorted(earlier.get(c["id"], set()) - {said_digest(c["title"], c["body"])}),
+            "earlier": sorted(earlier.get(r["id"], set()) - {said_digest(r["title"], r["body"])}),
         })
 
     rms_out = []

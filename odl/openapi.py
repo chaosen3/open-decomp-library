@@ -27,8 +27,24 @@ def build_openapi_spec(base_url: str = "https://odl.hashemlabs.com") -> dict[str
         "/export/bundle.json": {
             "get": {
                 "summary": "Clean-room sync bundle (sections, claims, withdrawn claims, cross-check results, roadmaps) for self-hosted mirrors (`odl sync`)",
+                "description": "Send the ETag of the last answer as If-None-Match to get a 304 while nothing has changed. "
+                               "The answer is gzipped for a client whose Accept-Encoding allows it.",
                 "tags": ["Sync"],
-                "responses": {"200": {"description": "odl.bundle.v1 JSON"}},
+                "parameters": [
+                    {"name": "If-None-Match", "in": "header", "schema": {"type": "string"}},
+                ],
+                "responses": {
+                    "200": {
+                        "description": "odl.bundle.v1 JSON",
+                        "headers": {
+                            "ETag": {"description": "Changes only with the content (`exported_at` aside)", "schema": {"type": "string"}},
+                            "Content-Encoding": {"description": "gzip, when the client accepts it", "schema": {"type": "string"}},
+                            "Vary": {"description": "Accept-Encoding", "schema": {"type": "string"}},
+                        },
+                    },
+                    "304": {"description": "Not changed since the ETag in If-None-Match; no body"},
+                    "503": {"description": "Busy; try again after Retry-After seconds"},
+                },
             }
         },
         "/api/v1/workers": {
