@@ -71,7 +71,7 @@ class GateTests(unittest.TestCase):
         got: list[bool] = []
         th = threading.Thread(target=lambda: got.append(g.enter()))
         th.start()
-        while g._places._value:         # until the second one waits
+        while g._taken < 2:         # until the second one waits
             pass
         self.assertFalse(g.enter())     # no place left: refused at once, not after 10 seconds
         g.leave()
@@ -722,11 +722,10 @@ class ExportCacheTests(_Library):
         ts = [self._fetch(url, out)]
         self.assertTrue(began.wait(10))
         ts.append(self._fetch(url, out))
-        free = server.PAGES_WAITING + 1
         t0 = time.monotonic()
-        while self.app.export_gate._places._value > free - 2 and time.monotonic() - t0 < 10:      # until the second one waits
+        while self.app.export_gate._taken < 2 and time.monotonic() - t0 < 10:      # until the second one waits
             time.sleep(0.005)
-        self.assertEqual(self.app.export_gate._places._value, free - 2)
+        self.assertEqual(self.app.export_gate._taken, 2)
         go.set()
         for t in ts:
             t.join(10)

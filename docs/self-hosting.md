@@ -75,6 +75,8 @@ Environment variables of `odl serve`, read once at the start:
 
 Any other value of the last three means the default. More pages at once are not faster: they share one processor.
 
+Pages that find no place are refused with a 503. In the first 15 seconds after the start up to 64 of each kind may wait for their turn.
+
 A line of the log:
 
 ```

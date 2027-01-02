@@ -257,6 +257,12 @@ SYMBOL_PAGE_WAIT_SECONDS = 5.0
 PAGES_AT_ONCE = 4
 PAGES_WAITING = 28
 PAGE_WAIT_SECONDS = 8.0
+#: A server that starts has to read its symbol files first, and function pages wait for that: soon more of them than the
+#: places above. So in the first START_SECONDS as many as START_PLACES may be in or waiting, for up to START_WAIT_SECONDS.
+#: Not more: together they must leave room among MAX_REQUESTS_AT_ONCE for the pages that do not have to wait.
+START_SECONDS = 15.0
+START_PLACES = 64
+START_WAIT_SECONDS = 20.0
 #: Not counted as pages: cheap answers, clients that wait for a compiler, and signing in, which waits for GitHub.
 #: The first list holds whole paths: /loginx is a missing page, and building one costs as much as any other page.
 UNGATED = frozenset({
@@ -459,24 +465,34 @@ class RateLimiter:
 
 
 class Gate:
-    """Lets `at_once` callers in, keeps `waiting` more for up to `seconds`, and turns the rest away at once."""
+    """Lets `at_once` callers in, keeps `waiting` more for up to `seconds`, and turns the rest away at once.
+
+    Before `patient_until` (time.monotonic) it has START_PLACES in all, and who waits does so for up to START_WAIT_SECONDS."""
 
     def __init__(self, at_once: int, waiting: int, seconds: float):
         self.seconds = seconds
+        self.patient_until = 0.0
         self._slots = threading.BoundedSemaphore(at_once)
-        self._places = threading.BoundedSemaphore(at_once + waiting)
+        self._places = at_once + waiting
+        self._taken = 0         # by callers that are in and callers that wait
+        self._lock = threading.Lock()
 
     def enter(self) -> bool:
-        if not self._places.acquire(blocking=False):
-            return False
-        if self._slots.acquire(timeout=self.seconds):
+        patient = time.monotonic() < self.patient_until
+        with self._lock:
+            if self._taken >= (max(self._places, START_PLACES) if patient else self._places):
+                return False
+            self._taken += 1
+        if self._slots.acquire(timeout=max(self.seconds, START_WAIT_SECONDS) if patient else self.seconds):
             return True
-        self._places.release()
+        with self._lock:
+            self._taken -= 1
         return False
 
     def leave(self) -> None:
         self._slots.release()
-        self._places.release()
+        with self._lock:
+            self._taken -= 1
 
 
 # What XML 1.0 does not allow, even escaped
@@ -615,7 +631,12 @@ class LibraryApp:
         return counts
 
     def warm_up(self) -> threading.Thread:
-        """For a server that starts: read what the first symbol pages need, beside the requests and not before them."""
+        """For a server that starts: read what the first symbol pages need, beside the requests and not before them.
+
+        Until that is done the pages that need it queue up, so at first the gates let more of them wait (START_SECONDS)."""
+        until = time.monotonic() + START_SECONDS
+        for gate in (self.fn_gate, self.symbol_gate, self.page_gate):
+            gate.patient_until = until
         th = threading.Thread(target=factsm.warm, args=(self.facts_path,), name="odl-warm-up", daemon=True)
         th.start()
         return th
