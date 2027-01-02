@@ -126,6 +126,33 @@ class PatientGateTests(unittest.TestCase):
     def test_those_who_wait_leave_room_for_all_other_pages(self):
         self.assertGreaterEqual(server.MAX_REQUESTS_AT_ONCE - server.START_PLACES, server.PAGES_AT_ONCE + server.PAGES_WAITING)
 
+    def test_all_gates_full_leave_room_for_what_needs_no_place(self):
+        places = (server.FN_PAGES_AT_ONCE + server.FN_PAGES_WAITING + server.SYMBOL_PAGES_AT_ONCE
+                  + server.SYMBOL_PAGES_WAITING + server.PAGES_AT_ONCE + server.PAGES_WAITING)
+        self.assertGreaterEqual(server.MAX_REQUESTS_AT_ONCE - places, 16)
+
+    def test_a_burst_of_a_crawler_finds_a_place(self):
+        for at_once, waiting in ((server.FN_PAGES_AT_ONCE, server.FN_PAGES_WAITING),
+                                 (server.SYMBOL_PAGES_AT_ONCE, server.SYMBOL_PAGES_WAITING)):
+            g, got = server.Gate(at_once, waiting, 10), []
+
+            def ask():
+                got.append(g.enter())
+                if got[-1]:
+                    g.leave()
+            held = [g.enter() for _ in range(at_once)]
+            ts = [threading.Thread(target=ask) for _ in range(30)]
+            for t in ts:
+                t.start()
+            while g._taken < at_once + 30 and len(got) < 30:
+                time.sleep(0.005)
+            for _ in held:
+                g.leave()
+            for t in ts:
+                t.join(10)
+            self.assertEqual(got, [True] * 30)
+            self.assertEqual(g._taken, 0)
+
     def test_a_gate_is_not_patient_by_itself(self):
         g = server.Gate(1, 0, 10)
         self.assertTrue(g.enter())

@@ -240,9 +240,10 @@ PASS_CACHE_MIN_SECONDS = 15
 
 #: Function pages: there is one for every address, so a crawler never runs out of them. At most this many are built at
 #: once, this many more may wait, and for this long; the others are asked to come back later.
+#: A crawler asks for 30 to 40 in the same moment and then pauses: with fewer waiting, a part of each burst is refused.
 #: (ODL_FN_PAGES_AT_ONCE, ODL_SYMBOL_PAGES_AT_ONCE and ODL_PAGES_AT_ONCE set the "at once" numbers without a new release.)
 FN_PAGES_AT_ONCE = 2
-FN_PAGES_WAITING = 8
+FN_PAGES_WAITING = 30
 FN_PAGE_WAIT_SECONDS = 5.0
 #: The same for questions to the symbol databases: every function page links to some, so they have no end either.
 #: Only with a query: /facts alone is one page, and has its place among the others.
@@ -251,7 +252,7 @@ SYMBOL_PATHS = frozenset({
     "/api/v1/facts/twins", "/api/v1/facts/type_diff", "/api/v1/facts/header",
 })
 SYMBOL_PAGES_AT_ONCE = 2
-SYMBOL_PAGES_WAITING = 8
+SYMBOL_PAGES_WAITING = 30
 SYMBOL_PAGE_WAIT_SECONDS = 5.0
 #: The same for all other pages together. More at once does not make them faster: they share one processor.
 PAGES_AT_ONCE = 4
@@ -280,7 +281,8 @@ RANK_CACHE_SECONDS = 60
 RANK_LASTING_ASK = frozenset({"section", "isa", "limit"})
 RANK_CACHE_ENTRIES = 64
 #: Requests answered at the same time, all kinds together. One more gets a short 503 instead of a thread.
-MAX_REQUESTS_AT_ONCE = 96
+#: More than all the places above together, so that what needs no place is answered while every one of them is taken.
+MAX_REQUESTS_AT_ONCE = 128
 #: A client that is told the server is busy may still send the rest of its request for this long, and so many at once.
 LEAVING_SECONDS = 2.0
 MAX_LEAVING = 64

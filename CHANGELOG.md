@@ -4,6 +4,10 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+### Server
+- **A burst of a crawler waits for its turn instead of being refused in part.** Crawlers ask for 30 to 40 function pages or symbol pages in the same moment and then pause. Only eight of each kind could wait, so the live server refused 374 of 10,980 requests in 13 minutes, although it had time for all of them. Now 30 of each kind can wait. How many are built at once is unchanged. Measured on a copy with the arrival times of the worst 45 seconds: 32 to 52 of 714 pages refused before (47 on the live server) and none now, the slowest page took 1.2 s, and the other pages were as fast as before.
+- Up to 128 requests are answered at once (before: 96), so the health check and other cheap answers have room even when every waiting place is taken.
+
 ## [0.5.46] — 2027-01-02
 
 **Function pages are no longer refused while the server starts.** Upgrade the server. The command line is unchanged.
