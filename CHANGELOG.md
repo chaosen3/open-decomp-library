@@ -4,6 +4,10 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+## [0.5.46] — 2027-01-02
+
+**Function pages are no longer refused while the server starts.** Upgrade the server. The command line is unchanged.
+
 ### Server
 - **Function pages wait for a server that starts instead of being refused.** A server that has just started reads its symbol files beside the requests. Function pages wait for that, and as only ten may be in or waiting, the others got a 503: 76 in the first seven seconds after the last update of the live server. For the first 15 seconds up to 64 may now be in or waiting, each for up to 20 seconds; the other 32 of the 96 requests that are answered at once stay free for the rest of the site. How many pages are built at once is unchanged. Measured on a copy, with a reading of about the same length and today's 13 requests a second: 34 function pages refused before and none now. At 30 a second the 64 places fill up and it helps little (105 before, 99 now).
 
