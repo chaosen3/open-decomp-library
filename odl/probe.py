@@ -85,17 +85,20 @@ _GNU_SAFE_FLAG = re.compile(
     r"|schedule-insns2?|gcse|peephole2?))$"
 )
 _MWCC_SAFE_FLAG = re.compile(
-    r"^-(?:O[0-4](?:,[ps])?|proc|fp|fp_contract|inline|ipa|use_lmw_stmw|sdata2?|sym|str|RTTI|Cpp_exceptions|enum|schedule|peephole|opt)$"
+    r"^-(?:O[0-4](?:,[ps])?|proc|fp|fp_contract|inline|ipa|use_lmw_stmw|sdata2?|sym|str|RTTI|Cpp_exceptions|enum|schedule|peephole|opt"
+    r"|common|char|func_align)$"
 )
 _MWCC_SAFE_VAL = re.compile(
-    r"^(?:gekko|broadway|750|generic|hard|soft|fmadd|on|off|auto|none|all|min|int|file|function|program|reuse|readonly|pool|[0-9]{1,3})$"
+    r"^(?:gekko|broadway|750|generic|hard(?:ware)?|soft(?:ware)?|fmadd|on|off|none|all|min|int|file|function|program|signed|unsigned|[0-9]{1,3}"
+    r"|(?:no)?(?:auto|deferred|smart)(?:,(?:no)?(?:auto|deferred|smart)){0,2}"
+    r"|(?:no)?(?:reuse|pool|readonly)(?:,(?:no)?(?:reuse|pool|readonly)){0,2})$"
 )
 _IDO_SAFE_FLAG = re.compile(
-    r"^-(?:O[0-3]?|g0|mips[1-3]|G|non_shared|KPIC|signed|unsigned|Xcpluscomm|fullwarn)$"
+    r"^-(?:O[0-3]?|g[0-3]?|mips[1-3]|32|G|Olimit|non_shared|KPIC|signed|unsigned|Xcpluscomm|X?fullwarn|Wab,-r4300_mul)$"
 )
 _AGBCC_SAFE_FLAG = re.compile(
     r"^-(?:O[0-2]?|g0|mthumb-interwork|mthumb|f(?:hex-asm|short-enums|signed-char|unsigned-char"
-    r"|(?:no-)?(?:omit-frame-pointer|peephole|unroll-loops|cse-follow-jumps|strength-reduce))|W[a-z-]+)$"
+    r"|prologue-bugfix|(?:no-)?(?:omit-frame-pointer|peephole|unroll-loops|cse-follow-jumps|strength-reduce))|W[a-z-]+)$"
 )
 # Switches of bcc32 5.02. Left out: all that name a file, folder, macro, segment or program, or start the assembler.
 _BORLAND_SAFE_FLAG = re.compile(
@@ -281,7 +284,8 @@ def validate_probe_flags(flags: str, toolchain: str, field: str = "flags") -> li
             if not (_MWCC_SAFE_FLAG.match(tok) or (prev.startswith("-") and _MWCC_SAFE_VAL.match(tok))):
                 raise ProbeError(f"{field} rejected non-allowlisted MWCC flag {tok!r}")
         elif is_ido:
-            if not (_IDO_SAFE_FLAG.match(tok) or (prev == "-G" and re.fullmatch(r"[0-9]{1,3}", tok))):
+            if not (_IDO_SAFE_FLAG.match(tok) or (prev == "-G" and re.fullmatch(r"[0-9]{1,3}", tok))
+                    or (prev == "-Olimit" and re.fullmatch(r"[0-9]{1,5}", tok))):
                 raise ProbeError(f"{field} rejected non-allowlisted IDO flag {tok!r}")
         elif is_agbcc:
             if not _AGBCC_SAFE_FLAG.match(tok):

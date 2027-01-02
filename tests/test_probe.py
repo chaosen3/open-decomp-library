@@ -197,6 +197,27 @@ class WineLimitTests(unittest.TestCase):
         else:
             self.assertIsNone(probe._posix_rlimit_preexec(self._tc(["wibo"])))
 
+    def test_flags_that_projects_use(self):
+        """GameCube, Wii, Nintendo 64 and GBA projects build with these. None of them names a file."""
+        for tc, flags in (
+            ("ppc/mwcc-2.4.7", "-O4,p -fp hardware -inline auto,deferred -common off -char signed -func_align 32"),
+            ("ppc/mwcc-2.4.7", "-O4,p -fp hard -inline deferred,auto -common on -char unsigned -func_align 4"),
+            ("ppc/mwcc-wii-1.7", "-O4,p -fp software -inline noauto -str reuse,pool,readonly"),
+            ("ppc/mwcc-1.2.5n", "-O4,p -inline deferred -str reuse,readonly -str nopool"),
+            ("mips/ido-5.3", "-O2 -g3 -mips2 -32 -non_shared -G 0 -Xfullwarn -Wab,-r4300_mul -Olimit 3000"),
+            ("mips/ido-7.1", "-O1 -g -mips2"),
+            ("arm/agbcc", "-O2 -mthumb-interwork -fprologue-bugfix"),
+        ):
+            self.assertEqual(probe.validate_probe_flags(flags, tc), flags.split())
+        for tc, flags in (
+            ("ppc/mwcc-2.4.7", "-O4,p -inline auto,all"), ("ppc/mwcc-2.4.7", "-O4,p -inline auto,deferred,auto,deferred"),
+            ("ppc/mwcc-2.4.7", "-O4,p -char x.h"), ("ppc/mwcc-2.4.7", "-O4,p -func_align 4096"), ("ppc/mwcc-2.4.7", "-prefix signed"),
+            ("mips/ido-5.3", "-O2 -Wab,-r4300_mul,-o,x"), ("mips/ido-5.3", "-O2 -Wab,-t,x"), ("mips/ido-5.3", "-O2 -Olimit x"),
+            ("mips/ido-5.3", "-O2 3000"), ("arm/agbcc", "-O2 -fprologue-bugfix=x"),
+        ):
+            with self.assertRaises(probe.ProbeError, msg=flags):
+                probe.validate_probe_flags(flags, tc)
+
     def test_qifist_is_an_accepted_flag_of_msvc_alone(self):
         self.assertEqual(probe.validate_probe_flags("/O2 /QIfist /G6", "x86/msvc-2003"), ["/O2", "/QIfist", "/G6"])
         for flags, tc in (("/QIfist-", "x86/msvc-2003"), ("/QIfistx", "x86/msvc-2003"), ("/QIfist", "x86/mingw-gcc")):

@@ -4,6 +4,9 @@ All notable changes to **The Open Decompilation Library (`odl`)** are documented
 
 ## [Unreleased]
 
+### Playground, `odl prove` and the command line
+- **Flags that GameCube, Wii, Nintendo 64 and GBA projects build with are accepted.** They were refused, so a project's own flags could not be pasted in. CodeWarrior: `-fp hardware|software`, `-inline auto,deferred` (and `deferred,auto`, `noauto`, `smart`), `-common on|off`, `-char signed|unsigned`, `-func_align N` and lists such as `-str reuse,pool,readonly`. IDO: `-g` to `-g3`, `-32`, `-Olimit N`, `-Xfullwarn` and `-Wab,-r4300_mul`. agbcc: `-fprologue-bugfix`. Of 99 CodeWarrior projects with a public build file, 95 use `-fp hardware` and 78 use `-common off`.
+
 ## [0.5.47] — 2027-01-02
 
 **A burst of a crawler is no longer refused in part.** Upgrade the server. The command line is unchanged.
